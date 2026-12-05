@@ -1,0 +1,13 @@
+Avalonia.Angle.Windows.Natives
+
+Third-Party Software
+
+av_libGLESv2.dll in this package is built from ANGLE and other third-party
+software components distributed under their respective license terms.
+
+See THIRD_PARTY_NOTICES.txt for applicable third-party licenses, copyright
+notices, exceptions, and attribution information. Applications that
+redistribute av_libGLESv2.dll must include these notices.
+
+The inclusion of this package in an MIT-licensed or proprietary application
+does not alter the licenses applicable to its third-party components.
