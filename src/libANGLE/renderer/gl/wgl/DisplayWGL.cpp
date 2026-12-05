@@ -28,6 +28,9 @@
 #include "platform/PlatformMethods.h"
 
 #include <EGL/eglext.h>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 
@@ -57,6 +60,19 @@ std::string GetErrorMessage()
         LocalFree(messageBuffer);
     }
     return message;
+}
+
+// The intermediate and placeholder windows are hidden top-level windows, so other processes can
+// enumerate them and send them WM_CLOSE (e.g. taskkill without /F, or window automation tools).
+// DefWindowProcW() would destroy the window in response, along with the CS_OWNDC device context
+// that the display keeps using.  Only DisplayWGL may destroy these windows, so ignore WM_CLOSE.
+LRESULT CALLBACK IntermediateWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_CLOSE)
+    {
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
 }
 
 }  // anonymous namespace
@@ -97,30 +113,35 @@ DisplayWGL::DisplayWGL(const egl::DisplayState &state)
       mHasWGLCreateContextRobustness(false),
       mHasRobustness(false),
       mWindowClass(0),
-      mWindow(nullptr),
+      mWindowThreadExitEvent(nullptr),
       mDeviceContext(nullptr),
       mPixelFormat(0),
       mUseDXGISwapChains(false),
       mHasDXInterop(false),
       mDxgiModule(nullptr),
       mD3d11Module(nullptr),
-      mD3D11DeviceHandle(nullptr),
-      mD3D11Device(nullptr),
-      mD3D11Device1(nullptr)
+      mD3D11DeviceHandle(nullptr)
 {}
 
-DisplayWGL::~DisplayWGL() {}
+DisplayWGL::~DisplayWGL()
+{
+    // No-op if the display was terminated or failed to initialize.  Otherwise, release whatever is
+    // left, since destroying a joinable mWindowThread would call std::terminate().
+    destroy();
+}
 
 egl::Error DisplayWGL::initialize(egl::Display *display)
 {
     egl::Error error = initializeImpl(display);
+    if (!error.isError())
+    {
+        error = DisplayGL::initialize(display);
+    }
     if (error.isError())
     {
         destroy();
-        return error;
     }
-
-    return DisplayGL::initialize(display);
+    return error;
 }
 
 egl::Error DisplayWGL::initializeImpl(egl::Display *display)
@@ -150,7 +171,7 @@ egl::Error DisplayWGL::initializeImpl(egl::Display *display)
 
     WNDCLASSW intermediateClassDesc     = {};
     intermediateClassDesc.style         = CS_OWNDC;
-    intermediateClassDesc.lpfnWndProc   = DefWindowProcW;
+    intermediateClassDesc.lpfnWndProc   = IntermediateWindowProc;
     intermediateClassDesc.cbClsExtra    = 0;
     intermediateClassDesc.cbWndExtra    = 0;
     intermediateClassDesc.hInstance     = GetModuleHandle(nullptr);
@@ -169,63 +190,99 @@ egl::Error DisplayWGL::initializeImpl(egl::Display *display)
         return egl::Error(EGL_NOT_INITIALIZED, err.str());
     }
 
-    HWND placeholderWindow =
-        CreateWindowExW(0, reinterpret_cast<LPCWSTR>(mWindowClass), L"ANGLE Placeholder Window",
-                        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
-                        CW_USEDEFAULT, nullptr, nullptr, nullptr, nullptr);
-    if (!placeholderWindow)
-    {
-        return egl::Error(EGL_NOT_INITIALIZED, "Failed to create placeholder OpenGL window.");
-    }
-
-    HDC placeholderDeviceContext = GetDC(placeholderWindow);
-    if (!placeholderDeviceContext)
-    {
-        return egl::Error(EGL_NOT_INITIALIZED,
-                          "Failed to get the device context of the placeholder OpenGL window.");
-    }
-
     const PIXELFORMATDESCRIPTOR pixelFormatDescriptor = wgl::GetDefaultPixelFormatDescriptor();
-
-    int placeholderPixelFormat =
-        ChoosePixelFormat(placeholderDeviceContext, &pixelFormatDescriptor);
-    if (placeholderPixelFormat == 0)
     {
-        return egl::Error(
-            EGL_NOT_INITIALIZED,
-            "Could not find a compatible pixel format for the placeholder OpenGL window.");
+        HWND placeholderWindow =
+            CreateWindowExW(0, reinterpret_cast<LPCWSTR>(mWindowClass), L"ANGLE Placeholder Window",
+                            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                            CW_USEDEFAULT, nullptr, nullptr, nullptr, nullptr);
+        if (!placeholderWindow)
+        {
+            return egl::Error(EGL_NOT_INITIALIZED, "Failed to create placeholder OpenGL window.");
+        }
+
+        HDC placeholderDeviceContext   = GetDC(placeholderWindow);
+        HGLRC placeholderWGLContext    = nullptr;
+        bool placeholderContextCurrent = false;
+        struct ScopedPlaceholderCleanup
+        {
+            FunctionsWGL *functionsWGL;
+            HWND window;
+            HDC deviceContext;
+            HGLRC &wglContext;
+            bool &contextCurrent;
+            ~ScopedPlaceholderCleanup()
+            {
+                if (contextCurrent)
+                {
+                    functionsWGL->makeCurrent(deviceContext, nullptr);
+                }
+                if (wglContext)
+                {
+                    functionsWGL->deleteContext(wglContext);
+                }
+                if (deviceContext)
+                {
+                    ReleaseDC(window, deviceContext);
+                }
+                DestroyWindow(window);
+            }
+        } placeholderCleanup{mFunctionsWGL, placeholderWindow, placeholderDeviceContext,
+                             placeholderWGLContext, placeholderContextCurrent};
+
+        if (!placeholderDeviceContext)
+        {
+            return egl::Error(EGL_NOT_INITIALIZED,
+                              "Failed to get the device context of the placeholder OpenGL window.");
+        }
+
+        int placeholderPixelFormat =
+            ChoosePixelFormat(placeholderDeviceContext, &pixelFormatDescriptor);
+        if (placeholderPixelFormat == 0)
+        {
+            return egl::Error(
+                EGL_NOT_INITIALIZED,
+                "Could not find a compatible pixel format for the placeholder OpenGL window.");
+        }
+
+        if (!SetPixelFormat(placeholderDeviceContext, placeholderPixelFormat,
+                            &pixelFormatDescriptor))
+        {
+            return egl::Error(EGL_NOT_INITIALIZED,
+                              "Failed to set the pixel format on the placeholder OpenGL window.");
+        }
+
+        placeholderWGLContext = mFunctionsWGL->createContext(placeholderDeviceContext);
+        if (!placeholderWGLContext)
+        {
+            return egl::Error(EGL_NOT_INITIALIZED,
+                              "Failed to create a WGL context for the placeholder OpenGL window.");
+        }
+
+        if (!mFunctionsWGL->makeCurrent(placeholderDeviceContext, placeholderWGLContext))
+        {
+            return egl::Error(EGL_NOT_INITIALIZED,
+                              "Failed to make the placeholder WGL context current.");
+        }
+        placeholderContextCurrent = true;
+
+        // Reinitialize the wgl functions to grab the extensions
+        mFunctionsWGL->initialize(mOpenGLModule, placeholderDeviceContext);
+
+        mHasWGLCreateContextRobustness =
+            mFunctionsWGL->hasExtension("WGL_ARB_create_context_robustness");
     }
 
-    if (!SetPixelFormat(placeholderDeviceContext, placeholderPixelFormat, &pixelFormatDescriptor))
+    // The GL backend requires at least OpenGL 3.2, which in turn requires
+    // WGL_ARB_create_context (wglCreateContextAttribsARB).  Drivers without it
+    // (e.g. the Microsoft software OpenGL 1.1 renderer) cannot be used; fail
+    // here before any further resources are allocated.
+    if (!mFunctionsWGL->createContextAttribsARB)
     {
         return egl::Error(EGL_NOT_INITIALIZED,
-                          "Failed to set the pixel format on the intermediate OpenGL window.");
+                          "WGL_ARB_create_context is required but not available; "
+                          "OpenGL 3.2 or higher is needed by the GL backend.");
     }
-
-    HGLRC placeholderWGLContext = mFunctionsWGL->createContext(placeholderDeviceContext);
-    if (!placeholderDeviceContext)
-    {
-        return egl::Error(EGL_NOT_INITIALIZED,
-                          "Failed to create a WGL context for the placeholder OpenGL window.");
-    }
-
-    if (!mFunctionsWGL->makeCurrent(placeholderDeviceContext, placeholderWGLContext))
-    {
-        return egl::Error(EGL_NOT_INITIALIZED,
-                          "Failed to make the placeholder WGL context current.");
-    }
-
-    // Reinitialize the wgl functions to grab the extensions
-    mFunctionsWGL->initialize(mOpenGLModule, placeholderDeviceContext);
-
-    mHasWGLCreateContextRobustness =
-        mFunctionsWGL->hasExtension("WGL_ARB_create_context_robustness");
-
-    // Destroy the placeholder window and context
-    mFunctionsWGL->makeCurrent(placeholderDeviceContext, nullptr);
-    mFunctionsWGL->deleteContext(placeholderWGLContext);
-    ReleaseDC(placeholderWindow, placeholderDeviceContext);
-    DestroyWindow(placeholderWindow);
 
     const egl::AttributeMap &displayAttributes = display->getAttributeMap();
     EGLint requestedDisplayType                = static_cast<EGLint>(displayAttributes.get(
@@ -239,22 +296,101 @@ egl::Error DisplayWGL::initializeImpl(egl::Display *display)
                           "the WGL_EXT_create_context_es(2)_profile extension.");
     }
 
-    // Create the real intermediate context and windows
-    mWindow = CreateWindowExA(0, reinterpret_cast<const char *>(mWindowClass),
-                              "ANGLE Intermediate Window", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                              CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr,
-                              nullptr, nullptr);
-    if (!mWindow)
+    // Create and own the real intermediate window on a dedicated helper thread. Win32 HWNDs have
+    // strict thread affinity: DestroyWindow() fails if eglTerminate() runs on a different thread
+    // than eglInitialize(), and Windows automatically destroys HWNDs owned by a thread when that
+    // thread exits even if the EGLDisplay remains initialized.
+    struct WindowInitState
     {
-        return egl::Error(EGL_NOT_INITIALIZED, "Failed to create intermediate OpenGL window.");
-    }
-
-    mDeviceContext = GetDC(mWindow);
-    if (!mDeviceContext)
+        std::mutex mutex;
+        std::condition_variable condVar;
+        HDC deviceContext = nullptr;
+        bool windowFailed = false;
+        bool done         = false;
+    };
+    mWindowThreadExitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!mWindowThreadExitEvent)
     {
         return egl::Error(EGL_NOT_INITIALIZED,
-                          "Failed to get the device context of the intermediate OpenGL window.");
+                          "Failed to create the intermediate OpenGL window exit event.");
     }
+
+    auto initState   = std::make_shared<WindowInitState>();
+    ATOM windowClass = mWindowClass;
+    HANDLE exitEvent = mWindowThreadExitEvent;
+
+    mWindowThread = std::thread([windowClass, exitEvent, initState]() mutable {
+        angle::SetCurrentThreadName("ANGLE-WGLWindow");
+
+        HWND localWindow =
+            CreateWindowExW(0, reinterpret_cast<LPCWSTR>(windowClass), L"ANGLE Intermediate Window",
+                            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                            CW_USEDEFAULT, nullptr, nullptr, nullptr, nullptr);
+        HDC localDC = localWindow ? GetDC(localWindow) : nullptr;
+        if (localWindow && !localDC)
+        {
+            DestroyWindow(localWindow);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(initState->mutex);
+            if (localWindow && localDC)
+            {
+                initState->deviceContext = localDC;
+            }
+            else
+            {
+                initState->windowFailed = (localWindow == nullptr);
+            }
+            initState->done = true;
+            initState->condVar.notify_one();
+        }
+        // Drop this thread's reference now rather than when the thread exits in destroy().  Keep
+        // this outside the lock scope: initializeImpl() may release the last reference as soon as
+        // the mutex is unlocked.
+        initState.reset();
+
+        if (!localWindow || !localDC)
+        {
+            return;
+        }
+
+        // Only destroy() ends the window's lifetime, by signaling exitEvent: WM_QUIT is ignored
+        // here, and WM_CLOSE by IntermediateWindowProc.  Waiting on the event rather than on a
+        // posted message keeps destroy() from hanging if the window or the message is lost.
+        while (MsgWaitForMultipleObjectsEx(1, &exitEvent, INFINITE, QS_ALLINPUT,
+                                           MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1)
+        {
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                if (msg.message != WM_QUIT)
+                {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        ReleaseDC(localWindow, localDC);
+        DestroyWindow(localWindow);
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(initState->mutex);
+        initState->condVar.wait(lock, [&initState]() { return initState->done; });
+    }
+
+    if (!initState->deviceContext)
+    {
+        return egl::Error(EGL_NOT_INITIALIZED,
+                          initState->windowFailed
+                              ? "Failed to create intermediate OpenGL window."
+                              : "Failed to get the device context of the intermediate OpenGL "
+                                "window.");
+    }
+
+    mDeviceContext = initState->deviceContext;
 
     if (mFunctionsWGL->choosePixelFormatARB)
     {
@@ -353,6 +489,7 @@ void DisplayWGL::terminate()
 void DisplayWGL::destroy()
 {
     releaseD3DDevice(mD3D11DeviceHandle);
+    mD3D11DeviceHandle = nullptr;
 
     mRenderer.reset();
 
@@ -363,28 +500,35 @@ void DisplayWGL::destroy()
             mFunctionsWGL->makeCurrent(mDeviceContext, nullptr);
         }
     }
-    mCurrentNativeContexts.clear();
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        mCurrentNativeContexts.clear();
+    }
 
     SafeDelete(mFunctionsWGL);
 
-    if (mDeviceContext)
-    {
-        ReleaseDC(mWindow, mDeviceContext);
-        mDeviceContext = nullptr;
-    }
+    mDeviceContext = nullptr;
 
-    if (mWindow)
+    if (mWindowThread.joinable())
     {
-        DestroyWindow(mWindow);
-        mWindow = nullptr;
+        // mWindowThread releases mDeviceContext and destroys its window before exiting.
+        SetEvent(mWindowThreadExitEvent);
+        mWindowThread.join();
     }
+    if (mWindowThreadExitEvent)
+    {
+        CloseHandle(mWindowThreadExitEvent);
+        mWindowThreadExitEvent = nullptr;
+    }
+    mPixelFormat = 0;
 
     if (mWindowClass)
     {
-        if (!UnregisterClassA(reinterpret_cast<const char *>(mWindowClass),
-                              GetModuleHandle(nullptr)))
+        if (!UnregisterClassW(reinterpret_cast<LPCWSTR>(mWindowClass), GetModuleHandle(nullptr)))
         {
-            WARN() << "Failed to unregister OpenGL window class: " << gl::FmtHex(mWindowClass);
+            const DWORD lastError = GetLastError();
+            WARN() << "Failed to unregister OpenGL window class: " << gl::FmtHex(mWindowClass)
+                   << ", " << gl::FmtErr(lastError);
         }
         mWindowClass = NULL;
     }
@@ -395,8 +539,8 @@ void DisplayWGL::destroy()
         mOpenGLModule = nullptr;
     }
 
-    SafeRelease(mD3D11Device);
-    SafeRelease(mD3D11Device1);
+    mD3D11Device.Reset();
+    mD3D11Device1.Reset();
 
     if (mDxgiModule)
     {
@@ -430,7 +574,7 @@ SurfaceImpl *DisplayWGL::createWindowSurface(const egl::SurfaceState &state,
         }
 
         return new DXGISwapChainWindowSurfaceWGL(
-            state, mRenderer->getStateManager(), window, mD3D11Device, mD3D11DeviceHandle,
+            state, mRenderer->getStateManager(), window, mD3D11Device.Get(), mD3D11DeviceHandle,
             mDeviceContext, mRenderer->getFunctions(), mFunctionsWGL, orientation);
     }
     else
@@ -464,7 +608,7 @@ SurfaceImpl *DisplayWGL::createPbufferFromClientBuffer(const egl::SurfaceState &
     }
 
     return new D3DTextureSurfaceWGL(state, mRenderer->getStateManager(), buftype, clientBuffer,
-                                    this, mDeviceContext, mD3D11Device, mD3D11Device1,
+                                    this, mDeviceContext, mD3D11Device.Get(), mD3D11Device1.Get(),
                                     mRenderer->getFunctions(), mFunctionsWGL);
 }
 
@@ -562,16 +706,6 @@ egl::ConfigSet DisplayWGL::generateConfigs()
     return configs;
 }
 
-bool DisplayWGL::testDeviceLost()
-{
-    return false;
-}
-
-egl::Error DisplayWGL::restoreLostDevice(const egl::Display *display)
-{
-    return egl::Error(EGL_BAD_DISPLAY);
-}
-
 bool DisplayWGL::isValidNativeWindow(EGLNativeWindowType window) const
 {
     return (IsWindow(window) == TRUE);
@@ -588,7 +722,7 @@ egl::Error DisplayWGL::validateClientBuffer(const egl::Config *configuration,
         case EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE:
             ANGLE_TRY(const_cast<DisplayWGL *>(this)->initializeD3DDevice());
             return D3DTextureSurfaceWGL::ValidateD3DTextureClientBuffer(
-                buftype, clientBuffer, mD3D11Device, mD3D11Device1);
+                buftype, clientBuffer, mD3D11Device.Get(), mD3D11Device1.Get());
 
         default:
             return DisplayGL::validateClientBuffer(configuration, buftype, clientBuffer, attribs);
@@ -631,10 +765,9 @@ egl::Error DisplayWGL::initializeD3DDevice()
         return egl::Error(EGL_NOT_INITIALIZED, err.str());
     }
 
-    mD3D11Device->QueryInterface(__uuidof(ID3D11Device1),
-                                 reinterpret_cast<void **>(&mD3D11Device1));
+    mD3D11Device.As(&mD3D11Device1);
 
-    return registerD3DDevice(mD3D11Device, &mD3D11DeviceHandle);
+    return registerD3DDevice(mD3D11Device.Get(), &mD3D11DeviceHandle);
 }
 
 void DisplayWGL::generateExtensions(egl::DisplayExtensions *outExtensions) const
@@ -685,46 +818,87 @@ egl::Error DisplayWGL::waitNative(const gl::Context *context, EGLint engine)
     return egl::NoError();
 }
 
-egl::Error DisplayWGL::makeCurrent(egl::Display *display,
-                                   egl::Surface *drawSurface,
+egl::Error DisplayWGL::makeCurrent(egl::Surface *drawSurface,
                                    egl::Surface *readSurface,
                                    gl::Context *context)
 {
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        CurrentNativeContext &currentContext =
+            mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+
+        HDC newDC = mDeviceContext;
+        if (drawSurface)
+        {
+            SurfaceWGL *drawSurfaceWGL = GetImplAs<SurfaceWGL>(drawSurface);
+            newDC                      = drawSurfaceWGL->getDC();
+        }
+
+        HGLRC newContext = currentContext.glrc;
+        if (context)
+        {
+            ContextWGL *contextWGL = GetImplAs<ContextWGL>(context);
+            newContext             = contextWGL->getContext();
+        }
+        else if (!mUseDXGISwapChains)
+        {
+            newContext = 0;
+        }
+
+        if (newDC != currentContext.dc || newContext != currentContext.glrc)
+        {
+            ASSERT(newDC != 0);
+
+            if (!mFunctionsWGL->makeCurrent(newDC, newContext))
+            {
+                // TODO(geofflang): What error type here?
+                return egl::Error(EGL_CONTEXT_LOST, "Failed to make the WGL context current.");
+            }
+            currentContext.dc   = newDC;
+            currentContext.glrc = newContext;
+        }
+    }
+
+    return ThreadSafeDisplayGL::makeCurrent(drawSurface, readSurface, context);
+}
+
+egl::Error DisplayWGL::beforeDestroyContext(const gl::Context *context)
+{
+    ASSERT(context != nullptr);
+    ContextWGL *contextWGL = GetImplAs<ContextWGL>(context);
+    HGLRC nativeContext    = contextWGL->getContext();
+
+    std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
     CurrentNativeContext &currentContext =
         mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
-
-    HDC newDC = mDeviceContext;
-    if (drawSurface)
+    if (currentContext.glrc != nativeContext)
     {
-        SurfaceWGL *drawSurfaceWGL = GetImplAs<SurfaceWGL>(drawSurface);
-        newDC                      = drawSurfaceWGL->getDC();
-    }
-
-    HGLRC newContext = currentContext.glrc;
-    if (context)
-    {
-        ContextWGL *contextWGL = GetImplAs<ContextWGL>(context);
-        newContext             = contextWGL->getContext();
-    }
-    else if (!mUseDXGISwapChains)
-    {
-        newContext = 0;
-    }
-
-    if (newDC != currentContext.dc || newContext != currentContext.glrc)
-    {
-        ASSERT(newDC != 0);
-
-        if (!mFunctionsWGL->makeCurrent(newDC, newContext))
+        if (!mFunctionsWGL->makeCurrent(mDeviceContext, nativeContext))
         {
-            // TODO(geofflang): What error type here?
             return egl::Error(EGL_CONTEXT_LOST, "Failed to make the WGL context current.");
         }
-        currentContext.dc   = newDC;
-        currentContext.glrc = newContext;
+        currentContext.needsRestore = true;
     }
 
-    return DisplayGL::makeCurrent(display, drawSurface, readSurface, context);
+    return egl::NoError();
+}
+
+egl::Error DisplayWGL::afterDestroyContext()
+{
+    std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+    CurrentNativeContext &currentContext =
+        mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+    if (currentContext.needsRestore)
+    {
+        currentContext.needsRestore = false;
+        HDC dc = currentContext.dc != nullptr ? currentContext.dc : mDeviceContext;
+        if (!mFunctionsWGL->makeCurrent(dc, currentContext.glrc))
+        {
+            return egl::Error(EGL_CONTEXT_LOST, "Failed to make the WGL context current.");
+        }
+    }
+
+    return egl::NoError();
 }
 
 egl::Error DisplayWGL::registerD3DDevice(IUnknown *device, HANDLE *outHandle)
@@ -782,6 +956,26 @@ gl::Version DisplayWGL::getMaxSupportedESVersion() const
 
 void DisplayWGL::destroyNativeContext(HGLRC context)
 {
+    // If this context is current, remove it from the tracking of current contexts to make sure we
+    // don't try to make it current again.  If it is current on this thread, also have
+    // afterDestroyContext() release it; that only runs for the calling thread's entry.
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        const uint64_t currentThreadId = angle::GetCurrentThreadUniqueId();
+        for (auto &currentContext : mCurrentNativeContexts)
+        {
+            if (currentContext.second.glrc == context)
+            {
+                currentContext.second.dc   = nullptr;
+                currentContext.second.glrc = nullptr;
+                if (currentContext.first == currentThreadId)
+                {
+                    currentContext.second.needsRestore = true;
+                }
+            }
+        }
+    }
+
     mFunctionsWGL->deleteContext(context);
 }
 
@@ -863,19 +1057,11 @@ HGLRC DisplayWGL::createContextAttribs(const gl::Version &version, int profileMa
 
 egl::Error DisplayWGL::createRenderer(std::shared_ptr<RendererWGL> *outRenderer)
 {
-    HGLRC context = nullptr;
-
-    if (mFunctionsWGL->createContextAttribsARB)
-    {
-        context = initializeContextAttribs(mDisplayAttributes);
-    }
-
-    // If wglCreateContextAttribsARB is unavailable or failed, try the standard wglCreateContext
-    if (!context)
-    {
-        // Don't have control over GL versions
-        context = mFunctionsWGL->createContext(mDeviceContext);
-    }
+    // initializeImpl verified that wglCreateContextAttribsARB is available; the
+    // legacy wglCreateContext path cannot produce a context meeting the
+    // backend's GL 3.2+ requirement and is no longer used.
+    ASSERT(mFunctionsWGL->createContextAttribsARB);
+    HGLRC context = initializeContextAttribs(mDisplayAttributes);
 
     if (!context)
     {
@@ -890,10 +1076,13 @@ egl::Error DisplayWGL::createRenderer(std::shared_ptr<RendererWGL> *outRenderer)
         return egl::Error(EGL_NOT_INITIALIZED,
                           "Failed to make the intermediate WGL context current.");
     }
-    CurrentNativeContext &currentContext =
-        mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
-    currentContext.dc   = mDeviceContext;
-    currentContext.glrc = context;
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        CurrentNativeContext &currentContext =
+            mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+        currentContext.dc   = mDeviceContext;
+        currentContext.glrc = context;
+    }
 
     std::unique_ptr<FunctionsGL> functionsGL(
         new FunctionsGLWindows(mOpenGLModule, mFunctionsWGL->getProcAddress));

@@ -254,8 +254,6 @@ angle::CallCapture CaptureLogicOpANGLE(const State &glState,
                                        bool isCallValid,
                                        LogicalOperation opcodePacked);
 
-// GL_ANGLE_lossy_etc_decode
-
 // GL_ANGLE_memory_object_flags
 angle::CallCapture CaptureTexStorageMemFlags2DANGLE(const State &glState,
                                                     bool isCallValid,
@@ -816,21 +814,6 @@ angle::CallCapture CaptureGetFramebufferPixelLocalStorageParameteruivANGLE(
 
 // GL_ANGLE_texture_compression_dxt5
 
-// GL_ANGLE_texture_external_update
-angle::CallCapture CaptureTexImage2DExternalANGLE(const State &glState,
-                                                  bool isCallValid,
-                                                  TextureTarget targetPacked,
-                                                  GLint level,
-                                                  GLint internalformat,
-                                                  GLsizei width,
-                                                  GLsizei height,
-                                                  GLint border,
-                                                  GLenum format,
-                                                  GLenum type);
-angle::CallCapture CaptureInvalidateTextureANGLE(const State &glState,
-                                                 bool isCallValid,
-                                                 TextureType targetPacked);
-
 // GL_ANGLE_texture_multisample
 angle::CallCapture CaptureTexStorage2DMultisampleANGLE(const State &glState,
                                                        bool isCallValid,
@@ -839,6 +822,15 @@ angle::CallCapture CaptureTexStorage2DMultisampleANGLE(const State &glState,
                                                        GLenum internalformat,
                                                        GLsizei width,
                                                        GLsizei height,
+                                                       GLboolean fixedsamplelocations);
+angle::CallCapture CaptureTexStorage3DMultisampleANGLE(const State &glState,
+                                                       bool isCallValid,
+                                                       TextureType targetPacked,
+                                                       GLsizei samples,
+                                                       GLenum internalformat,
+                                                       GLsizei width,
+                                                       GLsizei height,
+                                                       GLsizei depth,
                                                        GLboolean fixedsamplelocations);
 angle::CallCapture CaptureGetMultisamplefvANGLE(const State &glState,
                                                 bool isCallValid,
@@ -859,6 +851,11 @@ angle::CallCapture CaptureGetTranslatedShaderSourceANGLE(const State &glState,
                                                          GLsizei bufSize,
                                                          GLsizei *length,
                                                          GLchar *source);
+
+// GL_ANGLE_trim_memory
+angle::CallCapture CaptureTrimMemoryANGLE(const State &glState,
+                                          bool isCallValid,
+                                          MemoryTrimLevel trimLevelPacked);
 
 // GL_ANGLE_vulkan_image
 angle::CallCapture CaptureAcquireTexturesANGLE(const State &glState,
@@ -926,11 +923,6 @@ angle::CallCapture CaptureCopySubTextureCHROMIUM(const State &glState,
                                                  GLboolean unpackFlipY,
                                                  GLboolean unpackPremultiplyAlpha,
                                                  GLboolean unpackUnmultiplyAlpha);
-
-// GL_CHROMIUM_framebuffer_mixed_samples
-angle::CallCapture CaptureCoverageModulationCHROMIUM(const State &glState,
-                                                     bool isCallValid,
-                                                     GLenum components);
 
 // GL_CHROMIUM_lose_context
 angle::CallCapture CaptureLoseContextCHROMIUM(const State &glState,
@@ -1965,7 +1957,7 @@ angle::CallCapture CaptureTexStorage3DEXT(const State &glState,
 // GL_EXT_texture_storage_compression
 angle::CallCapture CaptureTexStorageAttribs2DEXT(const State &glState,
                                                  bool isCallValid,
-                                                 GLenum target,
+                                                 TextureType targetPacked,
                                                  GLsizei levels,
                                                  GLenum internalformat,
                                                  GLsizei width,
@@ -1973,7 +1965,7 @@ angle::CallCapture CaptureTexStorageAttribs2DEXT(const State &glState,
                                                  const GLint *attrib_list);
 angle::CallCapture CaptureTexStorageAttribs3DEXT(const State &glState,
                                                  bool isCallValid,
-                                                 GLenum target,
+                                                 TextureType targetPacked,
                                                  GLsizei levels,
                                                  GLenum internalformat,
                                                  GLsizei width,
@@ -2114,12 +2106,12 @@ angle::CallCapture CaptureReadnPixelsKHR(const State &glState,
 angle::CallCapture CaptureFramebufferParameteriMESA(const State &glState,
                                                     bool isCallValid,
                                                     GLenum target,
-                                                    GLenum pname,
+                                                    FramebufferParameter pnamePacked,
                                                     GLint param);
 angle::CallCapture CaptureGetFramebufferParameterivMESA(const State &glState,
                                                         bool isCallValid,
                                                         GLenum target,
-                                                        GLenum pname,
+                                                        FramebufferParameter pnamePacked,
                                                         GLint *params);
 
 // GL_NV_fence
@@ -2523,6 +2515,8 @@ angle::CallCapture CaptureMinSampleShadingOES(const State &glState,
 // GL_OES_shader_multisample_interpolation
 
 // GL_OES_standard_derivatives
+
+// GL_OES_stencil8
 
 // GL_OES_surfaceless_context
 
@@ -4516,7 +4510,7 @@ void CaptureTexParameterIuivEXT_params(const State &glState,
                                        const GLuint *params,
                                        angle::ParamCapture *paramCapture);
 void CaptureTexStorageAttribs2DEXT_attrib_list(const State &glState,
-                                               GLenum target,
+                                               TextureType targetPacked,
                                                GLsizei levels,
                                                GLenum internalformat,
                                                GLsizei width,
@@ -4524,7 +4518,7 @@ void CaptureTexStorageAttribs2DEXT_attrib_list(const State &glState,
                                                const GLint *attrib_list,
                                                angle::ParamCapture *paramCapture);
 void CaptureTexStorageAttribs3DEXT_attrib_list(const State &glState,
-                                               GLenum target,
+                                               TextureType targetPacked,
                                                GLsizei levels,
                                                GLenum internalformat,
                                                GLsizei width,
@@ -4700,7 +4694,7 @@ void CaptureReadnPixelsKHR_data(const State &glState,
                                 angle::ParamCapture *paramCapture);
 void CaptureGetFramebufferParameterivMESA_params(const State &glState,
                                                  GLenum target,
-                                                 GLenum pname,
+                                                 FramebufferParameter pnamePacked,
                                                  GLint *params,
                                                  angle::ParamCapture *paramCapture);
 void CaptureDeleteFencesNV_fencesPacked(const State &glState,

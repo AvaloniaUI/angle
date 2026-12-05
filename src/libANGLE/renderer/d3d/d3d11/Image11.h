@@ -10,10 +10,11 @@
 #ifndef LIBANGLE_RENDERER_D3D_D3D11_IMAGE11_H_
 #define LIBANGLE_RENDERER_D3D_D3D11_IMAGE11_H_
 
+#include <optional>
+
 #include "common/debug.h"
 #include "libANGLE/ImageIndex.h"
 #include "libANGLE/renderer/d3d/ImageD3D.h"
-#include "libANGLE/renderer/d3d/d3d11/MappedSubresourceVerifier11.h"
 #include "libANGLE/renderer/d3d/d3d11/renderer11_utils.h"
 
 namespace gl
@@ -77,6 +78,7 @@ class Image11 : public ImageD3D
     angle::Result loadCompressedData(const gl::Context *context,
                                      const gl::Box &area,
                                      const void *input) override;
+    angle::Result initializeContents(const gl::Context *context) override;
 
     angle::Result copyFromTexStorage(const gl::Context *context,
                                      const gl::ImageIndex &imageIndex,
@@ -89,6 +91,7 @@ class Image11 : public ImageD3D
     angle::Result recoverFromAssociatedStorage(const gl::Context *context);
     void verifyAssociatedStorageValid(TextureStorage11 *textureStorageEXT) const;
     void disassociateStorage();
+    void releaseStagingStorage() override;
 
     angle::Result getStagingTexture(const gl::Context *context,
                                     const TextureHelper11 **outStagingTexture,
@@ -101,9 +104,12 @@ class Image11 : public ImageD3D
     void unmap();
 
   private:
+    // If sourceArea is std::nullopt, passes pSrcBox == nullptr to CopySubresourceRegion to copy
+    // the entire source subresource (required by D3D11 for depth-stencil resources and
+    // non-block-aligned compressed mips).
     angle::Result copyWithoutConversion(const gl::Context *context,
                                         const gl::Offset &destOffset,
-                                        const gl::Box &sourceArea,
+                                        const std::optional<gl::Box> &sourceArea,
                                         const TextureHelper11 &textureHelper,
                                         UINT sourceSubResource);
 
@@ -115,7 +121,6 @@ class Image11 : public ImageD3D
     DXGI_FORMAT mDXGIFormat;
     TextureHelper11 mStagingTexture;
     unsigned int mStagingSubresource;
-    MappedSubresourceVerifier11 mStagingTextureSubresourceVerifier;
 
     bool mRecoverFromStorage;
     TextureStorage11 *mAssociatedStorage;

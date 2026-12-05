@@ -7,11 +7,10 @@
 //   Compute shader specific tests.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
+#include <array>
 #include <vector>
+#include "common/debug.h"
+#include "common/span.h"
 #include "test_utils/ANGLETest.h"
 #include "test_utils/gl_raii.h"
 
@@ -71,14 +70,14 @@ class ComputeShaderTest : public ANGLETest<>
 
         glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
 
-        T outputValues[kWidth * kHeight] = {};
+        std::array<T, kWidth * kHeight> outputValues = {};
         glUseProgram(0);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture[1],
                                0);
         EXPECT_GL_NO_ERROR();
-        glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, format, outputValues);
+        glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, format, outputValues.data());
         EXPECT_GL_NO_ERROR();
 
         for (int i = 0; i < kWidth * kHeight; i++)
@@ -92,12 +91,6 @@ class ComputeShaderTestES3 : public ANGLETest<>
 {
   protected:
     ComputeShaderTestES3() {}
-};
-
-class WebGL2ComputeTest : public ComputeShaderTest
-{
-  protected:
-    WebGL2ComputeTest() { setWebGLCompatibilityEnabled(true); }
 };
 
 // link a simple compute program. It should be successful.
@@ -425,9 +418,10 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    void *mappedBuffer =
-        glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(GLuint) * 3, GL_MAP_READ_BIT);
-    memcpy(bufferData, mappedBuffer, sizeof(bufferData));
+    auto mappedBuffer = MapBufferRange<const GLuint>(GL_ATOMIC_COUNTER_BUFFER, 0,
+                                                     sizeof(bufferData), GL_MAP_READ_BIT);
+    ASSERT_FALSE(mappedBuffer.empty());
+    Span(bufferData).copy_from(mappedBuffer);
     glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
 
     EXPECT_EQ(11u, bufferData[0]);
@@ -455,9 +449,10 @@ void main()
     glUseProgram(program0);
     glDispatchCompute(1, 1, 1);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    mappedBuffer =
-        glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(GLuint) * 3, GL_MAP_READ_BIT);
-    memcpy(bufferData, mappedBuffer, sizeof(bufferData));
+    mappedBuffer = MapBufferRange<const GLuint>(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(bufferData),
+                                                GL_MAP_READ_BIT);
+    ASSERT_FALSE(mappedBuffer.empty());
+    Span(bufferData).copy_from(mappedBuffer);
     glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
 
     EXPECT_EQ(11u, bufferData[0]);
@@ -483,13 +478,12 @@ void main()
     ANGLE_GL_COMPUTE_PROGRAM(program0, kCS0);
     glUseProgram(program0);
 
-    unsigned int expectedBufferData[3] = {11u, 4u, 4u};
-    unsigned int bufferData[3]         = {0};
-    memcpy(bufferData, expectedBufferData, sizeof(bufferData));
+    std::array expectedBufferData = {11u, 4u, 4u};
+    std::array bufferData         = expectedBufferData;
 
     GLBuffer atomicCounterBuffer;
     glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, atomicCounterBuffer);
-    glBufferData(GL_ATOMIC_COUNTER_BUFFER, sizeof(bufferData), bufferData, GL_STATIC_DRAW);
+    glBufferData(GL_ATOMIC_COUNTER_BUFFER, sizeof(bufferData), bufferData.data(), GL_STATIC_DRAW);
 
     glBindBufferBase(GL_ATOMIC_COUNTER_BUFFER, 0, atomicCounterBuffer);
 
@@ -497,9 +491,10 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    void *mappedBuffer =
-        glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(GLuint) * 3, GL_MAP_READ_BIT);
-    memcpy(bufferData, mappedBuffer, sizeof(bufferData));
+    auto mappedBuffer = MapBufferRange<const GLuint>(GL_ATOMIC_COUNTER_BUFFER, 0,
+                                                     sizeof(bufferData), GL_MAP_READ_BIT);
+    ASSERT_FALSE(mappedBuffer.empty());
+    Span(bufferData).copy_from(mappedBuffer);
     glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
 
     EXPECT_EQ(11u, bufferData[0]);
@@ -527,19 +522,20 @@ void main()
     glUseProgram(program0);
     glDispatchCompute(1, 1, 1);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    mappedBuffer =
-        glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(GLuint) * 3, GL_MAP_WRITE_BIT);
-
-    memcpy(mappedBuffer, expectedBufferData, sizeof(expectedBufferData));
+    auto writeBuffer = MapBufferRange<GLuint>(GL_ATOMIC_COUNTER_BUFFER, 0,
+                                              sizeof(expectedBufferData), GL_MAP_WRITE_BIT);
+    ASSERT_FALSE(writeBuffer.empty());
+    writeBuffer.copy_from(Span(expectedBufferData));
     glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
 
     // Force the CS imageStore() writes to the buffer to complete.
     glFinish();
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
 
-    mappedBuffer =
-        glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(GLuint) * 3, GL_MAP_READ_BIT);
-    memcpy(bufferData, mappedBuffer, sizeof(bufferData));
+    mappedBuffer = MapBufferRange<const GLuint>(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(bufferData),
+                                                GL_MAP_READ_BIT);
+    ASSERT_FALSE(mappedBuffer.empty());
+    Span(bufferData).copy_from(mappedBuffer);
     glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
 
     EXPECT_EQ(expectedBufferData[0], bufferData[0]);
@@ -610,9 +606,10 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    void *mappedBuffer =
-        glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(GLuint) * 3, GL_MAP_READ_BIT);
-    memcpy(bufferData, mappedBuffer, sizeof(bufferData));
+    auto mappedBuffer = MapBufferRange<const GLuint>(GL_ATOMIC_COUNTER_BUFFER, 0,
+                                                     sizeof(bufferData), GL_MAP_READ_BIT);
+    ASSERT_FALSE(mappedBuffer.empty());
+    Span(bufferData).copy_from(mappedBuffer);
     glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
 
     EXPECT_EQ(11u, bufferData[0]);
@@ -675,11 +672,11 @@ void main()
     ANGLE_GL_COMPUTE_PROGRAM(program1, kCS1);
 
     constexpr unsigned int kBufferSize              = 2;
-    constexpr unsigned int kBufferData[kBufferSize] = {10, 20};
+    constexpr std::array<unsigned int, kBufferSize> kBufferData = {10, 20};
 
     GLBuffer blockIn;
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, blockIn);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(kBufferData), kBufferData, GL_STATIC_DRAW);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(kBufferData), kBufferData.data(), GL_STATIC_DRAW);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, blockIn);
 
     GLBuffer blockOut;
@@ -694,16 +691,10 @@ void main()
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, blockOut);
-    unsigned int bufferDataOut[kBufferSize] = {};
-    const GLColor *ptr                      = reinterpret_cast<GLColor *>(
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(kBufferData), GL_MAP_READ_BIT));
-    memcpy(bufferDataOut, ptr, sizeof(kBufferData));
+    auto mapped = MapBufferRange<const unsigned int>(GL_SHADER_STORAGE_BUFFER, 0,
+                                                     sizeof(kBufferData), GL_MAP_READ_BIT);
+    EXPECT_EQ(Span(kBufferData), mapped);
     glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-
-    for (unsigned int index = 0; index < kBufferSize; ++index)
-    {
-        EXPECT_EQ(bufferDataOut[index], kBufferData[index]) << " index " << index;
-    }
 }
 
 // Basic test for DispatchComputeIndirect.
@@ -745,7 +736,7 @@ void main()
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
 
-    GLuint outputValues[kWidth][kHeight];
+    std::array<std::array<GLuint, kHeight>, kWidth> outputValues;
 
     GLFramebuffer framebuffer;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
@@ -753,7 +744,7 @@ void main()
     EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_READ_FRAMEBUFFER);
     EXPECT_GL_NO_ERROR();
 
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     constexpr GLuint kExpectedValue = 100u;
@@ -837,7 +828,7 @@ void main()
 
     EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
 
-    GLuint outputValues[kWidth][kHeight];
+    std::array<std::array<GLuint, kHeight>, kWidth> outputValues;
 
     GLFramebuffer framebuffer;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
@@ -845,7 +836,7 @@ void main()
     EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_READ_FRAMEBUFFER);
     EXPECT_GL_NO_ERROR();
 
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     constexpr GLuint kExpectedValue = 100u;
@@ -902,20 +893,20 @@ void main()
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
     glUseProgram(0);
-    GLuint outputValues[2][1];
+    std::array<std::array<GLuint, 1>, 2> outputValues;
     GLuint expectedValue = 100;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, mFramebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mTexture[0],
                            0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, width, height, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues[0]);
+    glReadPixels(0, 0, width, height, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues[0].data());
     EXPECT_GL_NO_ERROR();
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mTexture[1],
                            0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, width, height, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues[1]);
+    glReadPixels(0, 0, width, height, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues[1].data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < width * height; i++)
@@ -969,18 +960,18 @@ void main()
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
     glUseProgram(0);
-    GLuint outputValues[2][1];
+    std::array<std::array<GLuint, 1>, 2> outputValues;
     GLuint expectedValue = 100;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, mFramebuffer);
 
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, mTexture[0], 0, 0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, width, height, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues[0]);
+    glReadPixels(0, 0, width, height, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues[0].data());
     EXPECT_GL_NO_ERROR();
 
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, mTexture[1], 0, 0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, width, height, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues[1]);
+    glReadPixels(0, 0, width, height, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues[1].data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < width * height; i++)
@@ -1030,9 +1021,9 @@ void main()
     glBindFramebuffer(GL_READ_FRAMEBUFFER, mFramebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mTexture, 0);
-    GLuint outputValues[kTextureWidth * kTextureHeight];
+    std::array<GLuint, kTextureWidth * kTextureHeight> outputValues;
     glReadPixels(0, 0, kTextureWidth, kTextureHeight, GL_RED_INTEGER, GL_UNSIGNED_INT,
-                 outputValues);
+                 outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     GLuint expectedValue = 100;
@@ -1099,9 +1090,9 @@ void main()
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out, 0);
-    GLuint outputValues[kTextureWidth * kTextureHeight];
+    std::array<GLuint, kTextureWidth * kTextureHeight> outputValues;
     glReadPixels(0, 0, kTextureWidth, kTextureHeight, GL_RED_INTEGER, GL_UNSIGNED_INT,
-                 outputValues);
+                 outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     GLuint expectedValue = 100;
@@ -1196,7 +1187,7 @@ void main()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, kWidth, kHeight);
-    GLuint texels[kHeight][kWidth] = {{0}};
+    std::array<std::array<GLuint, kWidth>, kHeight> texels = {};
     for (unsigned int y = 0; y < kHeight; ++y)
     {
         for (unsigned int x = 0; x < kWidth; ++x)
@@ -1206,7 +1197,7 @@ void main()
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT,
-                    texels);
+                    texels.data());
     glBindTexture(GL_TEXTURE_2D, 0);
 
     // The array stride are rounded up to the base alignment of a vec4 for std140 layout.
@@ -1232,12 +1223,13 @@ void main()
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-    const GLuint *ptr = reinterpret_cast<const GLuint *>(glMapBufferRange(
-        GL_SHADER_STORAGE_BUFFER, 0, kWidth * kHeight * kArrayStride, GL_MAP_READ_BIT));
+    auto mapped = MapBufferRange<const GLuint>(GL_SHADER_STORAGE_BUFFER, 0,
+                                               kWidth * kHeight * kArrayStride, GL_MAP_READ_BIT);
     EXPECT_GL_NO_ERROR();
+    ASSERT_FALSE(mapped.empty());
     for (unsigned int idx = 0; idx < kWidth * kHeight; idx++)
     {
-        EXPECT_EQ(idx, *(ptr + idx * kArrayStride / 4));
+        EXPECT_EQ(idx, mapped[idx * kArrayStride / sizeof(GLuint)]);
     }
 }
 
@@ -1268,7 +1260,7 @@ void main()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, kWidth, kHeight);
-    GLuint texels[kHeight][kWidth] = {{0}};
+    std::array<std::array<GLuint, kWidth>, kHeight> texels = {};
     for (unsigned int y = 0; y < kHeight; ++y)
     {
         for (unsigned int x = 0; x < kWidth; ++x)
@@ -1278,7 +1270,7 @@ void main()
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT,
-                    texels);
+                    texels.data());
     glBindTexture(GL_TEXTURE_2D, 0);
 
     // The array stride are rounded up to the base alignment of a vec4 for std140 layout.
@@ -1304,12 +1296,13 @@ void main()
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-    const GLuint *ptr = reinterpret_cast<const GLuint *>(glMapBufferRange(
-        GL_SHADER_STORAGE_BUFFER, 0, kWidth * kHeight * kArrayStride, GL_MAP_READ_BIT));
+    auto mapped = MapBufferRange<const GLuint>(GL_SHADER_STORAGE_BUFFER, 0,
+                                               kWidth * kHeight * kArrayStride, GL_MAP_READ_BIT);
     EXPECT_GL_NO_ERROR();
+    ASSERT_FALSE(mapped.empty());
     for (unsigned int idx = 0; idx < kWidth * kHeight; idx++)
     {
-        EXPECT_EQ(idx, *(ptr + idx * kArrayStride / 4));
+        EXPECT_EQ(idx, mapped[idx * kArrayStride / sizeof(GLuint)]);
     }
 }
 
@@ -1366,14 +1359,14 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     constexpr GLuint expectedValue = 150;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture[2], 0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < kWidth * kHeight; i++)
@@ -1425,14 +1418,14 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     constexpr GLuint expectedValue = 200;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture[1], 0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < kWidth * kHeight; i++)
@@ -1487,14 +1480,14 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     constexpr GLuint expectedValue = 200;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture[1], 1);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < kWidth * kHeight; i++)
@@ -1546,7 +1539,7 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     constexpr GLuint expectedValue = 200;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
@@ -1555,14 +1548,14 @@ void main()
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, texture[1], 0, 1);
     EXPECT_GL_NO_ERROR();
     glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kWidth * kHeight; i++)
     {
         EXPECT_EQ(expectedValue, outputValues[i]);
     }
     glReadBuffer(GL_COLOR_ATTACHMENT1);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kWidth * kHeight; i++)
     {
@@ -1616,7 +1609,7 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     constexpr GLuint expectedValue = 200;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
@@ -1625,14 +1618,14 @@ void main()
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, texture[1], 1, 1);
     EXPECT_GL_NO_ERROR();
     glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kWidth * kHeight; i++)
     {
         EXPECT_EQ(expectedValue, outputValues[i]);
     }
     glReadBuffer(GL_COLOR_ATTACHMENT1);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kWidth * kHeight; i++)
     {
@@ -1683,7 +1676,7 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     constexpr GLuint expectedValue = 200;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
@@ -1692,14 +1685,14 @@ void main()
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, texture[1], 0, 1);
     EXPECT_GL_NO_ERROR();
     glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kWidth * kHeight; i++)
     {
         EXPECT_EQ(expectedValue, outputValues[i]);
     }
     glReadBuffer(GL_COLOR_ATTACHMENT1);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kWidth * kHeight; i++)
     {
@@ -1761,7 +1754,7 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     constexpr GLuint expectedValue = 200;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
@@ -1771,7 +1764,7 @@ void main()
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, texture[1], 0);
         EXPECT_GL_NO_ERROR();
-        glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+        glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
         EXPECT_GL_NO_ERROR();
 
         for (int i = 0; i < kWidth * kHeight; i++)
@@ -1802,7 +1795,7 @@ void main()
     constexpr GLuint kInputValues[2][2] = {{200, 150}, {100, 50}};
     constexpr GLuint expectedValue_1    = 200;
     constexpr GLuint expectedValue_2    = 100;
-    GLuint outputValues[kResultSize];
+    std::array<GLuint, kResultSize> outputValues;
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, texture[0]);
     glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32UI, kWidth, kHeight, kDepth);
@@ -1833,14 +1826,14 @@ void main()
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, texture[1], 0, 1);
     EXPECT_GL_NO_ERROR();
     glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kResultSize; i++)
     {
         EXPECT_EQ(expectedValue_2, outputValues[i]);
     }
     glReadBuffer(GL_COLOR_ATTACHMENT1);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kResultSize; i++)
     {
@@ -1873,7 +1866,7 @@ void main()
     constexpr GLuint kInputValues[2][2] = {{200, 150}, {100, 50}};
     constexpr GLuint expectedValue_1    = 150;
     constexpr GLuint expectedValue_2    = 50;
-    GLuint outputValues[kResultSize];
+    std::array<GLuint, kResultSize> outputValues;
 
     glBindTexture(GL_TEXTURE_3D, texture[0]);
     glTexStorage3D(GL_TEXTURE_3D, 1, GL_R32UI, kWidth, kHeight, kDepth);
@@ -1904,14 +1897,14 @@ void main()
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, texture[1], 0, 1);
     EXPECT_GL_NO_ERROR();
     glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kResultSize; i++)
     {
         EXPECT_EQ(expectedValue_1, outputValues[i]);
     }
     glReadBuffer(GL_COLOR_ATTACHMENT1);
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
     for (int i = 0; i < kResultSize; i++)
     {
@@ -1944,7 +1937,7 @@ void main()
     constexpr GLuint kInputValues[2][1] = {{200}, {100}};
     constexpr GLuint expectedValue_1    = 200;
     constexpr GLuint expectedValue_2    = 100;
-    GLuint outputValues[kResultSize];
+    std::array<GLuint, kResultSize> outputValues;
 
     glBindTexture(GL_TEXTURE_CUBE_MAP, texture[0]);
     glTexStorage2D(GL_TEXTURE_CUBE_MAP, 1, GL_R32UI, kWidth, kHeight);
@@ -1985,7 +1978,7 @@ void main()
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, texture[1], 0);
         EXPECT_GL_NO_ERROR();
-        glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+        glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
         EXPECT_GL_NO_ERROR();
 
         if (face == 4)
@@ -2042,7 +2035,7 @@ TEST_P(ComputeShaderTest, BindImageTextureWithMixTextureTypes)
 
     constexpr GLuint expectedValue_1 = 148;
     constexpr GLuint expectedValue_2 = 232;
-    GLuint outputValues[kResultSize];
+    std::array<GLuint, kResultSize> outputValues;
 
     glBindTexture(GL_TEXTURE_2D, texture[0]);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, kWidth, kHeight);
@@ -2095,7 +2088,7 @@ TEST_P(ComputeShaderTest, BindImageTextureWithMixTextureTypes)
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, texture[3], 0);
         EXPECT_GL_NO_ERROR();
-        glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+        glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
         EXPECT_GL_NO_ERROR();
 
         if (face == 4)
@@ -2212,14 +2205,14 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     constexpr GLuint kExpectedValue = 4;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < kWidth * kHeight; i++)
@@ -2335,7 +2328,7 @@ void main()
     EXPECT_GL_NO_ERROR();
     glUseProgram(program);
 
-    GLBuffer ssboIn[4];
+    std::array<GLBuffer, 4> ssboIn;
     GLBuffer ssboOut;
 
     const GLubyte data0[] = {0, 0, 0, 0x11, 0, 0, 0, 0x44, 0, 0, 0, 0x88, 0, 0, 0, 0x22};
@@ -2366,15 +2359,10 @@ void main()
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssboOut);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    auto actualOutput = static_cast<GLuint *>(
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(data0), GL_MAP_READ_BIT));
-    EXPECT_NE(actualOutput, nullptr);
-
-    GLuint expectedOutput[4] = {0xFF000000, 0x00FF0000, 0x0000FF00, 0x000000FF};
-    for (uint32_t i = 0; i < 4; i++)
-    {
-        EXPECT_EQ(actualOutput[i], expectedOutput[i]) << "Failed at index " << i;
-    }
+    std::array<GLuint, 4> expectedOutput = {0xFF000000, 0x00FF0000, 0x0000FF00, 0x000000FF};
+    auto actualOutput = MapBufferRange<const GLuint>(GL_SHADER_STORAGE_BUFFER, 0,
+                                                     sizeof(expectedOutput), GL_MAP_READ_BIT);
+    EXPECT_EQ(Span(expectedOutput), actualOutput);
 }
 
 // Test that uniform block with struct member in compute shader is supported.
@@ -2722,6 +2710,50 @@ void main()
                                       kExpectedValues);
 }
 
+// Verify that atomicOr() on mediump uint values with bit 15 set doesn't sign-extend the result.
+// 0x8159 is within the mediump uint range [0, 2^16-1], so it must not become 0xFFFF8159.
+TEST_P(ComputeShaderTest, AtomicOrMediumpUintHighBit)
+{
+    constexpr char kCS[] = R"(#version 310 es
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) buffer InOut
+{
+    mediump uint inputValues[4];
+    mediump uint result;
+    highp uint returnValue;
+};
+
+void main()
+{
+    for (int i = 0; i < 4; ++i)
+    {
+        atomicOr(result, inputValues[i]);
+    }
+    returnValue = atomicOr(result, inputValues[0]);
+})";
+
+    ANGLE_GL_COMPUTE_PROGRAM(program, kCS);
+    glUseProgram(program);
+
+    constexpr std::array<GLuint, 6> kInitData = {{0x8000u, 0x0100u, 0x0058u, 0x0001u, 0u, 0u}};
+    GLBuffer buffer;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(kInitData), kInitData.data(), GL_STATIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    EXPECT_GL_NO_ERROR();
+
+    auto data = MapBufferRange<const GLuint>(GL_SHADER_STORAGE_BUFFER, 0, sizeof(kInitData),
+                                             GL_MAP_READ_BIT);
+    ASSERT_FALSE(data.empty());
+    EXPECT_EQ(0x8159u, data[4]);
+    EXPECT_EQ(0x8159u, data[5]);
+    glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    EXPECT_GL_NO_ERROR();
+}
+
 // Verify using nested atomic functions in expressions.
 TEST_P(ComputeShaderTest, AtomicFunctionsReturnWithMultipleTypes)
 {
@@ -2805,9 +2837,9 @@ void main()
 
     GLint uniformBufferIndex = glGetUniformBlockIndex(program, "uni");
     EXPECT_NE(uniformBufferIndex, -1);
-    GLuint data[4] = {201, 202, 203, 204};
+    std::array<GLuint, 4> data = {201, 202, 203, 204};
     glBindBuffer(GL_UNIFORM_BUFFER, buffer);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof(GLuint) * 4, data, GL_STATIC_DRAW);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof(GLuint) * 4, data.data(), GL_STATIC_DRAW);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, buffer);
     glUniformBlockBinding(program, uniformBufferIndex, 0);
     EXPECT_GL_NO_ERROR();
@@ -2819,13 +2851,13 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight * 4];
+    std::array<GLuint, kWidth * kHeight * 4> outputValues;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, kWidth, kHeight, GL_RGBA_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RGBA_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < kWidth * kHeight * 4; i++)
@@ -3263,66 +3295,11 @@ TEST_P(ComputeShaderTestES3, NotSupported)
 {
     // Allow the system EGL to skip the test if the context version is not exactly 3.0, which is
     // possible when the driver does not support "EGL_ANGLE_create_context_backwards_compatible".
-    ANGLE_SKIP_TEST_IF(isDriverSystemEgl() &&
-                       (getClientMajorVersion() > 3 ||
-                        (getClientMajorVersion() == 3 && getClientMinorVersion() >= 1)));
+    ANGLE_SKIP_TEST_IF(isAtLeastClientVersion(3, 1));
 
     GLuint computeShaderHandle = glCreateShader(GL_COMPUTE_SHADER);
     EXPECT_EQ(0u, computeShaderHandle);
     EXPECT_GL_ERROR(GL_INVALID_ENUM);
-}
-
-// The contents of shared variables should be cleared to zero at the beginning of shader execution.
-TEST_P(WebGL2ComputeTest, sharedVariablesShouldBeZero)
-{
-    // http://anglebug.com/40644676
-    ANGLE_SKIP_TEST_IF(IsD3D11());
-
-    // Fails on Android, AMD/windows and Intel/windows.  Probably works by chance on other
-    // platforms, so suppressing on all platforms to avoid possible flakiness.
-    // http://anglebug.com/42262513
-    ANGLE_SKIP_TEST_IF(IsVulkan());
-
-    // http://anglebug.com/40096654
-    ANGLE_SKIP_TEST_IF(IsAndroid() && IsOpenGLES());
-    ANGLE_SKIP_TEST_IF(IsOpenGL() &&
-                       ((getClientMajorVersion() == 3) && (getClientMinorVersion() >= 1)));
-
-    const char kCSShader[] = R"(#version 310 es
-layout (local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
-layout (r32ui, binding = 0) readonly uniform highp uimage2D srcImage;
-layout (r32ui, binding = 1) writeonly uniform highp uimage2D dstImage;
-struct S {
-    float f;
-    int i;
-    uint u;
-    bool b;
-    vec4 v[64];
-};
-
-shared S vars[16];
-void main()
-{
-    S zeroS;
-    zeroS.f = 0.0f;
-    zeroS.i = 0;
-    zeroS.u = 0u;
-    zeroS.b = false;
-    for (int i = 0; i < 64; i++)
-    {
-        zeroS.v[i] = vec4(0.0f);
-    }
-
-    uint tid = gl_LocalInvocationID.x + gl_LocalInvocationID.y * 4u;
-    uint value = (zeroS == vars[tid] ? 127u : 0u);
-    imageStore(dstImage, ivec2(gl_LocalInvocationID.xy), uvec4(value));
-})";
-
-    const std::array<GLuint, 16> inputData = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
-    const std::array<GLuint, 16> expectedValues = {
-        {127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127}};
-    runSharedMemoryTest<GLuint, 4, 4>(kCSShader, GL_R32UI, GL_UNSIGNED_INT, inputData,
-                                      expectedValues);
 }
 
 // Test uniform dirty in compute shader, and verify the contents.
@@ -3383,14 +3360,14 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth * kHeight];
+    std::array<GLuint, kWidth * kHeight> outputValues;
     GLuint expectedValue = 600;
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture[1], 0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < kWidth * kHeight; i++)
@@ -3429,7 +3406,7 @@ void main()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, kWidth, kHeight);
-    GLuint texels[kHeight][kWidth] = {{0}};
+    std::array<std::array<GLuint, kWidth>, kHeight> texels = {};
     for (unsigned int y = 0; y < kHeight; ++y)
     {
         for (unsigned int x = 0; x < kWidth; ++x)
@@ -3439,7 +3416,7 @@ void main()
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, kHeight, GL_RED_INTEGER, GL_UNSIGNED_INT,
-                    texels);
+                    texels.data());
     glBindTexture(GL_TEXTURE_2D, 0);
 
     // The array stride are rounded up to the base alignment of a vec4 for std140 layout.
@@ -3463,23 +3440,25 @@ void main()
 
     glDispatchCompute(1, 1, 1);
 
-    const GLuint *ptr1 = reinterpret_cast<const GLuint *>(glMapBufferRange(
-        GL_SHADER_STORAGE_BUFFER, 0, kWidth * kHeight * kArrayStride, GL_MAP_READ_BIT));
+    auto mapped1 = MapBufferRange<const GLuint>(GL_SHADER_STORAGE_BUFFER, 0,
+                                                kWidth * kHeight * kArrayStride, GL_MAP_READ_BIT);
     EXPECT_GL_NO_ERROR();
+    ASSERT_FALSE(mapped1.empty());
     for (unsigned int idx = 0; idx < kWidth * kHeight; idx++)
     {
-        EXPECT_EQ(idx + 2, *(ptr1 + idx * kArrayStride / 4));
+        EXPECT_EQ(idx + 2, mapped1[idx * kArrayStride / sizeof(GLuint)]);
     }
     glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
     glUniform1ui(glGetUniformLocation(program, "factor"), 3);
     glDispatchCompute(1, 1, 1);
 
-    const GLuint *ptr2 = reinterpret_cast<const GLuint *>(glMapBufferRange(
-        GL_SHADER_STORAGE_BUFFER, 0, kWidth * kHeight * kArrayStride, GL_MAP_READ_BIT));
+    auto mapped2 = MapBufferRange<const GLuint>(GL_SHADER_STORAGE_BUFFER, 0,
+                                                kWidth * kHeight * kArrayStride, GL_MAP_READ_BIT);
     EXPECT_GL_NO_ERROR();
+    ASSERT_FALSE(mapped2.empty());
     for (unsigned int idx = 0; idx < kWidth * kHeight; idx++)
     {
-        EXPECT_EQ(idx + 3, *(ptr2 + idx * kArrayStride / 4));
+        EXPECT_EQ(idx + 3, mapped2[idx * kArrayStride / sizeof(GLuint)]);
     }
 }
 
@@ -3527,14 +3506,14 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    GLuint outputValues[kWidth2 * kHeight2 * 4];
-    constexpr GLuint expectedValue[] = {4, 2};
+    std::array<GLuint, kWidth2 * kHeight2 * 4> outputValues;
+    constexpr std::array<GLuint, 2> expectedValue = {4, 2};
     glUseProgram(0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
 
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture[1], 0);
     EXPECT_GL_NO_ERROR();
-    glReadPixels(0, 0, kWidth2, kHeight2, GL_RGBA_INTEGER, GL_UNSIGNED_INT, outputValues);
+    glReadPixels(0, 0, kWidth2, kHeight2, GL_RGBA_INTEGER, GL_UNSIGNED_INT, outputValues.data());
     EXPECT_GL_NO_ERROR();
 
     for (int i = 0; i < kWidth2 * kHeight2; i++)
@@ -3703,8 +3682,7 @@ void main(void) {
     ANGLE_GL_PROGRAM(program, kVSSource, kFSSource);
     ANGLE_GL_COMPUTE_PROGRAM(csProgram, kCSSource);
     glBindAttribLocation(program, aPosLoc, "pos");
-    GLuint buffer;
-    glGenBuffers(1, &buffer);
+    GLBuffer buffer;
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     GLfloat vertices[] = {-1, -1, 1, -1, -1, 1, 1, 1};
     glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 8, vertices, GL_STATIC_DRAW);
@@ -3805,8 +3783,7 @@ void main(void) {
     GLuint aPosLoc = 0;
     ANGLE_GL_PROGRAM(program, kVSSource, kFSSource);
     glBindAttribLocation(program, aPosLoc, "pos");
-    GLuint buffer;
-    glGenBuffers(1, &buffer);
+    GLBuffer buffer;
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     GLfloat vertices[] = {-1, -1, 1, -1, -1, 1, 1, 1};
     glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 8, vertices, GL_STATIC_DRAW);
@@ -3876,8 +3853,7 @@ void main(void) {
     GLuint aPosLoc = 0;
     ANGLE_GL_PROGRAM(program, kVSSource, kFSSource);
     glBindAttribLocation(program, aPosLoc, "pos");
-    GLuint buffer;
-    glGenBuffers(1, &buffer);
+    GLBuffer buffer;
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     GLfloat vertices[] = {-1, -1, 1, -1, -1, 1, 1, 1};
     glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 8, vertices, GL_STATIC_DRAW);
@@ -3956,8 +3932,7 @@ void main(void) {
     GLuint aPosLoc = 0;
     ANGLE_GL_PROGRAM(program, kVSSource, kFSSource);
     glBindAttribLocation(program, aPosLoc, "pos");
-    GLuint buffer;
-    glGenBuffers(1, &buffer);
+    GLBuffer buffer;
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     GLfloat vertices[] = {-1, -1, 1, -1, -1, 1, 1, 1};
     glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 8, vertices, GL_STATIC_DRAW);
@@ -4074,19 +4049,20 @@ void main()
     GLBuffer ssbo;
     const std::vector<GLfloat> initialData(4, 0.0f);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, initialData.size() * sizeof(GLfloat), initialData.data(),
+    glBufferData(GL_SHADER_STORAGE_BUFFER, Span(initialData).size_bytes(), initialData.data(),
                  GL_STATIC_DRAW);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
     glDispatchCompute(1, 1, 1);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-    const GLfloat *ptr      = reinterpret_cast<const GLfloat *>(glMapBufferRange(
-        GL_SHADER_STORAGE_BUFFER, 0, initialData.size() * sizeof(GLfloat), GL_MAP_READ_BIT));
+    auto mapped = MapBufferRange<const GLfloat>(GL_SHADER_STORAGE_BUFFER, 0,
+                                                Span(initialData).size_bytes(), GL_MAP_READ_BIT);
+    ASSERT_FALSE(mapped.empty());
     angle::Vector4 expected = textureData.toNormalizedVector();
-    EXPECT_NEAR(expected[0], ptr[0], 0.001);
-    EXPECT_NEAR(expected[1], ptr[1], 0.001);
-    EXPECT_NEAR(expected[2], ptr[2], 0.001);
-    EXPECT_NEAR(expected[3], ptr[3], 0.001);
+    EXPECT_NEAR(expected[0], mapped[0], 0.001);
+    EXPECT_NEAR(expected[1], mapped[1], 0.001);
+    EXPECT_NEAR(expected[2], mapped[2], 0.001);
+    EXPECT_NEAR(expected[3], mapped[3], 0.001);
     EXPECT_GL_NO_ERROR();
 }
 
@@ -4146,11 +4122,12 @@ void main(void)
     EXPECT_GL_NO_ERROR();
 
     // read back
-    const GLuint *ptr = reinterpret_cast<const GLuint *>(
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 3 * kBytesPerComponent, GL_MAP_READ_BIT));
-    EXPECT_EQ(2u, ptr[0]);
-    EXPECT_EQ(2u, ptr[1]);
-    EXPECT_EQ(3u, ptr[2]);
+    auto mapped = MapBufferRange<const GLuint>(GL_SHADER_STORAGE_BUFFER, 0, 3 * kBytesPerComponent,
+                                               GL_MAP_READ_BIT);
+    ASSERT_FALSE(mapped.empty());
+    EXPECT_EQ(2u, mapped[0]);
+    EXPECT_EQ(2u, mapped[1]);
+    EXPECT_EQ(3u, mapped[2]);
 
     glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
 }
@@ -4199,9 +4176,10 @@ void main()
     EXPECT_GL_NO_ERROR();
 
     // read back
-    const GLint *ptr = reinterpret_cast<const GLint *>(
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 1 * kBytesPerComponent, GL_MAP_READ_BIT));
-    EXPECT_EQ(499500, ptr[0]);
+    auto mapped = MapBufferRange<const GLint>(GL_SHADER_STORAGE_BUFFER, 0, 1 * kBytesPerComponent,
+                                              GL_MAP_READ_BIT);
+    ASSERT_FALSE(mapped.empty());
+    EXPECT_EQ(499500, mapped[0]);
 
     glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
 }
@@ -4245,7 +4223,7 @@ void main(void) {
     ANGLE_GL_PROGRAM(program, kVSSource, kFSSource);
     glBindAttribLocation(program, aPosLoc, "pos");
 
-    unsigned char *data = new unsigned char[4 * getWindowWidth() * getWindowHeight()];
+    std::vector<uint8_t> data(4 * getWindowWidth() * getWindowHeight(), 0);
     for (int i = 0; i < getWindowWidth() * getWindowHeight(); i++)
     {
         data[i * 4]     = 0xff;
@@ -4258,7 +4236,7 @@ void main(void) {
     glTexStorage2D(GL_TEXTURE_2D, 2, GL_RGBA8, getWindowWidth(), getWindowHeight());
     // Clear the texture level 0 to Red.
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, getWindowWidth(), getWindowHeight(), GL_RGBA,
-                    GL_UNSIGNED_BYTE, data);
+                    GL_UNSIGNED_BYTE, data.data());
     for (int i = 0; i < getWindowWidth() * getWindowHeight(); i++)
     {
         data[i * 4]     = 0;
@@ -4268,8 +4246,7 @@ void main(void) {
     }
     // Clear the texture level 1 to Green.
     glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, getWindowWidth() / 2, getWindowHeight() / 2, GL_RGBA,
-                    GL_UNSIGNED_BYTE, data);
-    delete[] data;
+                    GL_UNSIGNED_BYTE, data.data());
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glUseProgram(program);
@@ -4318,6 +4295,68 @@ void main(void) {
     EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
     EXPECT_PIXEL_COLOR_EQ(1, 1, GLColor::green);
     EXPECT_PIXEL_COLOR_EQ(getWindowWidth() / 2 - 1, getWindowHeight() / 2 - 1, GLColor::green);
+}
+
+// Test that writes via compute are visible to draw call
+TEST_P(ComputeShaderTest, DispatchDrawBlend)
+{
+    const char kCS[] = R"(#version 310 es
+layout(local_size_x=1, local_size_y=1) in;
+layout(rgba8, binding = 0) writeonly uniform highp image2D image;
+uniform vec4 color;
+void main()
+{
+    imageStore(image, ivec2(0, 0), color);
+})";
+
+    ANGLE_GL_COMPUTE_PROGRAM(imageWrite, kCS);
+    ANGLE_GL_PROGRAM(drawRed, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+
+    glUseProgram(imageWrite);
+    const GLint uniLoc = glGetUniformLocation(imageWrite, "color");
+
+    for (const GLboolean layered : {GL_FALSE, GL_TRUE})
+    {
+        GLTexture texture;
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+
+        GLFramebuffer fbo;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+
+        // Leave the texture intentionally uninitialized, it's initialized by the compute shader.
+        glBindImageTexture(0, texture, 0, layered, 0, GL_WRITE_ONLY, GL_RGBA8);
+
+        // Use with compute shader once; in the Vulkan backend, this may recreate the image's
+        // backing storage (which at the time of writing this comment, copies the undefined values
+        // from the existing image into a new image, marking it as having defined values).
+        // glInvalidateFramebuffer is used to mark the contents undefined again.
+        glUseProgram(imageWrite);
+        glUniform4f(uniLoc, 0, 1, 0, 1);
+        glDispatchCompute(1, 1, 1);
+        EXPECT_GL_NO_ERROR();
+
+        constexpr std::array<GLenum, 1> kDiscard = {GL_COLOR_ATTACHMENT0};
+        glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, kDiscard.data());
+
+        // Dispatch again, which is supposed to make the contents defined.
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        glUniform4f(uniLoc, 0, 0, 1, 1);
+        glDispatchCompute(1, 1, 1);
+        EXPECT_GL_NO_ERROR();
+
+        // Blend into it after the CS write
+        glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        drawQuad(drawRed, essl1_shaders::PositionAttrib(), 0.0f);
+
+        EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::magenta) << "Layered? " << layered;
+        ASSERT_GL_NO_ERROR();
+    }
 }
 
 // Test that maxComputeWorkGroupCount is valid number.
@@ -4467,8 +4506,9 @@ void main() {
 
     // Verify that the atomic counter has the expected value.
     glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, atomicCounterBuffer);
-    GLuint *mappedBuffer = static_cast<GLuint *>(
-        glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(GLuint), GL_MAP_READ_BIT));
+    auto mappedBuffer =
+        MapBufferRange<const GLuint>(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof(GLuint), GL_MAP_READ_BIT);
+    ASSERT_FALSE(mappedBuffer.empty());
     EXPECT_EQ(kVertexCount * 2, mappedBuffer[0]);
     glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
 }
@@ -5025,16 +5065,18 @@ void main()
 
     // Map the buffers for read and write.
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, coherentBuffer);
-    uint32_t *coherentMapped = reinterpret_cast<uint32_t *>(glMapBufferRange(
+    auto coherentMapped = MapBufferRange<uint32_t>(
         GL_SHADER_STORAGE_BUFFER, 0, sizeof(kInitData),
-        GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT));
+        GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT);
     ASSERT_GL_NO_ERROR();
+    ASSERT_FALSE(coherentMapped.empty());
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, nonCoherentBuffer);
-    uint32_t *nonCoherentMapped = reinterpret_cast<uint32_t *>(
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(kInitData),
-                         GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT));
+    auto nonCoherentMapped =
+        MapBufferRange<uint32_t>(GL_SHADER_STORAGE_BUFFER, 0, sizeof(kInitData),
+                                 GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT);
     ASSERT_GL_NO_ERROR();
+    ASSERT_FALSE(nonCoherentMapped.empty());
 
     constexpr std::array<uint32_t, 4> kCoherentExpectedData = {
         0x12354678u,
@@ -5138,23 +5180,19 @@ void main()
 
     // Map the buffer and write to it.
     constexpr std::array<float, 4> kMapData = {0.0, 0.0, 1.0, 1.0};
-    void *mappedBuffer =
-        glMapBufferRange(GL_TEXTURE_BUFFER, 0, sizeof(GLuint) * 3, GL_MAP_WRITE_BIT);
-    memcpy(mappedBuffer, kMapData.data(), sizeof(kMapData));
+    auto writeBuffer =
+        MapBufferRange<float>(GL_TEXTURE_BUFFER, 0, sizeof(kMapData), GL_MAP_WRITE_BIT);
+    ASSERT_FALSE(writeBuffer.empty());
+    writeBuffer.copy_from(Span(kMapData));
     glUnmapBuffer(GL_TEXTURE_BUFFER);
 
     glFinish();
 
     // Read back and verify buffer data.
-    std::array<float, 4> bufferData = {0};
-    mappedBuffer = glMapBufferRange(GL_TEXTURE_BUFFER, 0, sizeof(GLuint) * 3, GL_MAP_READ_BIT);
-    memcpy(bufferData.data(), mappedBuffer, sizeof(bufferData));
+    auto mappedBuffer =
+        MapBufferRange<const float>(GL_TEXTURE_BUFFER, 0, sizeof(kMapData), GL_MAP_READ_BIT);
+    EXPECT_EQ(Span(kMapData), mappedBuffer);
     glUnmapBuffer(GL_TEXTURE_BUFFER);
-
-    EXPECT_EQ(bufferData[0], kMapData[0]);
-    EXPECT_EQ(bufferData[1], kMapData[1]);
-    EXPECT_EQ(bufferData[2], kMapData[2]);
-    EXPECT_EQ(bufferData[3], kMapData[3]);
 }
 
 // Test compute shader write to texture buffer followed by texSubData and followed by compute shader
@@ -5262,26 +5300,25 @@ void main()
         glBufferSubData(GL_TEXTURE_BUFFER, kOffset1, kMiddlePaddingSize, kPaddingValues.data());
 
         // Read back and verify buffer data.
-        const GLbyte *mappedBuffer = reinterpret_cast<const GLbyte *>(
-            glMapBufferRange(GL_TEXTURE_BUFFER, 0, kBufferSize, GL_MAP_READ_BIT));
-
-        const GLfloat *ptr0 = reinterpret_cast<const GLfloat *>(mappedBuffer);
-        EXPECT_EQ(ptr0[0], kComputeShaderData1[0]);
-        EXPECT_EQ(ptr0[1], kComputeShaderData1[1]);
-        EXPECT_EQ(ptr0[2], kComputeShaderData1[2]);
-        EXPECT_EQ(ptr0[3], kComputeShaderData1[3]);
-
-        const GLuint *ptr1 = reinterpret_cast<const GLuint *>(mappedBuffer + kOffset1);
-        for (unsigned int idx = 0; idx < kMiddlePaddingSize / sizeof(unsigned int); idx++)
+        ANGLE_ENABLE_STRUCT_PADDING_WARNINGS
+        struct MappedData
         {
-            EXPECT_EQ(ptr1[idx], kMiddlePaddingValue);
-        }
+            std::array<GLfloat, 4> shaderData1;
+            std::array<GLuint, kMiddlePaddingSize / sizeof(GLuint)> padding;
+            std::array<GLfloat, 4> shaderData2;
+        };
+        ANGLE_DISABLE_STRUCT_PADDING_WARNINGS
+        auto mappedBuffer =
+            MapBufferRange<const MappedData>(GL_TEXTURE_BUFFER, 0, kBufferSize, GL_MAP_READ_BIT);
+        ASSERT_FALSE(mappedBuffer.empty());
+        const MappedData &mappedData = mappedBuffer[0];
 
-        const GLfloat *ptr2 = reinterpret_cast<const GLfloat *>(mappedBuffer + kOffset2);
-        EXPECT_EQ(ptr2[0], kComputeShaderData2[0]);
-        EXPECT_EQ(ptr2[1], kComputeShaderData2[1]);
-        EXPECT_EQ(ptr2[2], kComputeShaderData2[2]);
-        EXPECT_EQ(ptr2[3], kComputeShaderData2[3]);
+        EXPECT_EQ(mappedData.shaderData1, kComputeShaderData1);
+        for (GLuint value : mappedData.padding)
+        {
+            EXPECT_EQ(value, kMiddlePaddingValue);
+        }
+        EXPECT_EQ(mappedData.shaderData2, kComputeShaderData2);
 
         glUnmapBuffer(GL_TEXTURE_BUFFER);
         EXPECT_GL_NO_ERROR();
@@ -5371,13 +5408,13 @@ void main()
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-    const GLfloat *ptr = reinterpret_cast<const GLfloat *>(
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 16, GL_MAP_READ_BIT));
+    auto mapped = MapBufferRange<const GLfloat>(GL_SHADER_STORAGE_BUFFER, 0, 16, GL_MAP_READ_BIT);
+    ASSERT_FALSE(mapped.empty());
 
     EXPECT_GL_NO_ERROR();
-    for (unsigned int idx = 0; idx < 4; idx++)
+    for (GLfloat value : mapped)
     {
-        EXPECT_EQ(1.0, *(ptr + idx));
+        EXPECT_EQ(1.0, value);
     }
 
     // Step3: use the first program sample texture again
@@ -5472,13 +5509,13 @@ void main()
     glDispatchCompute(1, 1, 1);
 
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
-    const GLfloat *ptr = reinterpret_cast<const GLfloat *>(
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 16, GL_MAP_READ_BIT));
+    auto mapped = MapBufferRange<const GLfloat>(GL_SHADER_STORAGE_BUFFER, 0, 16, GL_MAP_READ_BIT);
+    ASSERT_FALSE(mapped.empty());
 
     EXPECT_GL_NO_ERROR();
-    for (unsigned int idx = 0; idx < 4; idx++)
+    for (GLfloat value : mapped)
     {
-        EXPECT_EQ(1.0, *(ptr + idx));
+        EXPECT_EQ(1.0, value);
     }
 }
 
@@ -5590,17 +5627,18 @@ TEST_P(ComputeShaderTest, SSBOAliasOverWrite)
     // verify the result
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, resultBuffer);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    void *mappedResults =
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, outputBufferSizeInBytes, GL_MAP_READ_BIT);
+    auto mappedResults = MapBufferRange<const int32_t>(GL_SHADER_STORAGE_BUFFER, 0,
+                                                       outputBufferSizeInBytes, GL_MAP_READ_BIT);
+    ASSERT_FALSE(mappedResults.empty());
     std::vector<int32_t> results(outputBufferElementsCount);
-    memcpy(results.data(), mappedResults, outputBufferSizeInBytes);
+    Span(results).copy_from(mappedResults);
     glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
     ASSERT_GL_NO_ERROR();
 
     bool error = false;
-    for (int index = 0; index < static_cast<int>(results.size()); ++index)
+    for (int result : results)
     {
-        if (results[index] != 1)
+        if (result != 1)
         {
             error = true;
         }
@@ -5650,16 +5688,17 @@ TEST_P(ComputeShaderTest, AtomicOpPreviousValueAssignedToSSBO)
     // verify the result
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, resultBuffer);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    void *mappedResults =
-        glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, outputBufferSizeInBytes, GL_MAP_READ_BIT);
+    auto mappedResults = MapBufferRange<const int32_t>(GL_SHADER_STORAGE_BUFFER, 0,
+                                                       outputBufferSizeInBytes, GL_MAP_READ_BIT);
+    ASSERT_FALSE(mappedResults.empty());
     std::vector<int32_t> results(outputBufferElementsCount);
-    memcpy(results.data(), mappedResults, outputBufferSizeInBytes);
+    Span(results).copy_from(mappedResults);
     glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
     ASSERT_GL_NO_ERROR();
 
-    for (int index = 0; index < static_cast<int>(results.size()); ++index)
+    for (int result : results)
     {
-        EXPECT_EQ(results[index], 0);
+        EXPECT_EQ(result, 0);
     }
 }
 
@@ -5715,14 +5754,82 @@ void main()
     EXPECT_GL_NO_ERROR();
 }
 
+// Test reading from a storage image that was bound to a deleted texture.
+TEST_P(ComputeShaderTest, DeleteTextureBoundToImageUnit)
+{
+    constexpr char kShader[] = R"(#version 310 es
+layout(local_size_x=1) in;
+layout(r32f, binding=0) uniform highp readonly image2D img;
+layout(std430, binding=1) buffer Out {
+    float val;
+} out_data;
+
+void main() {
+    out_data.val = imageLoad(img, ivec2(0,0)).x;
+})";
+
+    ANGLE_GL_COMPUTE_PROGRAM(program, kShader);
+    glUseProgram(program);
+
+    // Create a texture and fill it with a value.
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 1, 1);
+    float initValue = 1.0f;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED, GL_FLOAT, &initValue);
+
+    // Bind it to an image unit.
+    glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+
+    // Create a buffer for output.
+    GLBuffer buf;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, buf);
+
+    // Dispatch once to synchronize all dirty bits.
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    // Verify output is 1.0.
+    {
+        auto mapped = MapBufferRange<const float>(GL_SHADER_STORAGE_BUFFER, 0, sizeof(float),
+                                                  GL_MAP_READ_BIT);
+        ASSERT_FALSE(mapped.empty());
+        const float result = mapped[0];
+        glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        EXPECT_EQ(1.0f, result);
+    }
+
+    // Delete the texture. This should detach it from the image unit.
+    tex.reset();
+
+    // Reset the buffer to another value and dispatch again.
+    float resetValue = 0.5f;
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(float), &resetValue);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    // Verify output is 0.0 (null image).
+    {
+        auto mapped = MapBufferRange<const float>(GL_SHADER_STORAGE_BUFFER, 0, sizeof(float),
+                                                  GL_MAP_READ_BIT);
+        ASSERT_FALSE(mapped.empty());
+        const float result = mapped[0];
+        glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        EXPECT_EQ(0.0f, result);
+    }
+
+    EXPECT_GL_NO_ERROR();
+}
+
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(ComputeShaderTest);
-ANGLE_INSTANTIATE_TEST_ES31(ComputeShaderTest);
+ANGLE_INSTANTIATE_TEST_ES31_AND(ComputeShaderTest,
+                                ES31_VULKAN().enable(Feature::ForceRobustResourceInit),
+                                ES31_VULKAN().enable(Feature::AvoidRelaxedPrecisionOnIntegers));
 
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(ComputeShaderTestES3);
 ANGLE_INSTANTIATE_TEST_ES3(ComputeShaderTestES3);
-
-GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(WebGL2ComputeTest);
-ANGLE_INSTANTIATE_TEST_ES31(WebGL2ComputeTest);
 
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(StorageImageRenderProgramTest);
 ANGLE_INSTANTIATE_TEST_ES31(StorageImageRenderProgramTest);

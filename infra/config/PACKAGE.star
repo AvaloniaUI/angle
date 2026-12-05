@@ -24,6 +24,17 @@ pkg.depend(
         repo = "infra/chromium",
         ref = "refs/heads/main",
         path = "starlark-libs/chromium-luci",
-        revision = "31c5420c99c320603429ad3bde362ec935cb5c78",
+        revision = "0c94eca41017b13a587598dcf9db7d378477304d",
+    ),
+)
+
+pkg.depend(
+    name = "@chromium-targets",
+    source = pkg.source.googlesource(
+        host = "chromium",
+        repo = "chromium/src",
+        ref = "refs/heads/main",
+        path = "infra/config/targets",
+        revision = "275faa581d2362e62a4750d2bf8c36a3678de903",
     ),
 )

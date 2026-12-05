@@ -5,6 +5,7 @@
 import("../../gni/angle.gni")
 
 angle_unittests_sources = [
+  "../../util/test_blob_cache_unittest.cpp",
   "../../util/test_utils_unittest.cpp",
   "../../util/test_utils_unittest_helper.h",
   "../common/BinaryStream_unittest.cpp",
@@ -23,6 +24,8 @@ angle_unittests_sources = [
   "../common/hash_utils_unittest.cpp",
   "../common/mathutil_unittest.cpp",
   "../common/matrix_utils_unittest.cpp",
+  "../common/partition_alloc/raw_ptr_unittest.cpp",
+  "../common/partition_alloc/raw_ref_unittest.cpp",
   "../common/span_unittest.cpp",
   "../common/span_util_unittest.cpp",
   "../common/string_utils_unittest.cpp",
@@ -49,6 +52,7 @@ angle_unittests_sources = [
   "../libANGLE/ResourceManager_unittest.cpp",
   "../libANGLE/ResourceMap_unittest.cpp",
   "../libANGLE/SizedMRUCache_unittest.cpp",
+  "../libANGLE/Stream_unittest.cpp",
   "../libANGLE/Surface_unittest.cpp",
   "../libANGLE/TransformFeedback_unittest.cpp",
   "../libANGLE/UnlockedTailCall_unittest.cpp",
@@ -95,22 +99,20 @@ angle_unittests_compiler_tests_sources = [
   "compiler_tests/FloatLex_test.cpp",
   "compiler_tests/GeometryShader_test.cpp",
   "compiler_tests/GlFragDataNotModified_test.cpp",
+  "compiler_tests/HashNames_test.cpp",
   "compiler_tests/ImmutableString_test.cpp",
   "compiler_tests/IntermNode_test.cpp",
   "compiler_tests/NV_draw_buffers_test.cpp",
   "compiler_tests/Parse_test.cpp",
   "compiler_tests/PruneEmptyCases_test.cpp",
   "compiler_tests/PruneEmptyDeclarations_test.cpp",
-  "compiler_tests/PruneNoOps_test.cpp",
   "compiler_tests/PrunePureLiteralStatements_test.cpp",
   "compiler_tests/PruneUnusedFunctions_test.cpp",
   "compiler_tests/QualificationOrderESSL31_test.cpp",
   "compiler_tests/QualificationOrder_test.cpp",
   "compiler_tests/RecordConstantPrecision_test.cpp",
-  "compiler_tests/RegenerateStructNames_test.cpp",
   "compiler_tests/RemoveUnreferencedVariables_test.cpp",
   "compiler_tests/SamplerMultisample_test.cpp",
-  "compiler_tests/SeparateDeclarations_test.cpp",
   "compiler_tests/ShCompile_test.cpp",
   "compiler_tests/ShaderValidation_test.cpp",
   "compiler_tests/ShaderVariable_test.cpp",
@@ -127,17 +129,20 @@ angle_unittests_compiler_tests_sources = [
 angle_unittests_glsl_mac_sources =
     [ "compiler_tests/UnfoldShortCircuitAST_test.cpp" ]
 
-# TODO(jmadill): should probably call this windows sources
-angle_unittests_hlsl_sources = [
-  "compiler_tests/HLSLOutput_test.cpp",
-  "compiler_tests/UnrollFlatten_test.cpp",
+angle_unittests_hlsl_sources = [ "compiler_tests/UnrollFlatten_test.cpp" ]
+
+angle_unittests_gl_sources = [
+  "../libANGLE/renderer/gl/DisplayGL_unittest.cpp",
+  "../libANGLE/renderer/gl/StateManagerGL_unittest.cpp",
+  "../libANGLE/renderer/gl/renderergl_utils_unittest.cpp",
 ]
 
-angle_unittests_gl_sources =
-    [ "../libANGLE/renderer/gl/DisplayGL_unittest.cpp" ]
+angle_unittests_vulkan_sources =
+    [ "../libANGLE/renderer/vulkan/vk_pipeline_binary_cache_unittest.cpp" ]
 
 angle_unittests_msl_sources = [
   "../common/apple/ObjCPtr_test.mm",
+  "../libANGLE/renderer/metal/VertexArrayMtl_unittest.mm",
   "../tests/compiler_tests/MSLOutput_test.cpp",
 ]
 
@@ -147,4 +152,12 @@ angle_unittests_sources += [ "compiler_tests/ImmutableString_test_autogen.cpp" ]
 
 if (!is_android && !is_fuchsia && !is_ios) {
   angle_unittests_sources += [ "test_utils/runner/TestSuite_unittest.cpp" ]
+}
+
+if (is_linux || is_chromeos) {
+  angle_unittests_sources += [ "../common/linux/window_system_unittest.cpp" ]
+}
+
+if (angle_enable_vulkan) {
+  angle_unittests_sources += [ "../common/vulkan/vulkan_icd_unittest.cpp" ]
 }

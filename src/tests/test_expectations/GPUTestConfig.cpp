@@ -449,12 +449,6 @@ inline bool IsNVIDIAGTX1660()
     return (IsNVIDIA() && IsDeviceIdGPU("0x2184"));
 }
 
-// Check whether the backend API has been set to D3D9 in the constructor
-inline bool IsD3D9(const GPUTestConfig::API &api)
-{
-    return (api == GPUTestConfig::kAPID3D9);
-}
-
 // Check whether the backend API has been set to D3D11 in the constructor
 inline bool IsD3D11(const GPUTestConfig::API &api)
 {
@@ -543,7 +537,6 @@ GPUTestConfig::GPUTestConfig(bool isSwiftShader)
     mConditions[kConditionRelease] = IsRelease();
     mConditions[kConditionDebug]   = IsDebug();
     // If no API provided, pass these conditions by default
-    mConditions[kConditionD3D9]      = true;
     mConditions[kConditionD3D11]     = true;
     mConditions[kConditionGLDesktop] = true;
     mConditions[kConditionGLES]      = true;
@@ -586,9 +579,11 @@ GPUTestConfig::GPUTestConfig(bool isSwiftShader)
 #ifdef ANGLE_IR
     // The IR can be disabled at runtime, but we can't detect that.  For the purposes of test
     // expectations, especially for deqp, assume that if the IR is built, it's used.
-    mConditions[kConditionIR] = true;
+    mConditions[kConditionIR]  = true;
+    mConditions[kConditionAST] = false;
 #else
-    mConditions[kConditionIR] = false;
+    mConditions[kConditionIR]  = false;
+    mConditions[kConditionAST] = true;
 #endif
 }
 
@@ -596,7 +591,6 @@ GPUTestConfig::GPUTestConfig(bool isSwiftShader)
 GPUTestConfig::GPUTestConfig(const API &api, uint32_t preRotation)
     : GPUTestConfig(IsSwiftShader(api))
 {
-    mConditions[kConditionD3D9]      = IsD3D9(api);
     mConditions[kConditionD3D11]     = IsD3D11(api);
     mConditions[kConditionGLDesktop] = IsGLDesktop(api);
     mConditions[kConditionGLES]      = IsGLES(api);

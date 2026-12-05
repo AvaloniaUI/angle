@@ -11,6 +11,7 @@
 #include "libANGLE/AttributeMap.h"
 #include "libANGLE/Context.h"
 #include "libANGLE/Display.h"
+#include "libANGLE/LoggingAnnotator.h"
 #include "libANGLE/Surface.h"
 #include "libANGLE/renderer/gl/ContextGL.h"
 #include "libANGLE/renderer/gl/RendererGL.h"
@@ -83,6 +84,17 @@ std::string SanitizeVersionString(std::string versionString, bool isES, bool inc
     return result.str();
 }
 
+bool ThreadSafeDisplayGL::testDeviceLost()
+{
+    return false;
+}
+
+egl::Error ThreadSafeDisplayGL::restoreLostDevice(const egl::ThreadSafeDisplay *display)
+{
+    UNIMPLEMENTED();
+    return egl::Error(EGL_BAD_DISPLAY);
+}
+
 DisplayGL::DisplayGL(const egl::DisplayState &state) : DisplayImpl(state) {}
 
 DisplayGL::~DisplayGL() {}
@@ -112,27 +124,18 @@ SurfaceImpl *DisplayGL::createPbufferFromClientBuffer(const egl::SurfaceState &s
     return nullptr;
 }
 
-StreamProducerImpl *DisplayGL::createStreamProducerD3DTexture(
-    egl::Stream::ConsumerType consumerType,
-    const egl::AttributeMap &attribs)
-{
-    UNIMPLEMENTED();
-    return nullptr;
-}
-
 ShareGroupImpl *DisplayGL::createShareGroup(const egl::ShareGroupState &state)
 {
     return new ShareGroupGL(state);
 }
 
-egl::Error DisplayGL::makeCurrent(egl::Display *display,
-                                  egl::Surface *drawSurface,
-                                  egl::Surface *readSurface,
-                                  gl::Context *context)
+egl::Error ThreadSafeDisplayGL::makeCurrent(egl::Surface *drawSurface,
+                                            egl::Surface *readSurface,
+                                            gl::Context *context)
 {
     // Ensure that the correct global DebugAnnotator is installed when the end2end tests change
     // the ANGLE back-end (done frequently).
-    display->setGlobalDebugAnnotator();
+    angle::SetGlobalDebugAnnotator();
 
     if (!context)
     {
@@ -169,7 +172,7 @@ void DisplayGL::generateExtensions(egl::DisplayExtensions *outExtensions) const
         getRenderer()->getFunctions()->standard == STANDARD_GL_ES;
 }
 
-egl::Error DisplayGL::makeCurrentSurfaceless(gl::Context *context)
+egl::Error ThreadSafeDisplayGL::makeCurrentSurfaceless(gl::Context *context)
 {
     UNIMPLEMENTED();
     return egl::NoError();

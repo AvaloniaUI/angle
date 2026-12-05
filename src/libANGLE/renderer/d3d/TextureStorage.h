@@ -51,8 +51,19 @@ class TextureStorage : public angle::Subject
     virtual bool isManaged() const                    = 0;
     virtual bool supportsNativeMipmapFunction() const = 0;
     virtual int getLevelCount() const                 = 0;
+    virtual int getLevelWidth(int mipLevel) const     = 0;
+    virtual int getLevelHeight(int mipLevel) const    = 0;
+    virtual int getLevelDepth(int mipLevel) const     = 0;
+    virtual GLenum getFormat() const                  = 0;
 
     virtual bool isMultiplanar(const gl::Context *context) = 0;
+
+    // Returns an error if glTexSubImage*() can't update the storage. Checked before anything is
+    // modified.
+    virtual angle::Result checkSubImageSupported(const gl::Context *context)
+    {
+        return angle::Result::Continue;
+    }
 
     virtual angle::Result findRenderTarget(const gl::Context *context,
                                            const gl::ImageIndex &index,
@@ -74,12 +85,10 @@ class TextureStorage : public angle::Subject
                                   const gl::PixelUnpackState &unpack,
                                   const uint8_t *pixelData)          = 0;
 
-    // This is a no-op for most implementations of TextureStorage. Some (e.g. TextureStorage11_2D)
-    // might override it.
-    virtual angle::Result useLevelZeroWorkaroundTexture(const gl::Context *context,
-                                                        bool useLevelZeroTexture);
-
     virtual void invalidateTextures() {}
+
+    virtual void markLevelDirty(int mipLevel) {}
+    virtual void markDirty() {}
 
     // Called by outer object when label has changed via KHR_debug extension
     void setLabel(const std::string &newLabel);
@@ -92,12 +101,6 @@ class TextureStorage : public angle::Subject
 };
 
 inline angle::Result TextureStorage::onDestroy(const gl::Context *context)
-{
-    return angle::Result::Continue;
-}
-
-inline angle::Result TextureStorage::useLevelZeroWorkaroundTexture(const gl::Context *context,
-                                                                   bool useLevelZeroTexture)
 {
     return angle::Result::Continue;
 }

@@ -8,10 +8,6 @@
 //      MTLCommandEncoder's wrappers.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_libc_calls
-#endif
-
 #include "libANGLE/renderer/metal/mtl_command_buffer.h"
 
 #include <cassert>
@@ -24,6 +20,7 @@
 #endif
 
 #include "common/debug.h"
+#include "common/unsafe_buffers.h"
 #include "libANGLE/renderer/metal/mtl_occlusion_query_pool.h"
 #include "libANGLE/renderer/metal/mtl_resources.h"
 #include "libANGLE/renderer/metal/mtl_utils.h"
@@ -31,12 +28,12 @@
 // Use to compare the new values with the values already set in the command encoder:
 static inline bool operator==(const MTLViewport &lhs, const MTLViewport &rhs)
 {
-    return memcmp(&lhs, &rhs, sizeof(lhs)) == 0;
+    return ANGLE_UNSAFE_TODO(memcmp(&lhs, &rhs, sizeof(lhs))) == 0;
 }
 
 static inline bool operator==(const MTLScissorRect &lhs, const MTLScissorRect &rhs)
 {
-    return memcmp(&lhs, &rhs, sizeof(lhs)) == 0;
+    return ANGLE_UNSAFE_TODO(memcmp(&lhs, &rhs, sizeof(lhs))) == 0;
 }
 
 namespace rx
@@ -358,7 +355,7 @@ inline void DrawIndexedInstancedBaseVertexBaseInstanceCmd(id<MTLRenderCommandEnc
     id<MTLBuffer> indexBuffer      = stream->fetch<id<MTLBuffer>>();
     size_t bufferOffset            = stream->fetch<size_t>();
     uint32_t instances             = stream->fetch<uint32_t>();
-    uint32_t baseVertex            = stream->fetch<uint32_t>();
+    int32_t baseVertex             = stream->fetch<int32_t>();
     uint32_t baseInstance          = stream->fetch<uint32_t>();
     [encoder drawIndexedPrimitives:primitiveType
                         indexCount:indexCount
@@ -480,6 +477,21 @@ void AtomicSerial::storeMaxValue(uint64_t value)
     while (prevValue < value &&
            !mValue.compare_exchange_weak(prevValue, value, std::memory_order_release,
                                          std::memory_order_consume))
+    {
+    }
+}
+
+// AtomicCommandBufferError implementation
+void AtomicCommandBufferError::store(MTLCommandBufferError value)
+{
+    // Do not overwrite an existing non-OOM GPU fault error (e.g. Timeout, PageFault,
+    // DeviceRemoved) with a subsequent error (such as NotPermitted from rejected follow-up
+    // submissions or OutOfMemory) so the root-cause fault is preserved until popped.
+    MTLCommandBufferError prevError = mValue.load(std::memory_order_relaxed);
+    while (
+        (prevError == MTLCommandBufferErrorNone || prevError == MTLCommandBufferErrorOutOfMemory) &&
+        !mValue.compare_exchange_weak(prevError, value, std::memory_order_release,
+                                      std::memory_order_consume))
     {
     }
 }
@@ -1441,7 +1453,9 @@ bool RenderCommandEncoder::finalizeLoadStoreAction(
 
     // Check if we need to disable MTLLoadActionLoad & MTLStoreActionStore
     mtl::TextureRef mainTextureRef = cppRenderPassAttachment.getImplicitMSTextureIfAvailOrTexture();
-    ASSERT(mainTextureRef->get() == objCRenderPassAttachment.texture);
+    ASSERT(mainTextureRef->get() == objCRenderPassAttachment.texture ||
+           std::get<0>(mainTextureRef->getRootParentAndRelativeLevelSlice(kZeroNativeMipLevel, 0))
+                   ->get() == objCRenderPassAttachment.texture);
     if (mainTextureRef->shouldNotLoadStore())
     {
         // Disable Load.
@@ -1529,8 +1543,7 @@ void RenderCommandEncoder::endEncodingImpl(bool considerDiscardSimulation)
                                 objCRenderPassDesc.stencilAttachment))
         hasAttachment = true;
 
-    // Set visibility result buffer
-    if (mOcclusionQueryPool.getNumRenderPassAllocatedQueries())
+    if (mOcclusionQueryPool.hasPendingVisibilityResults())
     {
         objCRenderPassDesc.visibilityResultBuffer =
             mOcclusionQueryPool.getRenderPassVisibilityPoolBuffer()->get();
@@ -1576,8 +1589,11 @@ void RenderCommandEncoder::endEncodingImpl(bool considerDiscardSimulation)
     }
 #endif
 
-    // reset state
-    mRenderPassDesc = RenderPassDesc();
+    // Reset the C++ render pass descriptor, then use convertToMetalDesc() to reset the cached
+    // Objective-C render pass descriptor.
+    const uint32_t numColorAttachments = mRenderPassDesc.numColorAttachments;
+    mRenderPassDesc                    = RenderPassDesc();
+    mRenderPassDesc.convertToMetalDesc(objCRenderPassDesc, numColorAttachments);
     mStateCache.reset();
 }
 
@@ -2199,7 +2215,7 @@ RenderCommandEncoder &RenderCommandEncoder::drawIndexedInstancedBaseVertexBaseIn
     const BufferRef &indexBuffer,
     size_t bufferOffset,
     uint32_t instances,
-    uint32_t baseVertex,
+    int32_t baseVertex,
     uint32_t baseInstance)
 {
     ASSERT(mPipelineStateSet &&
@@ -2239,6 +2255,11 @@ RenderCommandEncoder &RenderCommandEncoder::setVisibilityResultMode(MTLVisibilit
 
     mCommands.push(CmdType::SetVisibilityResultMode).push(mode).push(offset);
     return *this;
+}
+
+MTLVisibilityResultMode RenderCommandEncoder::getVisibilityResultMode() const
+{
+    return mStateCache.visibilityResultMode;
 }
 
 RenderCommandEncoder &RenderCommandEncoder::useResource(const BufferRef &resource,

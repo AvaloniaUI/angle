@@ -43,6 +43,13 @@ bool ValidateMultiDrawIndirectBase(const Context *context,
                                    angle::EntryPoint entryPoint,
                                    GLsizei drawcount,
                                    GLsizei stride);
+bool ValidateDrawArraysIndirectAtOffset(const Context *context,
+                                        angle::EntryPoint entryPoint,
+                                        size_t offset);
+bool ValidateDrawElementsIndirectAtOffset(const Context *context,
+                                          angle::EntryPoint entryPoint,
+                                          DrawElementsType type,
+                                          size_t offset);
 
 // GL_EXT_separate_shader_objects
 bool ValidateActiveShaderProgramBase(const Context *context,
@@ -76,9 +83,6 @@ bool ValidateGetProgramPipelineivBase(const Context *context,
                                       ProgramPipelineID pipelinePacked,
                                       GLenum pname,
                                       const GLint *params);
-bool ValidateIsProgramPipelineBase(const Context *context,
-                                   angle::EntryPoint entryPoint,
-                                   ProgramPipelineID pipelinePacked);
 bool ValidateProgramUniform1fBase(const Context *context,
                                   angle::EntryPoint entryPoint,
                                   ShaderProgramID programPacked,

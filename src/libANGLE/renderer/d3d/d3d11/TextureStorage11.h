@@ -61,9 +61,10 @@ class TextureStorage11 : public TextureStorage
                                bool forceLinearSampler,
                                const d3d11::SharedSRV **outSRV);
     angle::Result generateSwizzles(const gl::Context *context,
-                                   const gl::TextureState &textureState);
-    void markLevelDirty(int mipLevel);
-    void markDirty();
+                                   const gl::TextureState &textureState,
+                                   const gl::SamplerState &samplerState);
+    void markLevelDirty(int mipLevel) override;
+    void markDirty() override;
 
     angle::Result updateSubresourceLevel(const gl::Context *context,
                                          const TextureHelper11 &texture,
@@ -83,6 +84,10 @@ class TextureStorage11 : public TextureStorage
     bool isManaged() const override;
     bool supportsNativeMipmapFunction() const override;
     int getLevelCount() const override;
+    int getLevelWidth(int mipLevel) const override;
+    int getLevelHeight(int mipLevel) const override;
+    int getLevelDepth(int mipLevel) const override;
+    GLenum getFormat() const override { return mFormatInfo.internalFormat; }
     bool isUnorderedAccess() const override { return mBindFlags & D3D11_BIND_UNORDERED_ACCESS; }
     bool isMultiplanar(const gl::Context *context) override;
     bool requiresTypelessTextureFormat() const;
@@ -128,19 +133,13 @@ class TextureStorage11 : public TextureStorage
                      UINT miscFlags,
                      GLenum internalFormat,
                      const std::string &label);
-    int getLevelWidth(int mipLevel) const;
-    int getLevelHeight(int mipLevel) const;
-    int getLevelDepth(int mipLevel) const;
-
-    // Some classes (e.g. TextureStorage11_2D) will override getMippedResource.
-    virtual angle::Result getMippedResource(const gl::Context *context,
-                                            const TextureHelper11 **outResource);
 
     virtual angle::Result getSwizzleTexture(const gl::Context *context,
                                             const TextureHelper11 **outTexture)          = 0;
     virtual angle::Result getSwizzleRenderTarget(const gl::Context *context,
                                                  int mipLevel,
                                                  const d3d11::RenderTargetView **outRTV) = 0;
+    virtual bool isCubeMap() const { return false; }
 
     enum class SRVType
     {
@@ -195,7 +194,9 @@ class TextureStorage11 : public TextureStorage
                                             const TextureHelper11 &texture,
                                             d3d11::SharedUAV *outUAV) = 0;
 
-    void verifySwizzleExists(const gl::SwizzleState &swizzleState);
+    void verifySwizzleExists(const gl::SwizzleState &swizzleState,
+                             unsigned int baseLevel,
+                             unsigned int mipLevels);
 
     // Clear all cached non-swizzle SRVs and invalidate the swizzle cache.
     void clearSRVCache();
@@ -268,16 +269,13 @@ class TextureStorage11_2D : public TextureStorage11
                         GLsizei width,
                         GLsizei height,
                         int levels,
-                        const std::string &label,
-                        bool hintLevelZeroOnly = false);
+                        const std::string &label);
     ~TextureStorage11_2D() override;
 
     angle::Result onDestroy(const gl::Context *context) override;
 
     angle::Result getResource(const gl::Context *context,
                               const TextureHelper11 **outResource) override;
-    angle::Result getMippedResource(const gl::Context *context,
-                                    const TextureHelper11 **outResource) override;
     angle::Result findRenderTarget(const gl::Context *context,
                                    const gl::ImageIndex &index,
                                    RenderTargetD3D **outRT) const override;
@@ -293,8 +291,6 @@ class TextureStorage11_2D : public TextureStorage11
                                          const gl::ImageIndex &index,
                                          Image11 *incomingImage) override;
 
-    angle::Result useLevelZeroWorkaroundTexture(const gl::Context *context,
-                                                bool useLevelZeroTexture) override;
     void onLabelUpdate() override;
 
   protected:
@@ -331,21 +327,6 @@ class TextureStorage11_2D : public TextureStorage11
     gl::TexLevelArray<std::unique_ptr<RenderTarget11>> mRenderTarget;
     bool mHasKeyedMutex;
 
-    // These are members related to the zero max-LOD workaround.
-    // D3D11 Feature Level 9_3 can't disable mipmaps on a mipmapped texture (i.e. solely sample from
-    // level zero). These members are used to work around this limitation. Usually only mTexture XOR
-    // mLevelZeroTexture will exist. For example, if an app creates a texture with only one level,
-    // then 9_3 will only create mLevelZeroTexture. However, in some scenarios, both textures have
-    // to be created. This incurs additional memory overhead. One example of this is an application
-    // that creates a texture, calls glGenerateMipmap, and then disables mipmaps on the texture. A
-    // more likely example is an app that creates an empty texture, renders to it, and then calls
-    // glGenerateMipmap
-    // TODO: In this rendering scenario, release the mLevelZeroTexture after mTexture has been
-    // created to save memory.
-    TextureHelper11 mLevelZeroTexture;
-    std::unique_ptr<RenderTarget11> mLevelZeroRenderTarget;
-    bool mUseLevelZeroTexture;
-
     // Swizzle-related variables
     TextureHelper11 mSwizzleTexture;
     gl::TexLevelArray<d3d11::RenderTargetView> mSwizzleRenderTargets;
@@ -366,8 +347,6 @@ class TextureStorage11_External : public TextureStorage11
 
     angle::Result getResource(const gl::Context *context,
                               const TextureHelper11 **outResource) override;
-    angle::Result getMippedResource(const gl::Context *context,
-                                    const TextureHelper11 **outResource) override;
     angle::Result findRenderTarget(const gl::Context *context,
                                    const gl::ImageIndex &index,
 
@@ -465,12 +444,11 @@ class TextureStorage11_EGLImage final : public TextureStorage11ImmutableBase
                                       UINT *outSubresourceIndex) const override;
     angle::Result getResource(const gl::Context *context,
                               const TextureHelper11 **outResource) override;
+    angle::Result checkSubImageSupported(const gl::Context *context) override;
     angle::Result getSRVForSampler(const gl::Context *context,
                                    const gl::TextureState &textureState,
                                    const gl::SamplerState &sampler,
                                    const d3d11::SharedSRV **outSRV) override;
-    angle::Result getMippedResource(const gl::Context *context,
-                                    const TextureHelper11 **outResource) override;
     angle::Result findRenderTarget(const gl::Context *context,
                                    const gl::ImageIndex &index,
 
@@ -482,8 +460,6 @@ class TextureStorage11_EGLImage final : public TextureStorage11ImmutableBase
 
     angle::Result copyToStorage(const gl::Context *context, TextureStorage *destStorage) override;
 
-    angle::Result useLevelZeroWorkaroundTexture(const gl::Context *context,
-                                                bool useLevelZeroTexture) override;
     void onLabelUpdate() override;
 
     void associateImage(Image11 *image, const gl::ImageIndex &index) override;
@@ -532,7 +508,6 @@ class TextureStorage11_Cube : public TextureStorage11
                           BindFlags bindFlags,
                           int size,
                           int levels,
-                          bool hintLevelZeroOnly,
                           const std::string &label);
     ~TextureStorage11_Cube() override;
 
@@ -544,8 +519,6 @@ class TextureStorage11_Cube : public TextureStorage11
 
     angle::Result getResource(const gl::Context *context,
                               const TextureHelper11 **outResource) override;
-    angle::Result getMippedResource(const gl::Context *context,
-                                    const TextureHelper11 **outResource) override;
     angle::Result findRenderTarget(const gl::Context *context,
                                    const gl::ImageIndex &index,
 
@@ -564,8 +537,6 @@ class TextureStorage11_Cube : public TextureStorage11
                                          const gl::ImageIndex &index,
                                          Image11 *incomingImage) override;
 
-    angle::Result useLevelZeroWorkaroundTexture(const gl::Context *context,
-                                                bool useLevelZeroTexture) override;
     void onLabelUpdate() override;
 
   protected:
@@ -574,6 +545,7 @@ class TextureStorage11_Cube : public TextureStorage11
     angle::Result getSwizzleRenderTarget(const gl::Context *context,
                                          int mipLevel,
                                          const d3d11::RenderTargetView **outRTV) override;
+    bool isCubeMap() const override { return true; }
 
     angle::Result ensureDropStencilTexture(const gl::Context *context,
                                            DropStencil *dropStencilOut) override;
@@ -605,12 +577,6 @@ class TextureStorage11_Cube : public TextureStorage11
 
     TextureHelper11 mTexture;
     CubeFaceArray<gl::TexLevelArray<std::unique_ptr<RenderTarget11>>> mRenderTarget;
-
-    // Level-zero workaround members. See TextureStorage11_2D's workaround members for a
-    // description.
-    TextureHelper11 mLevelZeroTexture;
-    CubeFaceArray<std::unique_ptr<RenderTarget11>> mLevelZeroRenderTarget;
-    bool mUseLevelZeroTexture;
 
     TextureHelper11 mSwizzleTexture;
     gl::TexLevelArray<d3d11::RenderTargetView> mSwizzleRenderTargets;
@@ -724,6 +690,7 @@ class TextureStorage11_2DArray : public TextureStorage11
                                          const gl::ImageIndex &index,
                                          Image11 *incomingImage) override;
     void onLabelUpdate() override;
+    int getLevelDepth(int mipLevel) const override { return mTextureDepth; }
 
     struct LevelLayerRangeKey
     {
@@ -876,6 +843,7 @@ class TextureStorage11_2DMultisampleArray final : public TextureStorage11Immutab
 
     angle::Result copyToStorage(const gl::Context *context, TextureStorage *destStorage) override;
     void onLabelUpdate() override;
+    int getLevelDepth(int mipLevel) const override { return mTextureDepth; }
 
   protected:
     angle::Result getSwizzleTexture(const gl::Context *context,
@@ -922,8 +890,6 @@ class TextureStorage11_Buffer : public TextureStorage11
 
     angle::Result getResource(const gl::Context *context,
                               const TextureHelper11 **outResource) override;
-    angle::Result getMippedResource(const gl::Context *context,
-                                    const TextureHelper11 **outResource) override;
     angle::Result findRenderTarget(const gl::Context *context,
                                    const gl::ImageIndex &index,
 

@@ -96,6 +96,44 @@ const Format &GetYUVPlaneFormat(DXGI_FORMAT dxgiFormat, int plane)
     return defaultInfo;
 }
 
+const Format *GetPackedYUVFormat(DXGI_FORMAT dxgiFormat)
+{
+    // Hard-coded rather than registered in texture_format_data.json, which is
+    // keyed by GL internal format: the packed entries differ only in the DXGI
+    // texture format they wrap, sampled through the documented view alias.
+    static constexpr Format y410Info(
+        GL_RGB10_A2, angle::FormatID::R10G10B10A2_UNORM, DXGI_FORMAT_Y410,
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN,
+        DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, GL_NONE, nullptr);
+
+    static constexpr Format y210Info(
+        GL_RGBA16_EXT, angle::FormatID::R16G16B16A16_UNORM, DXGI_FORMAT_Y210,
+        DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16G16B16A16_UNORM,
+        DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_UNKNOWN,
+        DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, GL_NONE, nullptr);
+
+    switch (dxgiFormat)
+    {
+        case DXGI_FORMAT_Y410:
+            return &y410Info;
+        case DXGI_FORMAT_Y210:
+            return &y210Info;
+        default:
+            return nullptr;
+    }
+}
+
+bool IsPackedYUVFormat(DXGI_FORMAT dxgiFormat)
+{
+    return GetPackedYUVFormat(dxgiFormat) != nullptr;
+}
+
+GLuint GetPackedYUVPixelsPerTexel(DXGI_FORMAT dxgiFormat)
+{
+    return dxgiFormat == DXGI_FORMAT_Y210 ? 2 : 1;
+}
+
 DXGIFormatSize::DXGIFormatSize(GLuint pixelBits, GLuint blockWidth, GLuint blockHeight)
     : pixelBytes(pixelBits / 8), blockWidth(blockWidth), blockHeight(blockHeight)
 {}
@@ -237,15 +275,18 @@ const DXGIFormatSize &GetDXGIFormatSizeInfo(DXGI_FORMAT format)
         case DXGI_FORMAT_BC7_UNORM:
         case DXGI_FORMAT_BC7_UNORM_SRGB:
             return sizeBC7;
-        case DXGI_FORMAT_AYUV:
         case DXGI_FORMAT_Y410:
+        case DXGI_FORMAT_Y210:
+            // Y410 takes 4 bytes per pixel, and Y210 8 bytes per pair of pixels, which is 4 on
+            // average. The texture's width is in pixels in both cases.
+            return size32;
+        case DXGI_FORMAT_AYUV:
         case DXGI_FORMAT_Y416:
         case DXGI_FORMAT_NV12:
         case DXGI_FORMAT_P010:
         case DXGI_FORMAT_P016:
         case DXGI_FORMAT_420_OPAQUE:
         case DXGI_FORMAT_YUY2:
-        case DXGI_FORMAT_Y210:
         case DXGI_FORMAT_Y216:
         case DXGI_FORMAT_NV11:
         case DXGI_FORMAT_AI44:
@@ -272,210 +313,9 @@ constexpr VertexFormat::VertexFormat(VertexConversionType conversionTypeIn,
     : conversionType(conversionTypeIn), nativeFormat(nativeFormatIn), copyFunction(copyFunctionIn)
 {}
 
-const VertexFormat *GetVertexFormatInfo_FL_9_3(angle::FormatID vertexFormatID)
-{
-    // D3D11 Feature Level 9_3 doesn't support as many formats for vertex buffer resource as Feature
-    // Level 10_0+.
-    // http://msdn.microsoft.com/en-us/library/windows/desktop/ff471324(v=vs.85).aspx
-
-    switch (vertexFormatID)
-    {
-        // GL_BYTE -- unnormalized
-        case angle::FormatID::R8_SSCALED:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_BOTH, DXGI_FORMAT_R16G16_SINT,
-                                               &Copy8SintTo16SintVertexData<1, 2>);
-            return &info;
-        }
-        case angle::FormatID::R8G8_SSCALED:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_BOTH, DXGI_FORMAT_R16G16_SINT,
-                                               &Copy8SintTo16SintVertexData<2, 2>);
-            return &info;
-        }
-        case angle::FormatID::R8G8B8_SSCALED:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_BOTH, DXGI_FORMAT_R16G16B16A16_SINT,
-                                               &Copy8SintTo16SintVertexData<3, 4>);
-            return &info;
-        }
-        case angle::FormatID::R8G8B8A8_SSCALED:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_BOTH, DXGI_FORMAT_R16G16B16A16_SINT,
-                                               &Copy8SintTo16SintVertexData<4, 4>);
-            return &info;
-        }
-
-        // GL_BYTE -- normalized
-        case angle::FormatID::R8_SNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R16G16_SNORM,
-                                               &Copy8SnormTo16SnormVertexData<1, 2>);
-            return &info;
-        }
-        case angle::FormatID::R8G8_SNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R16G16_SNORM,
-                                               &Copy8SnormTo16SnormVertexData<2, 2>);
-            return &info;
-        }
-        case angle::FormatID::R8G8B8_SNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R16G16B16A16_SNORM,
-                                               &Copy8SnormTo16SnormVertexData<3, 4>);
-            return &info;
-        }
-        case angle::FormatID::R8G8B8A8_SNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R16G16B16A16_SNORM,
-                                               &Copy8SnormTo16SnormVertexData<4, 4>);
-            return &info;
-        }
-
-        // GL_UNSIGNED_BYTE -- un-normalized
-        // NOTE: 3 and 4 component unnormalized GL_UNSIGNED_BYTE should use the default format
-        // table.
-        case angle::FormatID::R8_USCALED:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_BOTH, DXGI_FORMAT_R8G8B8A8_UINT,
-                                               &CopyNativeVertexData<GLubyte, 1, 4, 1>);
-            return &info;
-        }
-        case angle::FormatID::R8G8_USCALED:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_BOTH, DXGI_FORMAT_R8G8B8A8_UINT,
-                                               &CopyNativeVertexData<GLubyte, 2, 4, 1>);
-            return &info;
-        }
-
-        // GL_UNSIGNED_BYTE -- normalized
-        // NOTE: 3 and 4 component normalized GL_UNSIGNED_BYTE should use the default format table.
-
-        // GL_UNSIGNED_BYTE -- normalized
-        case angle::FormatID::R8_UNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R8G8B8A8_UNORM,
-                                               &CopyNativeVertexData<GLubyte, 1, 4, UINT8_MAX>);
-            return &info;
-        }
-        case angle::FormatID::R8G8_UNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R8G8B8A8_UNORM,
-                                               &CopyNativeVertexData<GLubyte, 2, 4, UINT8_MAX>);
-            return &info;
-        }
-
-        // GL_SHORT -- un-normalized
-        // NOTE: 2, 3 and 4 component unnormalized GL_SHORT should use the default format table.
-        case angle::FormatID::R16_SSCALED:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_BOTH, DXGI_FORMAT_R16G16_SINT,
-                                               &CopyNativeVertexData<GLshort, 1, 2, 0>);
-            return &info;
-        }
-
-        // GL_SHORT -- normalized
-        // NOTE: 2, 3 and 4 component normalized GL_SHORT should use the default format table.
-        case angle::FormatID::R16_SNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R16G16_SNORM,
-                                               &CopyNativeVertexData<GLshort, 1, 2, 0>);
-            return &info;
-        }
-
-        // GL_UNSIGNED_SHORT -- un-normalized
-        case angle::FormatID::R16_USCALED:
-        {
-            static constexpr VertexFormat info(
-                VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32_FLOAT,
-                &CopyToFloatVertexData<GLushort, 1, 2, false, false>);
-            return &info;
-        }
-        case angle::FormatID::R16G16_USCALED:
-        {
-            static constexpr VertexFormat info(
-                VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32_FLOAT,
-                &CopyToFloatVertexData<GLushort, 2, 2, false, false>);
-            return &info;
-        }
-        case angle::FormatID::R16G16B16_USCALED:
-        {
-            static constexpr VertexFormat info(
-                VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32B32_FLOAT,
-                &CopyToFloatVertexData<GLushort, 3, 3, false, false>);
-            return &info;
-        }
-        case angle::FormatID::R16G16B16A16_USCALED:
-        {
-            static constexpr VertexFormat info(
-                VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32B32A32_FLOAT,
-                &CopyToFloatVertexData<GLushort, 4, 4, false, false>);
-            return &info;
-        }
-
-        // GL_UNSIGNED_SHORT -- normalized
-        case angle::FormatID::R16_UNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32_FLOAT,
-                                               &CopyToFloatVertexData<GLushort, 1, 2, true, false>);
-            return &info;
-        }
-        case angle::FormatID::R16G16_UNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32_FLOAT,
-                                               &CopyToFloatVertexData<GLushort, 2, 2, true, false>);
-            return &info;
-        }
-        case angle::FormatID::R16G16B16_UNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32B32_FLOAT,
-                                               &CopyToFloatVertexData<GLushort, 3, 3, true, false>);
-            return &info;
-        }
-        case angle::FormatID::R16G16B16A16_UNORM:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32B32A32_FLOAT,
-                                               &CopyToFloatVertexData<GLushort, 4, 4, true, false>);
-            return &info;
-        }
-
-        // GL_FIXED
-        // TODO: Add test to verify that this works correctly.
-        // NOTE: 2, 3 and 4 component GL_FIXED should use the default format table.
-        case angle::FormatID::R32_FIXED:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32_FLOAT,
-                                               &Copy32FixedTo32FVertexData<1, 2>);
-            return &info;
-        }
-
-        // GL_FLOAT
-        // TODO: Add test to verify that this works correctly.
-        // NOTE: 2, 3 and 4 component GL_FLOAT should use the default format table.
-        case angle::FormatID::R32_FLOAT:
-        {
-            static constexpr VertexFormat info(VERTEX_CONVERT_CPU, DXGI_FORMAT_R32G32_FLOAT,
-                                               &CopyNativeVertexData<GLfloat, 1, 2, 0>);
-            return &info;
-        }
-
-        default:
-            return nullptr;
-    }
-}
-
 const VertexFormat &GetVertexFormatInfo(angle::FormatID vertexFormatID,
                                         D3D_FEATURE_LEVEL featureLevel)
 {
-    if (featureLevel == D3D_FEATURE_LEVEL_9_3)
-    {
-        const VertexFormat *result = GetVertexFormatInfo_FL_9_3(vertexFormatID);
-        if (result)
-        {
-            return *result;
-        }
-    }
-
     switch (vertexFormatID)
     {
         //

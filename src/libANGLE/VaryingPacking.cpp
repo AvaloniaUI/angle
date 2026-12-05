@@ -9,11 +9,11 @@
 //   allocation list for the D3D renderer.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/VaryingPacking.h"
+
+#include <array>
+
+#include "common/unsafe_buffers.h"
 
 #include "common/CompiledShaderState.h"
 #include "common/utilities.h"
@@ -151,11 +151,12 @@ GLint GetMaxShaderOutputVectors(const Caps &caps, ShaderType shaderStage)
 
 bool ShouldSkipPackedVarying(const sh::ShaderVariable &varying, PackMode packMode)
 {
-    // Don't pack gl_Position. Also don't count gl_PointSize for D3D9.
-    // Additionally, gl_TessLevelInner and gl_TessLevelOuter should not be packed.
-    return varying.name == "gl_Position" ||
-           (varying.name == "gl_PointSize" && packMode == PackMode::ANGLE_NON_CONFORMANT_D3D9) ||
-           varying.name == "gl_TessLevelInner" || varying.name == "gl_TessLevelOuter";
+    // Don't pack gl_Position.
+    // Additionally, gl_TessLevelInner, gl_TessLevelOuter, gl_ClipDistance, and gl_CullDistance
+    // should not be packed.
+    return varying.name == "gl_Position" || varying.name == "gl_TessLevelInner" ||
+           varying.name == "gl_TessLevelOuter" || varying.name == "gl_ClipDistance" ||
+           varying.name == "gl_CullDistance";
 }
 
 std::vector<unsigned int> StripVaryingArrayDimension(const sh::ShaderVariable *frontVarying,
@@ -366,16 +367,16 @@ bool VaryingPacking::packVaryingIntoRegisterMap(PackMode packMode,
     unsigned int varyingRows    = gl::VariableRowCount(transposedType);
     unsigned int varyingColumns = gl::VariableColumnCount(transposedType);
 
-    // Special pack mode for D3D9. Each varying takes a full register, no sharing.
-    // TODO(jmadill): Implement more sophisticated component packing in D3D9.
-    if (packMode == PackMode::ANGLE_NON_CONFORMANT_D3D9)
-    {
-        varyingColumns = 4;
-    }
-
     // "Variables of type mat2 occupies 2 complete rows."
     // For non-WebGL contexts, we allow mat2 to occupy only two columns per row.
-    else if (packMode == PackMode::WEBGL_STRICT && varying.type == GL_FLOAT_MAT2)
+    // While GLSL ES 3.00 section 11 ("Counting of Inputs and Outputs") assumes structures are
+    // flattened into independent global variables for counting purposes, ANGLE keeps structures
+    // and I/O blocks unflattened and assigns their fields consecutive locations (register rows)
+    // per GLSL ES 3.20 sections 4.4.1 and 4.4.2. Reserve a full 4-component row for each struct
+    // or I/O block field so fields cannot wrap into other columns or share a row with other
+    // varyings.
+    if ((packMode == PackMode::WEBGL_STRICT && varying.type == GL_FLOAT_MAT2) ||
+        packedVarying.isStructField())
     {
         varyingColumns = 4;
     }
@@ -429,9 +430,9 @@ bool VaryingPacking::packVaryingIntoRegisterMap(PackMode packMode,
     // first. Each variable is placed in the column that leaves the least amount of space in the
     // column and aligned to the lowest available rows within that column."
     ASSERT(varyingColumns == 1);
-    unsigned int contiguousSpace[4]     = {0};
-    unsigned int bestContiguousSpace[4] = {0};
-    unsigned int totalSpace[4]          = {0};
+    std::array<unsigned int, 4> contiguousSpace     = {0};
+    std::array<unsigned int, 4> bestContiguousSpace = {0};
+    std::array<unsigned int, 4> totalSpace          = {0};
 
     for (unsigned int row = 0; row < maxVaryingVectors; ++row)
     {
@@ -780,6 +781,7 @@ void VaryingPacking::collectVarying(const sh::ShaderVariable &varying,
 
 void VaryingPacking::collectTFVarying(const std::string &tfVarying,
                                       const ProgramVaryingRef &ref,
+                                      PackMode packMode,
                                       VaryingUniqueFullNames *uniqueFullNames)
 {
     const sh::ShaderVariable *input = ref.frontShader;
@@ -790,6 +792,8 @@ void VaryingPacking::collectTFVarying(const std::string &tfVarying,
     // Already packed as active varying.
     if ((*uniqueFullNames)[ref.frontShaderStage].count(tfVarying) > 0 ||
         (*uniqueFullNames)[ref.frontShaderStage].count(baseName) > 0 ||
+        (input->isStruct() && !input->isShaderIOBlock &&
+         (*uniqueFullNames)[ref.frontShaderStage].count(input->name) > 0) ||
         (input->isShaderIOBlock &&
          (*uniqueFullNames)[ref.frontShaderStage].count(input->structOrBlockName) > 0))
     {
@@ -799,39 +803,55 @@ void VaryingPacking::collectTFVarying(const std::string &tfVarying,
     if (input->isStruct())
     {
         GLuint fieldIndex               = 0;
-        const sh::ShaderVariable *field = input->findField(tfVarying, &fieldIndex);
+        const sh::ShaderVariable *field = input->findField(baseName, &fieldIndex);
         if (field != nullptr)
         {
             ASSERT(input->isShaderIOBlock || (!field->isStruct() && !field->isArray()));
 
-            // If it's an I/O block whose member is being captured, pack every member of the
-            // block.  Currently, we pack either all or none of an I/O block.
-            if (input->isShaderIOBlock)
+            // If it's a struct or I/O block whose member is being captured, pack every member of
+            // the struct or block. Currently, we pack either all or none of a struct or I/O block.
+            for (fieldIndex = 0; fieldIndex < input->fields.size(); ++fieldIndex)
             {
-                for (fieldIndex = 0; fieldIndex < input->fields.size(); ++fieldIndex)
+                const sh::ShaderVariable &fieldVarying = input->fields[fieldIndex];
+                if (ShouldSkipPackedVarying(fieldVarying, packMode))
                 {
-                    if (input->fields[fieldIndex].isStruct())
-                    {
+                    continue;
+                }
 
-                        for (GLuint nestedIndex = 0;
-                             nestedIndex < input->fields[fieldIndex].fields.size(); nestedIndex++)
+                if (fieldVarying.isStruct())
+                {
+                    if (fieldVarying.isArray())
+                    {
+                        unsigned int structFieldArraySize = fieldVarying.arraySizes[0];
+                        for (unsigned int fieldArrayIndex = 0;
+                             fieldArrayIndex < structFieldArraySize; ++fieldArrayIndex)
                         {
-                            collectUserVaryingFieldTF(ref, input->fields[fieldIndex], fieldIndex,
-                                                      nestedIndex);
+                            for (GLuint nestedIndex = 0; nestedIndex < fieldVarying.fields.size();
+                                 nestedIndex++)
+                            {
+                                collectUserVaryingFieldTF(ref, fieldVarying, fieldIndex,
+                                                          nestedIndex);
+                            }
                         }
                     }
                     else
                     {
-                        collectUserVaryingFieldTF(ref, input->fields[fieldIndex], fieldIndex,
-                                                  GL_INVALID_INDEX);
+                        for (GLuint nestedIndex = 0; nestedIndex < fieldVarying.fields.size();
+                             nestedIndex++)
+                        {
+                            collectUserVaryingFieldTF(ref, fieldVarying, fieldIndex, nestedIndex);
+                        }
                     }
                 }
-
-                (*uniqueFullNames)[ref.frontShaderStage].insert(input->structOrBlockName);
+                else
+                {
+                    collectUserVaryingFieldTF(ref, fieldVarying, fieldIndex, GL_INVALID_INDEX);
+                }
             }
-            else
+
+            if (input->isShaderIOBlock)
             {
-                collectUserVaryingFieldTF(ref, *field, fieldIndex, GL_INVALID_INDEX);
+                (*uniqueFullNames)[ref.frontShaderStage].insert(input->structOrBlockName);
             }
             (*uniqueFullNames)[ref.frontShaderStage].insert(tfVarying);
             (*uniqueFullNames)[ref.frontShaderStage].insert(input->name);
@@ -937,7 +957,7 @@ bool VaryingPacking::collectAndPackUserVaryings(gl::InfoLog &infoLog,
         // Keep Transform FB varyings in the merged list always.
         for (const std::string &tfVarying : tfVaryings)
         {
-            collectTFVarying(tfVarying, ref, &uniqueFullNames);
+            collectTFVarying(tfVarying, ref, packMode, &uniqueFullNames);
         }
 
         if (input && !input->isBuiltIn())
@@ -984,13 +1004,6 @@ bool VaryingPacking::packUserVaryings(gl::InfoLog &infoLog,
                                          ? packedVarying.frontVarying.stage
                                          : packedVarying.backVarying.stage;
             infoLog << "Could not pack varying " << packedVarying.fullName(eitherStage);
-
-            // TODO(jmadill): Implement more sophisticated component packing in D3D9.
-            if (packMode == PackMode::ANGLE_NON_CONFORMANT_D3D9)
-            {
-                infoLog << "Note: Additional non-conformant packing restrictions are enforced on "
-                           "D3D9.";
-            }
 
             return false;
         }

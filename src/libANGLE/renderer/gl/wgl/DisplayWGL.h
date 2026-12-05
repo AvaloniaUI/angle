@@ -9,8 +9,10 @@
 #ifndef LIBANGLE_RENDERER_GL_WGL_DISPLAYWGL_H_
 #define LIBANGLE_RENDERER_GL_WGL_DISPLAYWGL_H_
 
+#include <thread>
 #include <unordered_map>
 
+#include "common/SimpleMutex.h"
 #include "libANGLE/renderer/gl/DisplayGL.h"
 
 #include <GL/wglext.h>
@@ -21,7 +23,7 @@ namespace rx
 class FunctionsWGL;
 class RendererWGL;
 
-class DisplayWGL : public DisplayGL
+class DisplayWGL : public DisplayGL, public ThreadSafeDisplayGL
 {
   public:
     DisplayWGL(const egl::DisplayState &state);
@@ -52,9 +54,6 @@ class DisplayWGL : public DisplayGL
 
     egl::ConfigSet generateConfigs() override;
 
-    bool testDeviceLost() override;
-    egl::Error restoreLostDevice(const egl::Display *display) override;
-
     bool isValidNativeWindow(EGLNativeWindowType window) const override;
     egl::Error validateClientBuffer(const egl::Config *configuration,
                                     EGLenum buftype,
@@ -64,10 +63,11 @@ class DisplayWGL : public DisplayGL
     egl::Error waitClient(const gl::Context *context) override;
     egl::Error waitNative(const gl::Context *context, EGLint engine) override;
 
-    egl::Error makeCurrent(egl::Display *display,
-                           egl::Surface *drawSurface,
+    egl::Error makeCurrent(egl::Surface *drawSurface,
                            egl::Surface *readSurface,
                            gl::Context *context) override;
+    egl::Error beforeDestroyContext(const gl::Context *context) override;
+    egl::Error afterDestroyContext() override;
 
     egl::Error registerD3DDevice(IUnknown *device, HANDLE *outHandle);
     void releaseD3DDevice(HANDLE handle);
@@ -81,6 +81,8 @@ class DisplayWGL : public DisplayGL
     void populateFeatureList(angle::FeatureList *features) override;
 
     RendererGL *getRenderer() const override;
+
+    ThreadSafeDisplayImpl *getThreadSafeDisplayImpl() override { return this; }
 
   private:
     egl::Error initializeImpl(egl::Display *display);
@@ -102,9 +104,11 @@ class DisplayWGL : public DisplayGL
 
     struct CurrentNativeContext
     {
-        HDC dc     = nullptr;
-        HGLRC glrc = nullptr;
+        HDC dc            = nullptr;
+        HGLRC glrc        = nullptr;
+        bool needsRestore = false;
     };
+    angle::SimpleMutex mCurrentNativeContextsMutex;
     angle::HashMap<uint64_t, CurrentNativeContext> mCurrentNativeContexts;
 
     HMODULE mOpenGLModule;
@@ -117,7 +121,12 @@ class DisplayWGL : public DisplayGL
     egl::AttributeMap mDisplayAttributes;
 
     ATOM mWindowClass;
-    HWND mWindow;
+    // Creates, pumps messages for, and destroys the intermediate window that owns mDeviceContext,
+    // since an HWND can only be destroyed by the thread that created it.  The HWND is deliberately
+    // kept local to this thread so other threads cannot misuse it.  Exits only when destroy()
+    // signals mWindowThreadExitEvent.
+    std::thread mWindowThread;
+    HANDLE mWindowThreadExitEvent;
     HDC mDeviceContext;
     int mPixelFormat;
 
@@ -126,8 +135,8 @@ class DisplayWGL : public DisplayGL
     HMODULE mDxgiModule;
     HMODULE mD3d11Module;
     HANDLE mD3D11DeviceHandle;
-    ID3D11Device *mD3D11Device;
-    ID3D11Device1 *mD3D11Device1;
+    angle::ComPtr<ID3D11Device> mD3D11Device;
+    angle::ComPtr<ID3D11Device1> mD3D11Device1;
 
     struct D3DObjectHandle
     {

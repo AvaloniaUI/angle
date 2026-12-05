@@ -33,7 +33,10 @@ class ProgramPrelude : public TIntermTraverser
 
   public:
     ProgramPrelude(TInfoSinkBase &out, const ProgramPreludeConfig &ppc)
-        : TIntermTraverser(true, false, false), mOut(out)
+        : TIntermTraverser(true, false, false),
+          mOut(out),
+          mEmulateSamplerCompareGradient(ppc.emulateSamplerCompareGradient),
+          mObscureIndirectIndicesWithExtractBits(ppc.obscureIndirectIndicesWithExtractBits)
     {
         mOut << "#include <metal_stdlib>\n\n";
         ALWAYS_INLINE();
@@ -49,13 +52,11 @@ class ProgramPrelude : public TIntermTraverser
                 break;
             case MetalShaderType::Fragment:
                 functionConstants();
-                mOut << "constant bool " << mtl::kSampleMaskWriteEnabledConstName << " = "
-                     << mtl::kMultisampledRenderingConstName;
-                if (ppc.usesDerivatives)
+                if (!ppc.writeHelperSampleMask)
                 {
-                    mOut << " || " << mtl::kWriteHelperSampleMaskConstName;
+                    mOut << "constant bool " << mtl::kSampleMaskWriteEnabledConstName << " = "
+                         << mtl::kMultisampledRenderingConstName << ";\n";
                 }
-                mOut << ";\n";
                 break;
             case MetalShaderType::Compute:
                 ASSERT(0 && "compute shaders not currently supported");
@@ -117,6 +118,21 @@ class ProgramPrelude : public TIntermTraverser
     void degrees();
     void radians();
     void mod();
+    void safeDivisor();
+    void div();
+    void imod();
+    void imul();
+    void ilshift();
+    void ulshift();
+    void rshift();
+    void ftoi();
+    void addInt();
+    void subInt();
+    void negInt();
+    void postIncrementInt();
+    void preIncrementInt();
+    void postDecrementInt();
+    void preDecrementInt();
     void postIncrementMatrix();
     void preIncrementMatrix();
     void postDecrementMatrix();
@@ -284,6 +300,8 @@ class ProgramPrelude : public TIntermTraverser
 
   private:
     TInfoSinkBase &mOut;
+    const bool mEmulateSamplerCompareGradient;
+    const bool mObscureIndirectIndicesWithExtractBits;
     std::unordered_set<LineTag> mEmitted;
     std::unordered_set<const TSymbol *> mHandled;
     const FuncToEmitter mFuncToEmitter = BuildFuncToEmitter();
@@ -302,6 +320,19 @@ class ProgramPrelude : public TIntermTraverser
             __VA_ARGS__; /* dependencies */                     \
             mOut << (static_cast<const char *>(code "\n") + 1); \
         }                                                       \
+    }
+
+// Like PROGRAM_PRELUDE_DECLARE, but emits codeIfTrue or codeIfFalse depending on condition.
+#define PROGRAM_PRELUDE_DECLARE_SELECT(name, condition, codeIfTrue, codeIfFalse, ...) \
+    void ProgramPrelude::name()                                                       \
+    {                                                                                 \
+        ASSERT(codeIfTrue[0] == '\n');                                                \
+        ASSERT(codeIfFalse[0] == '\n');                                               \
+        if (emitGuard(__LINE__))                                                      \
+        {                                                                             \
+            __VA_ARGS__; /* dependencies */                                           \
+            mOut << ((condition) ? codeIfTrue "\n" : codeIfFalse "\n") + 1;           \
+        }                                                                             \
     }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -434,6 +465,192 @@ ANGLE_ALWAYS_INLINE X ANGLE_mod(X x, Y y)
     return x - y * metal::floor(x / y);
 }
 )")
+
+// Integer division and remainder are undefined behavior in Metal when the divisor is 0 and when
+// the division overflows, i.e. when dividing the smallest negative value by -1. Substitute a
+// divisor of 1 in those cases: it keeps the divisor non-zero, and dividing the smallest negative
+// value by 1 yields that same value, which GLSL ES 3.00 section 4.1.3 permits as one of the two
+// allowed results for the overflow case. Dividing by 1 or -1 also leaves a remainder of 0, which is
+// the mathematically correct remainder for the overflow case.
+PROGRAM_PRELUDE_DECLARE(safeDivisor,
+                        R"(
+template <typename Z>
+ANGLE_ALWAYS_INLINE Z ANGLE_safeDivisor(Z x, Z y)
+{
+    return metal::select(y, Z(1), (y == Z(0)) | ((x == metal::numeric_limits<Z>::min()) & (y == Z(-1))));
+}
+)")
+
+// GLSL ES 3.00 section 5.9 makes division by zero produce an unspecified value rather than
+// undefined behavior, and section 4.1.3 requires the smallest negative value divided by -1 to
+// return either the smallest or the largest representable value. This returns the dividend for a
+// zero divisor and the smallest representable value for the overflow case, which satisfies both.
+PROGRAM_PRELUDE_DECLARE(div,
+                        R"(
+template <typename X, typename Y, typename Z = metal::conditional_t<metal::is_scalar_v<Y>, X, Y>>
+ANGLE_ALWAYS_INLINE Z ANGLE_div(X x, Y y)
+{
+    Z zx = Z(x);
+    Z zy = Z(y);
+    return zx / ANGLE_safeDivisor(zx, zy);
+}
+)",
+                        safeDivisor())
+
+// In addition to the divisor restrictions, Metal's remainder operator is undefined behavior when
+// either operand is negative. Compute the remainder with wraparound unsigned arithmetic instead,
+// which matches C++ semantics. GLSL ES 3.00 section 5.9 does leave the result undefined both for a
+// zero divisor, per component, and when either operand is negative, so any value will do as long as
+// it is produced without undefined behavior.
+PROGRAM_PRELUDE_DECLARE(imod,
+                        R"(
+template <typename X, typename Y, typename Z = metal::conditional_t<metal::is_scalar_v<Y>, X, Y>>
+ANGLE_ALWAYS_INLINE Z ANGLE_imod(X x, Y y)
+{
+    using U = metal::make_unsigned_t<Z>;
+    Z zx = Z(x);
+    Z zy = Z(y);
+    Z safe = ANGLE_safeDivisor(zx, zy);
+    return as_type<Z>(U(zx) - U(zx / safe) * U(safe));
+}
+)",
+                        safeDivisor())
+
+// Signed integer overflow is undefined in Metal, while GLSL ES requires the result to wrap
+// around. Do the arithmetic on unsigned values, where wraparound is well defined.
+PROGRAM_PRELUDE_DECLARE(addInt,
+                        R"(
+template <typename X, typename Y, typename Z = metal::conditional_t<metal::is_scalar_v<Y>, X, Y>>
+ANGLE_ALWAYS_INLINE Z ANGLE_addInt(X x, Y y)
+{
+    using U = metal::make_unsigned_t<Z>;
+    return as_type<Z>(U(Z(x)) + U(Z(y)));
+}
+)")
+
+PROGRAM_PRELUDE_DECLARE(subInt,
+                        R"(
+template <typename X, typename Y, typename Z = metal::conditional_t<metal::is_scalar_v<Y>, X, Y>>
+ANGLE_ALWAYS_INLINE Z ANGLE_subInt(X x, Y y)
+{
+    using U = metal::make_unsigned_t<Z>;
+    return as_type<Z>(U(Z(x)) - U(Z(y)));
+}
+)")
+
+// Negating the smallest negative value overflows, which is undefined in Metal, while GLSL ES
+// requires the result to wrap around, i.e. the value is unchanged.
+PROGRAM_PRELUDE_DECLARE(negInt,
+                        R"(
+template <typename X>
+ANGLE_ALWAYS_INLINE X ANGLE_negInt(X x)
+{
+    return ANGLE_subInt(X(0), x);
+}
+)",
+                        subInt())
+
+PROGRAM_PRELUDE_DECLARE(imul,
+                        R"(
+template <typename X, typename Y, typename Z = metal::conditional_t<metal::is_scalar_v<Y>, X, Y>>
+ANGLE_ALWAYS_INLINE Z ANGLE_imul(X x, Y y)
+{
+    using U = metal::make_unsigned_t<Z>;
+    return as_type<Z>(U(Z(x)) * U(Z(y)));
+}
+)")
+
+// Shifting by a negative amount or by more than the bit width of the type is undefined in Metal,
+// and GLSL ES leaves the result undefined as well. Mask the shift amount so that it is always in
+// range, which matches what GPUs do natively and what the other ANGLE backends end up with. Note
+// that masking also handles negative amounts, e.g. -1 becomes 31.
+PROGRAM_PRELUDE_DECLARE(rshift,
+                        R"(
+template <typename X, typename Y>
+ANGLE_ALWAYS_INLINE X ANGLE_rshift(X x, Y y)
+{
+    return x >> (y & Y(31));
+}
+)")
+
+PROGRAM_PRELUDE_DECLARE(ulshift,
+                        R"(
+template <typename X, typename Y>
+ANGLE_ALWAYS_INLINE X ANGLE_ulshift(X x, Y y)
+{
+    return x << (y & Y(31));
+}
+)")
+
+// GLSL ES defines a left shift of a negative value as shifting the sign bit out, whereas in Metal
+// it is undefined. Do the shift on an unsigned value.
+PROGRAM_PRELUDE_DECLARE(ilshift,
+                        R"(
+template <typename X, typename Y>
+ANGLE_ALWAYS_INLINE X ANGLE_ilshift(X x, Y y)
+{
+    using UX = metal::make_unsigned_t<X>;
+    return as_type<X>(UX(x) << (y & Y(31)));
+}
+)")
+
+// Converting a floating point value that is out of the range of the destination integer type is
+// undefined behavior in Metal. GLSL ES 3.00 section 5.4.1 only specifies that the fractional part
+// is dropped, which presumes the value is representable, and separately makes conversion of a
+// negative value to uint undefined, so no particular result is required here. Clamp to the range
+// that is always convertible.
+// Note that numeric_limits<X>::max() is not representable as a float: it rounds up to a value that
+// is out of range. Scaling it by (1 - 2^-24) gives the largest float that is in range, without
+// losing any value that a float can represent exactly.
+PROGRAM_PRELUDE_DECLARE(ftoi,
+                        R"(
+template <typename X, typename Y>
+ANGLE_ALWAYS_INLINE X ANGLE_ftoi(Y y)
+{
+    Y min = Y(metal::numeric_limits<X>::min());
+    Y max = Y(metal::numeric_limits<X>::max()) * Y(1.0f - 0x1.0p-24f);
+    return X(metal::clamp(y, min, max));
+}
+)")
+
+// Note: these are deliberately overloads instead of a template. The operand can be an
+// ANGLE_VectorElemRef or an ANGLE_SwizzleRef proxy that converts to a reference, and template
+// argument deduction does not consider user defined conversions.
+PROGRAM_PRELUDE_DECLARE(preIncrementInt,
+                        R"(
+ANGLE_ALWAYS_INLINE int ANGLE_preIncrementInt(thread int &x) { x = ANGLE_addInt(x, 1); return x; }
+ANGLE_ALWAYS_INLINE metal::int2 ANGLE_preIncrementInt(thread metal::int2 &x) { x = ANGLE_addInt(x, 1); return x; }
+ANGLE_ALWAYS_INLINE metal::int3 ANGLE_preIncrementInt(thread metal::int3 &x) { x = ANGLE_addInt(x, 1); return x; }
+ANGLE_ALWAYS_INLINE metal::int4 ANGLE_preIncrementInt(thread metal::int4 &x) { x = ANGLE_addInt(x, 1); return x; }
+)",
+                        addInt())
+
+PROGRAM_PRELUDE_DECLARE(postIncrementInt,
+                        R"(
+ANGLE_ALWAYS_INLINE int ANGLE_postIncrementInt(thread int &x) { int r = x; x = ANGLE_addInt(x, 1); return r; }
+ANGLE_ALWAYS_INLINE metal::int2 ANGLE_postIncrementInt(thread metal::int2 &x) { metal::int2 r = x; x = ANGLE_addInt(x, 1); return r; }
+ANGLE_ALWAYS_INLINE metal::int3 ANGLE_postIncrementInt(thread metal::int3 &x) { metal::int3 r = x; x = ANGLE_addInt(x, 1); return r; }
+ANGLE_ALWAYS_INLINE metal::int4 ANGLE_postIncrementInt(thread metal::int4 &x) { metal::int4 r = x; x = ANGLE_addInt(x, 1); return r; }
+)",
+                        addInt())
+
+PROGRAM_PRELUDE_DECLARE(preDecrementInt,
+                        R"(
+ANGLE_ALWAYS_INLINE int ANGLE_preDecrementInt(thread int &x) { x = ANGLE_subInt(x, 1); return x; }
+ANGLE_ALWAYS_INLINE metal::int2 ANGLE_preDecrementInt(thread metal::int2 &x) { x = ANGLE_subInt(x, 1); return x; }
+ANGLE_ALWAYS_INLINE metal::int3 ANGLE_preDecrementInt(thread metal::int3 &x) { x = ANGLE_subInt(x, 1); return x; }
+ANGLE_ALWAYS_INLINE metal::int4 ANGLE_preDecrementInt(thread metal::int4 &x) { x = ANGLE_subInt(x, 1); return x; }
+)",
+                        subInt())
+
+PROGRAM_PRELUDE_DECLARE(postDecrementInt,
+                        R"(
+ANGLE_ALWAYS_INLINE int ANGLE_postDecrementInt(thread int &x) { int r = x; x = ANGLE_subInt(x, 1); return r; }
+ANGLE_ALWAYS_INLINE metal::int2 ANGLE_postDecrementInt(thread metal::int2 &x) { metal::int2 r = x; x = ANGLE_subInt(x, 1); return r; }
+ANGLE_ALWAYS_INLINE metal::int3 ANGLE_postDecrementInt(thread metal::int3 &x) { metal::int3 r = x; x = ANGLE_subInt(x, 1); return r; }
+ANGLE_ALWAYS_INLINE metal::int4 ANGLE_postDecrementInt(thread metal::int4 &x) { metal::int4 r = x; x = ANGLE_subInt(x, 1); return r; }
+)",
+                        subInt())
 
 PROGRAM_PRELUDE_DECLARE(pack_half_2x16,
                         R"(
@@ -880,8 +1097,9 @@ ANGLE_ALWAYS_INLINE bool ANGLE_notEqualStructArray(metal::array<T, N> u, metal::
 )",
                         notEqualStruct())
 
-PROGRAM_PRELUDE_DECLARE(vectorElemRef,
-                        R"(
+PROGRAM_PRELUDE_DECLARE_SELECT(vectorElemRef,
+                               mObscureIndirectIndicesWithExtractBits,
+                               R"(
 template <typename T, int N>
 struct ANGLE_VectorElemRef
 {
@@ -892,7 +1110,26 @@ struct ANGLE_VectorElemRef
     ANGLE_VectorElemRef(thread metal::vec<T, N> &vec, int index)
         : mVec(vec), mRef(vec[index]), mIndex(index)
     {}
-    operator thread T &() { return mRef; }
+    operator thread T &() thread { return mRef; }
+};
+template <typename T, int N>
+ANGLE_ALWAYS_INLINE ANGLE_VectorElemRef<T, N> ANGLE_elem_ref(thread metal::vec<T, N> &vec, int index)
+{
+    return ANGLE_VectorElemRef<T, N>(vec, metal::clamp(metal::extract_bits(index, 0u, 32u), 0, N - 1));
+}
+)",
+                               R"(
+template <typename T, int N>
+struct ANGLE_VectorElemRef
+{
+    thread metal::vec<T, N> &mVec;
+    T mRef;
+    const int mIndex;
+    ~ANGLE_VectorElemRef() { mVec[mIndex] = mRef; }
+    ANGLE_VectorElemRef(thread metal::vec<T, N> &vec, int index)
+        : mVec(vec), mRef(vec[index]), mIndex(index)
+    {}
+    operator thread T &() thread { return mRef; }
 };
 template <typename T, int N>
 ANGLE_ALWAYS_INLINE ANGLE_VectorElemRef<T, N> ANGLE_elem_ref(thread metal::vec<T, N> &vec, int index)
@@ -927,7 +1164,7 @@ struct ANGLE_SwizzleRef
             mRef[i] = mVec[j];
         }
     }
-    operator thread metal::vec<T, SN> &() { return mRef; }
+    operator thread metal::vec<T, SN> &() thread { return mRef; }
 };
 template <typename T, int N>
 ANGLE_ALWAYS_INLINE ANGLE_VectorElemRef<T, N> ANGLE_swizzle_ref(thread metal::vec<T, N> &vec, int i0)
@@ -965,7 +1202,7 @@ struct ANGLE_Out
     ANGLE_Out(thread T &dest)
         : mTemp(dest), mDest(dest)
     {}
-    operator thread T &() { return mTemp; }
+    operator thread T &() thread { return mTemp; }
 };
 template <typename T>
 ANGLE_ALWAYS_INLINE ANGLE_Out<T> ANGLE_out(thread T &dest)
@@ -984,7 +1221,7 @@ struct ANGLE_InOut
     ANGLE_InOut(thread T &dest)
         : mTemp(dest), mDest(dest)
     {}
-    operator thread T &() { return mTemp; }
+    operator thread T &() thread { return mTemp; }
 };
 template <typename T>
 ANGLE_ALWAYS_INLINE ANGLE_InOut<T> ANGLE_inout(thread T &dest)
@@ -1124,19 +1361,13 @@ struct ANGLE_TextureEnv
 
 PROGRAM_PRELUDE_DECLARE(functionConstants,
                         R"(
-#define ANGLE_SAMPLE_COMPARE_GRADIENT_INDEX   0
-#define ANGLE_RASTERIZATION_DISCARD_INDEX     1
-#define ANGLE_MULTISAMPLED_RENDERING_INDEX    2
-#define ANGLE_DEPTH_WRITE_ENABLED_INDEX       3
-#define ANGLE_EMULATE_ALPHA_TO_COVERAGE_INDEX 4
-#define ANGLE_WRITE_HELPER_SAMPLE_MASK_INDEX  5
+#define ANGLE_RASTERIZATION_DISCARD_INDEX     0
+#define ANGLE_MULTISAMPLED_RENDERING_INDEX    1
+#define ANGLE_DEPTH_WRITE_ENABLED_INDEX       2
 
-constant bool ANGLEUseSampleCompareGradient [[function_constant(ANGLE_SAMPLE_COMPARE_GRADIENT_INDEX)]];
 constant bool ANGLERasterizerDisabled       [[function_constant(ANGLE_RASTERIZATION_DISCARD_INDEX)]];
 constant bool ANGLEMultisampledRendering    [[function_constant(ANGLE_MULTISAMPLED_RENDERING_INDEX)]];
 constant bool ANGLEDepthWriteEnabled        [[function_constant(ANGLE_DEPTH_WRITE_ENABLED_INDEX)]];
-constant bool ANGLEEmulateAlphaToCoverage   [[function_constant(ANGLE_EMULATE_ALPHA_TO_COVERAGE_INDEX)]];
-constant bool ANGLEWriteHelperSampleMask    [[function_constant(ANGLE_WRITE_HELPER_SAMPLE_MASK_INDEX)]];
 
 #define ANGLE_ALPHA0
 )")
@@ -1720,81 +1951,90 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
 )",
                         textureEnv())
 
-PROGRAM_PRELUDE_DECLARE(textureGrad_2DShadow,
-                        R"(
+PROGRAM_PRELUDE_DECLARE_SELECT(textureGrad_2DShadow,
+                               mEmulateSamplerCompareGradient,
+                               R"(
 ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
     thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
     metal::float3 const coord,
     metal::float2 const dPdx,
     metal::float2 const dPdy)
 {
-    if (ANGLEUseSampleCompareGradient)
-    {
-        return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::gradient2d(dPdx, dPdy));
-    }
-    else
-    {
-        const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
-        const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
-        return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::level(lod));
-    }
+    const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+    const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::level(lod));
 }
 )",
-                        functionConstants(),
-                        textureEnv())
+                               R"(
+ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
+    metal::float3 const coord,
+    metal::float2 const dPdx,
+    metal::float2 const dPdy)
+{
+    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::gradient2d(dPdx, dPdy));
+}
+)",
+                               textureEnv())
 
-PROGRAM_PRELUDE_DECLARE(textureGrad_2DArrayShadow,
-                        R"(
+PROGRAM_PRELUDE_DECLARE_SELECT(textureGrad_2DArrayShadow,
+                               mEmulateSamplerCompareGradient,
+                               R"(
 ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
     thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
     metal::float4 const coord,
     metal::float2 const dPdx,
     metal::float2 const dPdy)
 {
-    if (ANGLEUseSampleCompareGradient)
-    {
-        return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::gradient2d(dPdx, dPdy));
-    }
-    else
-    {
-        const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
-        const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
-        return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::level(lod));
-    }
+    const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+    const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::level(lod));
 }
 )",
-                        functionConstants(),
-                        textureEnv())
+                               R"(
+ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
+    metal::float4 const coord,
+    metal::float2 const dPdx,
+    metal::float2 const dPdy)
+{
+    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::gradient2d(dPdx, dPdy));
+}
+)",
+                               textureEnv())
 
-PROGRAM_PRELUDE_DECLARE(textureGrad_CubeShadow,
-                        R"(
+PROGRAM_PRELUDE_DECLARE_SELECT(textureGrad_CubeShadow,
+                               mEmulateSamplerCompareGradient,
+                               R"(
 ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
     thread ANGLE_TextureEnv<metal::depthcube<float>> &env,
     metal::float4 const coord,
     metal::float3 const dPdx,
     metal::float3 const dPdy)
 {
-    if (ANGLEUseSampleCompareGradient)
-    {
-        return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w, metal::gradientcube(dPdx, dPdy));
-    }
-    else
-    {
-        const float3 coord_abs = metal::abs(coord.xyz);
-        const bool z_major = coord_abs.z >= metal::max(coord_abs.x, coord_abs.y);
-        const bool y_major = coord_abs.y >= metal::max(coord_abs.x, coord_abs.z);
-        const float3 Q = z_major ? coord.xyz : (y_major ? coord.xzy : coord.yzx);
-        const float3 dQdx = z_major ? dPdx : (y_major ? dPdx.xzy : dPdx.yzx);
-        const float3 dQdy = z_major ? dPdy : (y_major ? dPdy.xzy : dPdy.yzx);
-        const float4 d = (float4(dQdx.xy, dQdy.xy) - (Q.xy / Q.z).xyxy * float4(dQdx.zz, dQdy.zz)) / Q.z;
-        const float dim = float(env.texture->get_width(0));
-        const float lod = -1.0 + 0.5 * metal::log2(dim * dim * metal::max(metal::length_squared(d.xy), metal::length_squared(d.zw)));
-        return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w, metal::level(lod));
-    }
+    const float3 coord_abs = metal::abs(coord.xyz);
+    const bool z_major = coord_abs.z >= metal::max(coord_abs.x, coord_abs.y);
+    const bool y_major = coord_abs.y >= metal::max(coord_abs.x, coord_abs.z);
+    const float3 Q = z_major ? coord.xyz : (y_major ? coord.xzy : coord.yzx);
+    const float3 dQdx = z_major ? dPdx : (y_major ? dPdx.xzy : dPdx.yzx);
+    const float3 dQdy = z_major ? dPdy : (y_major ? dPdy.xzy : dPdy.yzx);
+    const float4 d = (float4(dQdx.xy, dQdy.xy) - (Q.xy / Q.z).xyxy * float4(dQdx.zz, dQdy.zz)) / Q.z;
+    const float dim = float(env.texture->get_width(0));
+    const float lod = -1.0 + 0.5 * metal::log2(dim * dim * metal::max(metal::length_squared(d.xy), metal::length_squared(d.zw)));
+    return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w, metal::level(lod));
 }
 )",
-                        functionConstants(),
-                        textureEnv())
+                               R"(
+ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+    thread ANGLE_TextureEnv<metal::depthcube<float>> &env,
+    metal::float4 const coord,
+    metal::float3 const dPdx,
+    metal::float3 const dPdy)
+{
+    return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w, metal::gradientcube(dPdx, dPdy));
+}
+)",
+                               textureEnv())
 
 PROGRAM_PRELUDE_DECLARE(textureGradOffset_2D,
                         R"(
@@ -1841,8 +2081,9 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
 )",
                         textureEnv())
 
-PROGRAM_PRELUDE_DECLARE(textureGradOffset_2DShadow,
-                        R"(
+PROGRAM_PRELUDE_DECLARE_SELECT(textureGradOffset_2DShadow,
+                               mEmulateSamplerCompareGradient,
+                               R"(
 ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
     thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
     metal::float3 const coord,
@@ -1850,23 +2091,27 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
     metal::float2 const dPdy,
     metal::int2 const offset)
 {
-    if (ANGLEUseSampleCompareGradient)
-    {
-        return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::gradient2d(dPdx, dPdy), offset);
-    }
-    else
-    {
-        const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
-        const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
-        return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::level(lod), offset);
-    }
+    const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+    const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::level(lod), offset);
 }
 )",
-                        functionConstants(),
-                        textureEnv())
+                               R"(
+ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
+    metal::float3 const coord,
+    metal::float2 const dPdx,
+    metal::float2 const dPdy,
+    metal::int2 const offset)
+{
+    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::gradient2d(dPdx, dPdy), offset);
+}
+)",
+                               textureEnv())
 
-PROGRAM_PRELUDE_DECLARE(textureGradOffset_2DArrayShadow,
-                        R"(
+PROGRAM_PRELUDE_DECLARE_SELECT(textureGradOffset_2DArrayShadow,
+                               mEmulateSamplerCompareGradient,
+                               R"(
 ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
     thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
     metal::float4 const coord,
@@ -1874,20 +2119,23 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
     metal::float2 const dPdy,
     metal::int2 const offset)
 {
-    if (ANGLEUseSampleCompareGradient)
-    {
-        return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::gradient2d(dPdx, dPdy), offset);
-    }
-    else
-    {
-        const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
-        const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
-        return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::level(lod), offset);
-    }
+    const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+    const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::level(lod), offset);
 }
 )",
-                        functionConstants(),
-                        textureEnv())
+                               R"(
+ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
+    metal::float4 const coord,
+    metal::float2 const dPdx,
+    metal::float2 const dPdy,
+    metal::int2 const offset)
+{
+    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::gradient2d(dPdx, dPdy), offset);
+}
+)",
+                               textureEnv())
 
 PROGRAM_PRELUDE_DECLARE(textureLod_2D,
                         R"(
@@ -2302,28 +2550,31 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGrad(
 )",
                         textureEnv())
 
-PROGRAM_PRELUDE_DECLARE(textureProjGrad_2DShadow,
-                        R"(
+PROGRAM_PRELUDE_DECLARE_SELECT(textureProjGrad_2DShadow,
+                               mEmulateSamplerCompareGradient,
+                               R"(
 ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGrad(
     thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
     metal::float4 const coord,
     metal::float2 const dPdx,
     metal::float2 const dPdy)
 {
-    if (ANGLEUseSampleCompareGradient)
-    {
-        return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::gradient2d(dPdx, dPdy));
-    }
-    else
-    {
-        const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
-        const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
-        return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::level(lod));
-    }
+    const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+    const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::level(lod));
 }
 )",
-                        functionConstants(),
-                        textureEnv())
+                               R"(
+ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGrad(
+    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
+    metal::float4 const coord,
+    metal::float2 const dPdx,
+    metal::float2 const dPdy)
+{
+    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::gradient2d(dPdx, dPdy));
+}
+)",
+                               textureEnv())
 
 PROGRAM_PRELUDE_DECLARE(textureProjGrad_3D,
                         R"(
@@ -2369,8 +2620,9 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
 )",
                         textureEnv())
 
-PROGRAM_PRELUDE_DECLARE(textureProjGradOffset_2DShadow,
-                        R"(
+PROGRAM_PRELUDE_DECLARE_SELECT(textureProjGradOffset_2DShadow,
+                               mEmulateSamplerCompareGradient,
+                               R"(
 ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
     thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
     metal::float4 const coord,
@@ -2378,20 +2630,23 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
     metal::float2 const dPdy,
     int2 const offset)
 {
-    if (ANGLEUseSampleCompareGradient)
-    {
-        return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::gradient2d(dPdx, dPdy), offset);
-    }
-    else
-    {
-        const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
-        const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
-        return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::level(lod), offset);
-    }
+    const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+    const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::level(lod), offset);
 }
 )",
-                        functionConstants(),
-                        textureEnv())
+                               R"(
+ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
+    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
+    metal::float4 const coord,
+    metal::float2 const dPdx,
+    metal::float2 const dPdy,
+    int2 const offset)
+{
+    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::gradient2d(dPdx, dPdy), offset);
+}
+)",
+                               textureEnv())
 
 PROGRAM_PRELUDE_DECLARE(textureProjGradOffset_3D,
                         R"(
@@ -3426,12 +3681,20 @@ void ProgramPrelude::visitOperator(TOperator op,
             {
                 addScalarMatrix();
             }
+            if (argType0->isSignedInt())
+            {
+                addInt();
+            }
             break;
 
         case TOperator::EOpAddAssign:
             if (argType0->isMatrix() && argType1->isScalar())
             {
                 addMatrixScalarAssign();
+            }
+            if (argType0->isSignedInt())
+            {
+                addInt();
             }
             break;
 
@@ -3444,12 +3707,30 @@ void ProgramPrelude::visitOperator(TOperator op,
             {
                 subScalarMatrix();
             }
+            if (argType0->isSignedInt())
+            {
+                subInt();
+            }
             break;
 
         case TOperator::EOpSubAssign:
             if (argType0->isMatrix() && argType1->isScalar())
             {
                 subMatrixScalarAssign();
+            }
+            if (argType0->isSignedInt())
+            {
+                subInt();
+            }
+            break;
+
+        case TOperator::EOpMul:
+        case TOperator::EOpMulAssign:
+        case TOperator::EOpVectorTimesScalar:
+        case TOperator::EOpVectorTimesScalarAssign:
+            if (argType0->isSignedInt())
+            {
+                imul();
             }
             break;
 
@@ -3465,6 +3746,10 @@ void ProgramPrelude::visitOperator(TOperator op,
                     divScalarMatrix();
                 }
             }
+            else if (IsInteger(argType0->getBasicType()))
+            {
+                div();
+            }
             break;
 
         case TOperator::EOpDivAssign:
@@ -3472,6 +3757,32 @@ void ProgramPrelude::visitOperator(TOperator op,
             {
                 componentWiseDivideAssign();
             }
+            else if (IsInteger(argType0->getBasicType()))
+            {
+                div();
+            }
+            break;
+
+        case TOperator::EOpIMod:
+        case TOperator::EOpIModAssign:
+            imod();
+            break;
+
+        case TOperator::EOpBitShiftLeft:
+        case TOperator::EOpBitShiftLeftAssign:
+            if (argType0->isSignedInt())
+            {
+                ilshift();
+            }
+            else
+            {
+                ulshift();
+            }
+            break;
+
+        case TOperator::EOpBitShiftRight:
+        case TOperator::EOpBitShiftRightAssign:
+            rshift();
             break;
 
         case TOperator::EOpMatrixCompMult:
@@ -3511,12 +3822,20 @@ void ProgramPrelude::visitOperator(TOperator op,
             {
                 preIncrementMatrix();
             }
+            if (argType0->isSignedInt())
+            {
+                preIncrementInt();
+            }
             break;
 
         case TOperator::EOpPostIncrement:
             if (argType0->isMatrix())
             {
                 postIncrementMatrix();
+            }
+            if (argType0->isSignedInt())
+            {
+                postIncrementInt();
             }
             break;
 
@@ -3525,12 +3844,20 @@ void ProgramPrelude::visitOperator(TOperator op,
             {
                 preDecrementMatrix();
             }
+            if (argType0->isSignedInt())
+            {
+                preDecrementInt();
+            }
             break;
 
         case TOperator::EOpPostDecrement:
             if (argType0->isMatrix())
             {
                 postDecrementMatrix();
+            }
+            if (argType0->isSignedInt())
+            {
+                postDecrementInt();
             }
             break;
 
@@ -3539,22 +3866,18 @@ void ProgramPrelude::visitOperator(TOperator op,
             {
                 negateMatrix();
             }
+            if (argType0->isSignedInt())
+            {
+                negInt();
+            }
             break;
 
         case TOperator::EOpComma:
         case TOperator::EOpAssign:
         case TOperator::EOpInitialize:
-        case TOperator::EOpMulAssign:
-        case TOperator::EOpIModAssign:
-        case TOperator::EOpBitShiftLeftAssign:
-        case TOperator::EOpBitShiftRightAssign:
         case TOperator::EOpBitwiseAndAssign:
         case TOperator::EOpBitwiseXorAssign:
         case TOperator::EOpBitwiseOrAssign:
-        case TOperator::EOpMul:
-        case TOperator::EOpIMod:
-        case TOperator::EOpBitShiftLeft:
-        case TOperator::EOpBitShiftRight:
         case TOperator::EOpBitwiseAnd:
         case TOperator::EOpBitwiseXor:
         case TOperator::EOpBitwiseOr:
@@ -3573,10 +3896,8 @@ void ProgramPrelude::visitOperator(TOperator op,
         case TOperator::EOpLogicalNot:
         case TOperator::EOpNotComponentWise:
         case TOperator::EOpBitwiseNot:
-        case TOperator::EOpVectorTimesScalarAssign:
         case TOperator::EOpVectorTimesMatrixAssign:
         case TOperator::EOpMatrixTimesScalarAssign:
-        case TOperator::EOpVectorTimesScalar:
         case TOperator::EOpVectorTimesMatrix:
         case TOperator::EOpMatrixTimesVector:
         case TOperator::EOpMatrixTimesScalar:
@@ -3692,8 +4013,7 @@ void ProgramPrelude::visitVariable(const Name &name, const TType &type)
     else
     {
         if (name.rawName() == sh::mtl::kRasterizerDiscardEnabledConstName ||
-            name.rawName() == sh::mtl::kDepthWriteEnabledConstName ||
-            name.rawName() == sh::mtl::kEmulateAlphaToCoverageConstName)
+            name.rawName() == sh::mtl::kDepthWriteEnabledConstName)
         {
             functionConstants();
         }
@@ -3747,6 +4067,11 @@ bool ProgramPrelude::visitAggregate(Visit visit, TIntermAggregate *node)
     };
 
     const TFunction *func = node->getFunction();
+
+    if (IsFloatToIntegerConstructor(*node))
+    {
+        ftoi();
+    }
 
     switch (node->getChildCount())
     {

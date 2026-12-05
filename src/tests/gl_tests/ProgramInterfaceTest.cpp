@@ -6,9 +6,8 @@
 
 // ProgramInterfaceTest: Tests of program interfaces.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
+#include <array>
+#include <string_view>
 
 #include "common/string_utils.h"
 #include "test_utils/ANGLETest.h"
@@ -236,8 +235,8 @@ void main()
         GLenum iface;
         const GLchar *resourceName;
     };
-    InterfaceProperties kInterfaceProps[kInterfaceCount] = {
-        {programTCS, GL_PROGRAM_OUTPUT, "tt[0][0]"}, {programTES, GL_PROGRAM_INPUT, "tt[0][0]"}};
+    std::array<InterfaceProperties, kInterfaceCount> kInterfaceProps = {
+        {{programTCS, GL_PROGRAM_OUTPUT, "tt[0][0]"}, {programTES, GL_PROGRAM_INPUT, "tt[0][0]"}}};
 
     // Table of queries to perform on resource.
     constexpr GLsizei kPropCount                = 3;
@@ -248,7 +247,7 @@ void main()
     GLint resourceResults[3] = {0};
 
     // Test: Check each interface by querying for resources.
-    for (uint32_t i = 0; i < kPropCount; ++i)
+    for (uint32_t i = 0; i < kInterfaceCount; ++i)
     {
         GLint numActiveResources = 0;
         GLchar name[64];
@@ -277,7 +276,7 @@ void main()
             EXPECT_GL_NO_ERROR();
             ASSERT_EQ((GLuint)queryResourceIndex, resourceIndex);
 
-            if (strcmp(name, kInterfaceProps[i].resourceName) == 0)
+            if (std::string_view(name) == kInterfaceProps[i].resourceName)
             {
                 GLsizei length = 0;
                 glGetProgramResourceiv(program, programInterface, resourceIndex, kPropCount,
@@ -683,13 +682,13 @@ TEST_P(ProgramInterfaceTestES31, GetUniformBlockProperties)
                               GL_REFERENCED_BY_COMPUTE_SHADER};
     GLsizei propCount      = static_cast<GLsizei>(ArraySize(props));
     constexpr int kBufSize = 256;
-    GLint params[kBufSize];
+    std::array<GLint, kBufSize> params;
     GLint magic = 0xBEEF;
 
     // Tests bufSize is respected even some prop returns more than one value.
     params[propCount] = magic;
     glGetProgramResourceiv(program, GL_UNIFORM_BLOCK, index, propCount, props, propCount, &length,
-                           params);
+                           params.data());
     EXPECT_GL_NO_ERROR();
     EXPECT_EQ(propCount, length);
     EXPECT_EQ(2, params[0]);   // buffer_binding
@@ -703,7 +702,7 @@ TEST_P(ProgramInterfaceTestES31, GetUniformBlockProperties)
     EXPECT_EQ(magic, params[8]);
 
     glGetProgramResourceiv(program, GL_UNIFORM_BLOCK, index, propCount, props, kBufSize, &length,
-                           params);
+                           params.data());
     EXPECT_GL_NO_ERROR();
     EXPECT_EQ(propCount + 1, length);
     EXPECT_EQ(0, params[8]);  // referenced_by_compute_shader
@@ -712,7 +711,7 @@ TEST_P(ProgramInterfaceTestES31, GetUniformBlockProperties)
     GLenum actvieVariablesProperty = GL_ACTIVE_VARIABLES;
     params[1]                      = magic;
     glGetProgramResourceiv(program, GL_UNIFORM_BLOCK, index, 1, &actvieVariablesProperty, 1,
-                           &length, params);
+                           &length, params.data());
     EXPECT_GL_NO_ERROR();
     EXPECT_EQ(1, length);
     EXPECT_LE(0, params[0]);  // index of 'f1' or 'f2'

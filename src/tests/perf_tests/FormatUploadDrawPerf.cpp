@@ -7,12 +7,9 @@
 //   Performance of texture upload and draw using various formats.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "ANGLEPerfTest.h"
 
+#include <array>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -29,7 +26,7 @@ enum class TestedFormat
     RGB565,
 };
 
-constexpr const char *kTestedFormatString[] = {
+static constexpr std::array<const char *, 3> kTestedFormatString = {
     "rgba8",
     "rgb8",
     "rgb565",
@@ -128,8 +125,7 @@ void FormatUploadDrawPerfBenchmark::initializeBenchmark()
     glTexImage2D(GL_TEXTURE_2D, 0, mFormat, mTextureSize, mTextureSize, 0, mFormat, mType, nullptr);
 
     // Initialize color data.
-    mColors.resize(mTextureSize * mTextureSize * mPixelSize);
-    memset(mColors.data(), 0, mTextureSize * mTextureSize * mPixelSize);
+    mColors.assign(mTextureSize * mTextureSize * mPixelSize, 0);
 
     // Set up program.
     std::string vs = R"(#version 300 es

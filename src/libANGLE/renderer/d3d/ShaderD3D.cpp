@@ -132,13 +132,15 @@ class ShaderTranslateTaskD3D final : public ShaderTranslateTask
                 unsigned int index = static_cast<unsigned int>(-1);
                 bool blockRegisterResult =
                     sh::GetUniformBlockRegister(compiler, interfaceBlock.name, &index);
-                ASSERT(blockRegisterResult);
-                bool useStructuredBuffer =
-                    sh::ShouldUniformBlockUseStructuredBuffer(compiler, interfaceBlock.name);
+                if (blockRegisterResult)
+                {
+                    bool useStructuredBuffer =
+                        sh::ShouldUniformBlockUseStructuredBuffer(compiler, interfaceBlock.name);
 
-                state->uniformBlockRegisterMap[interfaceBlock.name] = index;
-                state->uniformBlockUseStructuredBufferMap[interfaceBlock.name] =
-                    useStructuredBuffer;
+                    state->uniformBlockRegisterMap[interfaceBlock.name] = index;
+                    state->uniformBlockUseStructuredBufferMap[interfaceBlock.name] =
+                        useStructuredBuffer;
+                }
             }
         }
 
@@ -276,6 +278,8 @@ std::shared_ptr<ShaderTranslateTask> ShaderD3D::compile(const gl::Context *conte
 
     const std::string &source = mState.getSource();
 
+    options->removeInactiveVariables = true;
+
 #if !defined(ANGLE_ENABLE_WINDOWS_UWP)
     if (gl::DebugAnnotationsActive(context))
     {
@@ -285,6 +289,11 @@ std::shared_ptr<ShaderTranslateTask> ShaderD3D::compile(const gl::Context *conte
         options->sourcePath     = true;
     }
 #endif
+
+    if (context->isHardenedContext())
+    {
+        options->clampIndirectArrayBounds = true;
+    }
 
     if (features.expandIntegerPowExpressions.enabled)
     {
@@ -326,14 +335,6 @@ std::shared_ptr<ShaderTranslateTask> ShaderD3D::compile(const gl::Context *conte
         options->pls = mRenderer->getNativePixelLocalStorageOptions();
     }
 
-    // D3D11 Feature Level 9_3 and below do not support non-constant loop indexes in fragment
-    // shaders.  Shader compilation will fail.  To provide a better error message we can instruct
-    // the compiler to pre-validate.
-    if (!features.supportsNonConstantLoopIndexing.enabled)
-    {
-        options->validateLoopIndexing = true;
-    }
-
     // The D3D translations are not currently validation-error-free
     options->validateAST = false;
 
@@ -351,6 +352,11 @@ std::shared_ptr<ShaderTranslateTask> ShaderD3D::load(const gl::Context *context,
 bool CompiledShaderStateD3D::hasUniform(const std::string &name) const
 {
     return uniformRegisterMap.find(name) != uniformRegisterMap.end();
+}
+
+bool CompiledShaderStateD3D::hasUniformBlock(const std::string &blockName) const
+{
+    return uniformBlockRegisterMap.find(blockName) != uniformBlockRegisterMap.end();
 }
 
 }  // namespace rx

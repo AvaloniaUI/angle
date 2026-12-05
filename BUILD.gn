@@ -32,8 +32,9 @@ if (angle_has_build) {
 
 declare_args() {
   # Use the PCI lib to collect GPU information on Linux.
-  use_libpci = (is_linux || is_chromeos) && (angle_use_x11 || use_ozone) &&
-               angle_has_build
+  use_libpci =
+      (is_linux || is_chromeos) &&
+      (angle_use_x11 || angle_use_wayland || use_ozone) && angle_has_build
 
   # Enable using Vulkan to collect system info as a fallback.
   angle_enable_vulkan_system_info = is_chromeos
@@ -55,20 +56,24 @@ declare_args() {
   # http://crbug.com/1126524
   angle_enable_abseil = angle_has_build && is_clang
 
-  # Adds run-time checks to filter out EVENT() messages when the debug annotator is disabled.
+  # Adds run-time checks to filter out EVENT() messages when the debug annotator
+  # is disabled.
   angle_enable_annotator_run_time_checks = false
 
   # Enables non-conformant extensions and features
   angle_expose_non_conformant_extensions_and_versions = false
 
-  # Optional feature that forces dirty state whenever we use a new context regardless of thread.
+  # Optional feature that forces dirty state whenever we use a new context
+  # regardless of thread.
   angle_force_context_check_every_call = false
 
-  # Allow shared library custom name extensions for setting soname such as libEGL.so.1
+  # Allow shared library custom name extensions for setting soname such as
+  # libEGL.so.1
   angle_egl_extension = ""
   angle_glesv2_extension = ""
 
-  # Enable share context lock. If it is false, the client need to use gl calls in a threadsafe way.
+  # Enable share context lock. If it is false, the client need to use gl calls
+  # in a threadsafe way.
   angle_enable_share_context_lock =
       !build_with_chromium || build_angle_deqp_tests
 
@@ -80,8 +85,9 @@ declare_args() {
   angle_enable_global_mutex_recursion =
       is_android && angle_enable_vulkan && !build_with_chromium
 
-  # Potentially can be enabled for other platforms, but limiting to Android platform for now.
-  # Chromium may have problems (requires verification), disabled for safety.
+  # Potentially can be enabled for other platforms, but limiting to Android
+  # platform for now. Chromium may have problems (requires verification),
+  # disabled for safety.
   angle_enable_global_mutex_load_time_allocate =
       is_android && !build_with_chromium
 
@@ -94,12 +100,14 @@ declare_args() {
 }
 
 declare_args() {
-  # May need to enable to fix recursion when vkAcquireNextImageKHR() returns back to ANGLE from
-  # eglClientWaitSyncKHR(). May happen if Android Presentation Engine uses
-  # EGL_KHR_fence_sync instead of EGL_ANDROID_native_fence_sync for synchronization.
-  # To check call: adb shell "dumpsys SurfaceFlinger | grep 'Sync configuration'"
-  # The Android's "testDrawingHardwareBitmapNotLeaking" test may be used for testing.
-  # Disable this option to save performance on platforms that does not require recursion.
+  # May need to enable to fix recursion when vkAcquireNextImageKHR() returns
+  # back to ANGLE from eglClientWaitSyncKHR(). May happen if Android
+  # Presentation Engine uses EGL_KHR_fence_sync instead of
+  # EGL_ANDROID_native_fence_sync for synchronization. To check call: adb shell
+  # "dumpsys SurfaceFlinger | grep 'Sync configuration'" The Android's
+  # "testDrawingHardwareBitmapNotLeaking" test may be used for testing. Disable
+  # this option to save performance on platforms that does not require
+  # recursion.
   angle_enable_context_mutex_recursion = angle_enable_global_mutex_recursion
 }
 
@@ -125,6 +133,7 @@ if (angle_build_all) {
     if (angle_build_mesa) {
       deps += [ "$angle_root/third_party/mesa" ]
     }
+    data_deps = [ "$angle_root/infra/orchestrator:orchestrator_all" ]
   }
 }
 
@@ -210,27 +219,25 @@ config("internal_config") {
     defines += [ "ANGLE_ENABLE_CONTEXT_MUTEX_RECURSION=1" ]
   }
 
-  # Enables debug/trace-related functionality, including logging every GLES/EGL API command to the
-  # "angle_debug.txt" file on desktop.  Enables debug markers for AGI, but must also set
-  # angle_enable_annotator_run_time_checks to improve performance.
+  # Enables debug/trace-related functionality, including logging every GLES/EGL
+  # API command to the "angle_debug.txt" file on desktop. Enables debug markers
+  # for AGI, but must also set angle_enable_annotator_run_time_checks to improve
+  # performance.
   if (angle_enable_trace) {
     defines += [ "ANGLE_ENABLE_DEBUG_TRACE=1" ]
   }
 
-  # When used with angle_enable_trace, enables logging every GLES/EGL API command to Android logcat
-  # Enables debug markers for AGI regardless of run-time checks.
+  # When used with angle_enable_trace, enables logging every GLES/EGL API
+  # command to Android logcat Enables debug markers for AGI regardless of
+  # run-time checks.
   if (angle_enable_trace_android_logcat) {
     defines += [ "ANGLE_ENABLE_TRACE_ANDROID_LOGCAT=1" ]
   }
 
-  # When used with angle_enable_trace, enables logging every GLES/EGL API command to the terminal
+  # When used with angle_enable_trace, enables logging every GLES/EGL API
+  # command to the terminal
   if (angle_enable_trace_events) {
     defines += [ "ANGLE_ENABLE_TRACE_EVENTS=1" ]
-  }
-
-  # Enables platform trace events (PlatformMethods::addTraceEvent) e.g. AGI/perfetto on Android
-  if (angle_enable_platform_trace_events) {
-    defines += [ "ANGLE_ENABLE_PLATFORM_TRACE_EVENTS=1" ]
   }
 
   # Output `INFO`-level logs and up.
@@ -238,34 +245,47 @@ config("internal_config") {
     defines += [ "ANGLE_ALWAYS_LOG_INFO" ]
   }
 
+  # Output OpenGLES errors at `ERR`-level severity even in release builds.
+  if (angle_always_log_gles_errors) {
+    defines += [ "ANGLE_ALWAYS_LOG_GLES_ERRORS" ]
+  }
+
   # Enables pipeline cache graph dump functionality.
   # The dump path must have appropriate permissions for this to work.
   if (angle_dump_pipeline_cache_graph) {
     defines += [ "ANGLE_DUMP_PIPELINE_CACHE_GRAPH=1" ]
   }
+  if (angle_log_pipeline_creation_duration) {
+    defines += [ "ANGLE_LOG_PIPELINE_CREATION_DURATION_STATS=1" ]
+  }
+  if (angle_log_perf_counters) {
+    defines += [ "ANGLE_LOG_PERF_COUNTERS=1" ]
+  }
 
-  # Checks that unwind backtrace support for Android is enabled only for debug mode.
+  # Checks that unwind backtrace support for Android is enabled only for debug
+  # mode.
   assert(is_debug || !angle_enable_unwind_backtrace_support)
 
   if (is_chromeos) {
     defines += [ "ANGLE_PLATFORM_CHROMEOS" ]
   }
 
+  # Enable system without X11.
+  if (!angle_use_x11) {
+    defines += [ "EGL_NO_X11" ]
+  }
+
+  # These two are needed here to correctly select OSWindow::New
+  if (angle_use_x11) {
+    defines += [ "ANGLE_USE_X11" ]
+  }
+  if (angle_use_wayland) {
+    defines += [ "ANGLE_USE_WAYLAND" ]
+  }
   if (angle_use_vulkan_null_display) {
     defines += [ "ANGLE_USE_VULKAN_NULL_DISPLAY" ]
   } else if (angle_use_vulkan_display) {
     defines += [ "ANGLE_USE_VULKAN_DISPLAY" ]
-    if (!angle_use_x11) {
-      defines += [ "EGL_NO_X11" ]
-    }
-
-    # These two are needed here to correctly select OSWindow::New
-    if (angle_use_x11) {
-      defines += [ "ANGLE_USE_X11" ]
-    }
-    if (angle_use_wayland) {
-      defines += [ "ANGLE_USE_WAYLAND" ]
-    }
 
     if (angle_vulkan_display_mode == "simple") {
       defines += [ "ANGLE_VULKAN_DISPLAY_MODE_SIMPLE" ]
@@ -351,9 +371,13 @@ config("extra_warnings") {
       "/we4312",  # Conversion: greater size.
       "/we4456",  # Variable shadowing.
       "/we4458",  # declaration hides class member.
-      "/we4715",  # not all control paths return a value
       "/we4800",  # forcing value to bool.
       "/we4838",  # narrowing conversion.
+    ]
+
+    # Explicitly disable some warnings
+    cflags += [
+      "/wd4715",  # not all control paths return a value.
     ]
   }
   if (is_clang) {
@@ -399,11 +423,17 @@ config("extra_warnings") {
   }
 }
 
-# This config adds build-ids to the associated library.
-# -Wl is a special option that indicates that clang should pass the associated
-# option --build-id to the linker. This will cause a build-id section to be added
-# to the associated library. The build-id makes it possible for a debugger to
-# find the right symbol file to use.
+config("opencl_no_pragma_messages") {
+  if (is_clang) {
+    cflags = [ "-Wno-#pragma-messages" ]
+  }
+}
+
+# This config adds build-ids to the associated library. -Wl is a special option
+# that indicates that clang should pass the associated option --build-id to the
+# linker. This will cause a build-id section to be added to the associated
+# library. The build-id makes it possible for a debugger to find the right
+# symbol file to use.
 config("build_id_config") {
   ldflags = [ "-Wl,--build-id" ]
 }
@@ -477,8 +507,9 @@ config("debug_annotations_config") {
     defines += [ "ANGLE_ENABLE_DEBUG_ANNOTATIONS" ]
   }
   if (angle_enable_annotator_run_time_checks) {
-    # When used with angle_enable_trace, enables debug markers for AGI with run-time checks to
-    # filter out EVENT() messages when the debug annotator is disabled.
+    # When used with angle_enable_trace, enables debug markers for AGI with
+    # run-time checks to filter out EVENT() messages when the debug annotator is
+    # disabled.
     defines += [ "ANGLE_ENABLE_ANNOTATOR_RUN_TIME_CHECKS" ]
   }
 }
@@ -492,7 +523,7 @@ config("angle_asserts_config") {
 config("angle_common_config") {
   include_dirs = [
     "src/common/base",
-    "src/common/third_party/xxhash",
+    "src/common/third_party/xxhash/src",
   ]
   libs = []
   if (is_android) {
@@ -505,6 +536,9 @@ config("angle_common_config") {
   }
 
   defines = []
+  if (angle_use_partition_alloc) {
+    defines += [ "ANGLE_USE_PARTITION_ALLOC" ]
+  }
   if (angle_delegate_workers) {
     defines += [ "ANGLE_DELEGATE_WORKERS=1" ]
   }
@@ -517,7 +551,8 @@ config("angle_no_cfi_icall") {
   }
 }
 
-# Silences the "cast from void* or another unrelated type to the wrong dynamic type" cfi error
+# Silences the "cast from void* or another unrelated type to the wrong dynamic
+# type" cfi error
 config("angle_no_cfi_unrelated_cast") {
   if (is_cfi && use_cfi_cast && current_toolchain == default_toolchain) {
     cflags = [ "-fno-sanitize=cfi-unrelated-cast" ]
@@ -534,6 +569,7 @@ angle_source_set("xxhash") {
 if (angle_has_build) {
   fuzzer_test("xxhash_fuzzer") {
     sources = [ "src/common/third_party/xxhash/xxhash_fuzzer.cpp" ]
+    include_dirs = [ "src/common/third_party/xxhash/src" ]
     deps = [ ":xxhash" ]
   }
 }
@@ -553,6 +589,12 @@ template("angle_common_lib") {
       ":angle_abseil",
       ":includes",
     ]
+    if (angle_use_partition_alloc) {
+      public_deps += [ "${angle_partition_alloc_dir}:raw_ptr" ]
+    }
+    if (angle_enable_perfetto) {
+      public_deps += [ ":angle_libperfetto" ]
+    }
     public_configs += [ ":angle_common_config" ]
     if (angle_has_build && use_fuzzing_engine) {
       all_dependent_configs = [ ":angle_disable_pool_alloc" ]
@@ -598,6 +640,14 @@ angle_common_lib("angle_common_shader_state") {
   sources = libangle_common_shader_state_sources
 }
 
+angle_source_set("angle_frame_capture_shared") {
+  sources = [
+    "src/common/frame_capture_shared.cpp",
+    "src/common/frame_capture_shared.h",
+  ]
+  deps = [ ":angle_common" ]
+}
+
 angle_source_set("angle_capture_common") {
   sources = [
     "src/common/frame_capture_binary_data.cpp",
@@ -614,7 +664,10 @@ angle_source_set("angle_capture_common") {
     ":angle_common",
     ":angle_compression",
   ]
-  public_deps = [ ":angle_gl_enum_utils" ]
+  public_deps = [
+    ":angle_frame_capture_shared",
+    ":angle_gl_enum_utils",
+  ]
 }
 
 config("angle_image_util_config") {
@@ -714,7 +767,7 @@ angle_static_library("angle_gpu_info_util") {
 
     if (angle_use_x11 && angle_has_build) {
       sources += libangle_gpu_info_util_x11_sources
-      deps += [ "src/third_party/libXNVCtrl" ]
+      deps += [ "src/third_party/libxnvctrl" ]
       defines += [ "GPU_INFO_USE_X11" ]
       libs += [
         "X11",
@@ -974,10 +1027,6 @@ config("angle_backend_config") {
     configs += [ "src/libANGLE/renderer/d3d:angle_d3d11_backend_config" ]
   }
 
-  if (angle_enable_d3d9) {
-    configs += [ "src/libANGLE/renderer/d3d:angle_d3d9_backend_config" ]
-  }
-
   if (angle_enable_gl) {
     configs += [ "src/libANGLE/renderer/gl:angle_gl_backend_config" ]
   }
@@ -1037,34 +1086,41 @@ config("libANGLE_config") {
     defines += [ "ANGLE_USE_WAYLAND" ]
   }
 
-  if (angle_enable_overlay) {
-    defines += [ "ANGLE_ENABLE_OVERLAY=1" ]
+  if (angle_has_zstd) {
+    defines += [ "ANGLE_HAS_ZSTD" ]
   }
+
   if (angle_enable_perf_counter_output) {
     defines += [ "ANGLE_ENABLE_PERF_COUNTER_OUTPUT=1" ]
   }
 
+  if (angle_enable_explicit_context) {
+    defines += [ "ANGLE_ENABLE_EXPLICIT_CONTEXT" ]
+  }
+
   if (!is_android) {
     # b/283233503
-    # Only export the ANGLE platform methods on Android, the EGL loader depends on them for
-    # detecting ANGLE. Normally, users are expected to load them through eglGetProcAddress.
+    # Only export the ANGLE platform methods on Android, the EGL loader depends
+    # on them for detecting ANGLE. Normally, users are expected to load them
+    # through eglGetProcAddress.
     defines += [ "ANGLE_PLATFORM_EXPORT=" ]
   }
 }
 
 angle_source_set("libANGLE_headers") {
   sources = libangle_headers
-  if (angle_enable_cl) {
-    sources += libangle_cl_headers
-  }
   public_deps = [
     ":angle_common",
     ":angle_translator_headers",
+    ":cl_includes",
   ]
+  if (angle_enable_cl) {
+    sources += libangle_cl_headers
+  }
   public_configs += [ ":libANGLE_config" ]
 }
 
-if ((is_win && angle_enable_gl) || angle_enable_d3d11 || angle_enable_d3d9) {
+if ((is_win && angle_enable_gl) || angle_enable_d3d11) {
   angle_source_set("angle_d3d_format_tables") {
     sources = [
       "src/libANGLE/renderer/dxgi_format_map.h",
@@ -1072,13 +1128,6 @@ if ((is_win && angle_enable_gl) || angle_enable_d3d11 || angle_enable_d3d9) {
       "src/libANGLE/renderer/dxgi_support_table.h",
       "src/libANGLE/renderer/dxgi_support_table_autogen.cpp",
     ]
-
-    if (!angle_is_winuwp) {
-      sources += [
-        "src/libANGLE/renderer/d3d_format.cpp",
-        "src/libANGLE/renderer/d3d_format.h",
-      ]
-    }
 
     public_deps = [ ":libANGLE_headers" ]
     configs += [ ":angle_backend_config" ]
@@ -1090,6 +1139,7 @@ angle_source_set("libANGLE_no_vulkan") {
   sources = libangle_sources
   if (angle_enable_cl) {
     sources += libangle_cl_sources
+    configs += [ ":opencl_no_pragma_messages" ]
   }
   defines = []
 
@@ -1122,10 +1172,6 @@ angle_source_set("libANGLE_no_vulkan") {
 
   if (angle_enable_d3d11) {
     public_deps += [ "src/libANGLE/renderer/d3d:angle_d3d11_backend" ]
-  }
-
-  if (angle_enable_d3d9) {
-    public_deps += [ "src/libANGLE/renderer/d3d:angle_d3d9_backend" ]
   }
 
   if (angle_enable_gl) {
@@ -1191,6 +1237,7 @@ angle_source_set("angle_frame_capture_mock") {
   public_configs = [ ":angle_frame_capture_disabled" ]
   sources = [
     "src/common/frame_capture_binary_data.h",
+    "src/common/frame_capture_shared.h",
     "src/common/frame_capture_utils.h",
     "src/common/frame_capture_utils_autogen.h",
     "src/common/gl_enum_utils_autogen.h",
@@ -1222,7 +1269,7 @@ if (angle_use_wayland) {
 
     include_dirs = [
       "$wayland_dir/egl",
-      "$wayland_dir/src",
+      "$wayland_dir",
     ]
   }
 
@@ -1235,6 +1282,32 @@ if (angle_use_wayland) {
         "$wayland_gn_dir:wayland_client",
         "$wayland_gn_dir:wayland_egl",
       ]
+    }
+  }
+}
+
+if (angle_enable_perfetto) {
+  config("angle_perfetto_config") {
+    defines = [ "ANGLE_USE_PERFETTO" ]
+
+    configs = [ "$angle_perfetto_cpp_dir/gn:public_config" ]
+
+    include_dirs = [
+      "$angle_perfetto_cpp_dir/include",
+      "$root_gen_dir/third_party/perfetto",
+      "$root_gen_dir/third_party/perfetto/build_config",
+    ]
+  }
+
+  if (build_with_chromium) {
+    group("angle_libperfetto") {
+      public_deps = [ "$angle_perfetto_cpp_dir:libperfetto" ]
+      public_configs = [ ":angle_perfetto_config" ]
+    }
+  } else {
+    component("angle_libperfetto") {
+      public_deps = [ "$angle_perfetto_cpp_dir/src/tracing:client_api" ]
+      public_configs = [ ":angle_perfetto_config" ]
     }
   }
 }
@@ -1256,9 +1329,10 @@ config("angle_abseil_config") {
 
 group("angle_abseil") {
   if (angle_enable_abseil) {
-    # When build_with_chromium=true we need to include "//third_party/abseil-cpp:absl" while
-    # we can be more specific when building standalone non-component ANGLE.
-    # Also build the combined target when building Dawn to avoid multiply defined globals.
+    # When build_with_chromium=true we need to include
+    # "//third_party/abseil-cpp:absl" while we can be more specific when
+    # building standalone non-component ANGLE. Also build the combined target
+    # when building Dawn to avoid multiply defined globals.
     if (build_with_chromium || angle_enable_wgpu || is_component_build) {
       public_deps = [ "$angle_abseil_cpp_dir:absl" ]
     } else {
@@ -1270,10 +1344,15 @@ group("angle_abseil") {
 
     public_configs = [ ":angle_abseil_config" ]
   }
+  visibility = [ "./*" ]
 }
 
 config("angle_compression_config") {
   include_dirs = [ "//third_party/zlib/google" ]
+  if (angle_has_zstd) {
+    # Chromium's zstd targets export no include path for <zstd.h>.
+    include_dirs += [ "$angle_zstd_dir/src/lib" ]
+  }
 }
 
 group("angle_compression") {
@@ -1283,12 +1362,19 @@ group("angle_compression") {
   ]
   public_deps =
       [ "$angle_zlib_compression_utils_dir:compression_utils_portable" ]
+  if (angle_has_zstd) {
+    public_deps += [
+      "$angle_zstd_dir:compress",
+      "$angle_zstd_dir:decompress",
+    ]
+  }
 }
 
 if (angle_has_rapidjson) {
   config("angle_rapidjson_config") {
     defines = [ "ANGLE_HAS_RAPIDJSON" ]
   }
+
   angle_source_set("angle_json_serializer") {
     public_deps = [
       ":angle_common",
@@ -1429,6 +1515,10 @@ template("angle_libGLESv2") {
         invoker.sources + libglesv2_entry_point_sources + libglesv2_sources
     deps = invoker.deps + [ ":includes" ]
     defines = [ "LIBGLESV2_IMPLEMENTATION" ]
+
+    if (angle_enable_explicit_context) {
+      defines += [ "ANGLE_ENABLE_EXPLICIT_CONTEXT" ]
+    }
 
     output_name = "${invoker.output_name}${angle_libs_suffix}"
     if (angle_glesv2_extension != "") {
@@ -1649,7 +1739,7 @@ if (angle_standalone || build_with_chromium ||
       "src",
     ]
     defines = [ "LIBFEATURE_SUPPORT_IMPLEMENTATION" ]
-    if (is_debug) {
+    if (is_debug && is_android) {
       defines += [ "ANGLE_FEATURE_UTIL_LOG_VERBOSE" ]
     }
   }
@@ -1669,7 +1759,7 @@ if (angle_standalone || build_with_chromium ||
     if (is_apple && !is_component_build) {
       ldflags = [
         "-install_name",
-        "@rpath/${target_name}.dylib",
+        "@rpath/${output_name}.dylib",
       ]
     }
 
@@ -1700,8 +1790,7 @@ if (angle_enable_cgl) {
   }
 }
 
-if (is_android && symbol_level != 0 &&
-    (angle_standalone || build_with_chromium)) {
+if (angle_has_build && is_android && enable_compressed_symbols) {
   action_foreach("compressed_symbols") {
     sources = []
     foreach(_library, angle_libraries) {
@@ -1820,6 +1909,7 @@ if (install_prefix != "") {
     }
 
     install_deps += [ ":install_includes" ]
+
     action("install_includes") {
       script = "scripts/install_target.py"
       configs = invoker.configs
@@ -1848,6 +1938,7 @@ if (install_prefix != "") {
 }
 
 group("angle") {
+  # Always use shared libraries for the "angle" group, which is used by tests.
   data_deps = [
     ":libEGL",
     ":libGLESv1_CM",

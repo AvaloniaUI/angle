@@ -26,7 +26,7 @@
 
 // Version number for shader translation API.
 // It is incremented every time the API changes.
-#define ANGLE_SH_VERSION 407
+#define ANGLE_SH_VERSION 442
 
 enum ShShaderSpec
 {
@@ -59,8 +59,7 @@ enum ShShaderOutput
     SH_GLSL_440_CORE_OUTPUT,
     SH_GLSL_450_CORE_OUTPUT,
 
-    // Prefer using these to specify HLSL output type:
-    SH_HLSL_3_0_OUTPUT,  // D3D 9
+    // Prefer using this to specify HLSL output type:
     SH_HLSL_4_1_OUTPUT,  // D3D 11
 
     // Output SPIR-V for the Vulkan backend.
@@ -84,11 +83,24 @@ struct ShCompileOptionsMetal
     // Binding index for UBO's argument buffer
     int UBOArgumentBufferBindingIndex = 0;
 
-    bool generateShareableShaders = false;
+    // Emulate sample_compare with gradients in shadow textureGrad functions by converting the
+    // gradients to an explicit level of detail.
+    bool emulateSamplerCompareGradient = false;
 
-    // Insert asm("") instructions into loop bodies, telling the compiler that all loops have side
-    // effects and cannot be optimized out.
-    bool injectAsmStatementIntoLoopBodies = false;
+    // Write an all-enabled sample mask even for single-sampled rendering when the fragment shader
+    // uses derivatives.
+    bool writeHelperSampleMask = false;
+
+    // Read [[barycentric_coord]] in fragment shaders that use derivatives, so that the driver runs
+    // the helper invocations needed for correct derivatives.
+    bool useBarycentricCoordinatesForHelperInvocations = false;
+
+    // XOR dynamic indices with a runtime zero driver uniform before clamping to prevent Metal/LLVM
+    // from eliding bounds checks under fast math.
+    bool obscureIndirectIndices = false;
+
+    // Use metal::extract_bits(index, 0, 32) to obscure indirect indices before clamping.
+    bool obscureIndirectIndicesWithExtractBits = false;
 };
 
 // For ANGLE_shader_pixel_local_storage.
@@ -180,10 +192,9 @@ struct ShCompileOptions
     // If requested, validates the AST after every transformation.  Useful for debugging.
     uint64_t validateAST : 1;
 
-    // Validates loop and indexing in the shader to ensure that they do not exceed the minimum
-    // functionality mandated in GLSL 1.0 spec, Appendix A, Section 4 and 5.  There is no need to
-    // specify this parameter when compiling for WebGL - it is implied.
-    uint64_t validateLoopIndexing : 1;
+    // Limit the number of varying components allowed in vertex shader outputs and fragment shader
+    // inputs to work around driver bugs.
+    uint64_t limitVaryingsAtCompileTime : 1;
 
     // Emits #line directives in HLSL.
     uint64_t lineDirectives : 1;
@@ -239,8 +250,7 @@ struct ShCompileOptions
     // Linux/Mac driver bugs.
     uint64_t scalarizeVecAndMatConstructorArgs : 1;
 
-    // This flag overwrites a struct name with a unique prefix.  It is intended as a workaround for
-    // drivers that do not handle struct scopes correctly, including all Mac drivers and Linux AMD.
+    // This flag is a no-op and will be removed once chromium code no longer references it.
     uint64_t regenerateStructNames : 1;
 
     // This flag works around a bug in the HLSL compiler optimizer that folds certain constant pow
@@ -352,12 +362,13 @@ struct ShCompileOptions
     // Workaround for a driver bug with nested switches.
     uint64_t wrapSwitchInIfTrue : 1;
 
-    // This flag controls how to translate WEBGL_video_texture sampling function.
-    uint64_t takeVideoTextureAsExternalOES : 1;
+    // Workaround for a driver bug with RelaxedPrecision on integers.  Integer values are emitted
+    // without the RelaxedPrecision decoration.
+    uint64_t avoidRelaxedPrecisionOnIntegers : 1;
 
     // This flag works around a inconsistent behavior in Mac AMD driver where gl_VertexID doesn't
-    // include base vertex value. It replaces gl_VertexID with (gl_VertexID + angle_BaseVertex) when
-    // angle_BaseVertex is available.
+    // include base vertex value. It replaces gl_VertexID with (gl_VertexID +
+    // AngleInternal_BaseVertex) when AngleInternal_BaseVertex is available.
     uint64_t addBaseVertexToVertexID : 1;
 
     // This works around the dynamic lvalue indexing of swizzled vectors on various platforms.
@@ -378,7 +389,11 @@ struct ShCompileOptions
     // in ESSL 3.00 and greater shaders.
     uint64_t rewriteRowMajorMatrices : 1;
 
-    // Drop any explicit precision qualifiers from shader.
+    // Ignore all precision qualifiers, whether explicit or implied by a default precision (such as
+    // the predeclared mediump int in fragment shaders), and generate code at full precision, i.e.
+    // as if everything were highp.  SPIR-V output never emits RelaxedPrecision, and ESSL output
+    // writes every precision qualifier as highp and makes the default float and int precisions
+    // highp.
     uint64_t ignorePrecisionQualifiers : 1;
 
     // Ask compiler to generate code for depth correction to conform to the Vulkan clip space.  If
@@ -403,17 +418,18 @@ struct ShCompileOptions
     // Always write explicit location layout qualifiers for fragment outputs.
     uint64_t explicitFragmentLocations : 1;
 
-    // Dithering is emulated by injecting code in the fragment shader
-    uint64_t emulateDithering : 1;
+    // Precompute the vertex pre-rotation swap + Y-flip into a driver uniform (transformXY) so the
+    // injected ANGLETransformPosition reduces to two dot products instead of a per-vertex
+    // ternary/unpack/multiply.  When unset, the original ternary+flip path is emitted.
+    uint64_t preferPrecomputedVertexTransform : 1;
 
-    // Add round() after applying dither.  This works around a Qualcomm quirk where values can get
-    // ceil()ed instead.
-    uint64_t roundOutputAfterDithering : 1;
+    // Avoid complex expressions in struct constructors to work around driver bugs.
+    uint64_t avoidComplexExpressionsInStructConstructor : 1;
 
-    // placeholder bit for removed castMediumpFloatTo16Bit option. This is needed because chromium
-    // fuzzer needs the ShCompileOptions memory layout remains unchanged to be able to map the bugs
-    // filed.
-    uint64_t unused3 : 1;
+    // Whether |#extension ... : disable| is allowed after non-preprocessor tokens in WebGL.
+    // WebGL1 deviates from GLSL by allowing |#extension| directives after non-preprocessor tokens.
+    // This option restricts this deviation to non-disable behaviors.
+    uint64_t allowExtensionDisableAfterNonPPTokensInWebGL : 1;
 
     // anglebug.com/42265995: packUnorm4x8 fails on Pixel 4 if it is not passed a highp vec4.
     // TODO(anglebug.com/42265995): This workaround is currently only applied for pixel local
@@ -471,14 +487,33 @@ struct ShCompileOptions
     // Ensure all loops execute side-effects or terminate.
     uint64_t ensureLoopForwardProgress : 1;
 
-    // Do not preform any shader validation or perform any shader transformations. Shader state can
-    // still be reflected.
-    uint64_t skipAllValidationAndTransforms : 1;
+    // Limit the total number of declared variables and expanded struct/interface-block fields per
+    // shader to work around driver bugs.
+    uint64_t limitShaderVariableFieldsAtCompileTime : 1;
 
     uint64_t transformFloatUniformTo16Bits : 1;
 
     // Whether the ANGLE IR should be used.  Ineffective if ANGLE is built without IR support.
     uint64_t useIR : 1;
+
+    // Whether ESSL300 fragment outputs should be expanded to vec4s.
+    uint64_t expandFragmentOutputsToVec4 : 1;
+
+    // Rewrite while(cond) loops as for(mediump uint s = 0u; cond; s++) to work around driver bugs.
+    uint64_t emitWhileAsForWithLatch : 1;
+
+    // Validate the number of resources used by the shader to work around GL driver bugs.  If
+    // disabled, the same check is done during link.
+    // Applies only to vertex and fragment shaders.
+    uint64_t validateResourceUseCount : 1;
+
+    // When a name is longer than 1022 characters, the translator is unable to prefix it so it won't
+    // collide with ANGLE's internal variables.  At the same time, ANGLE typically prefixes names
+    // with different prefixes that create namespaces for variables, blocks and structs; this
+    // namespacing doesn't happen without the prefix and triggers bugs in some drivers.
+    // This flag makes the translator reject the shader if there are two identical symbols (variable
+    // name, struct name, block name, etc) that are long (> 1022 characters).
+    uint64_t rejectCollidingLongNames : 1;
 
     ShCompileOptionsMetal metal;
     ShPixelLocalStorageOptions pls;
@@ -550,7 +585,6 @@ struct ShBuiltInResources
     int ANGLE_multi_draw;
     // TODO(http://anglebug.com/40096583) remove after chromium side removal to pass compilation
     int ANGLE_base_vertex_base_instance;
-    int WEBGL_video_texture;
     int APPLE_clip_distance;
     int OES_texture_cube_map_array;
     int EXT_texture_cube_map_array;
@@ -609,16 +643,15 @@ struct ShBuiltInResources
     // Default is NULL.
     ShHashFunction64 HashFunction;
 
-    // User defined variables are prefixed with '_' and UserVariableNamePrefix. If UserVariableName
-    // is the null character, no prefixing is done and collisions between user variables and
-    // variables introduced during translation is possible.
-    char UserVariableNamePrefix;
-
     // The maximum complexity an expression can be when limitExpressionComplexity is turned on.
     int MaxExpressionComplexity;
 
     // The maximum depth of certain nestable statements (while, switch);
     int MaxStatementDepth;
+
+    // The maximum number of control-flow branches targeting a single loop, switch, or function
+    // merge point.
+    unsigned int MaxControlFlowMergeBranches;
 
     // The maximum depth a call stack can be.
     int MaxCallStackDepth;
@@ -814,7 +847,7 @@ const std::string &GetBuiltInResourcesString(const ShHandle handle);
 // type: Specifies the type of shader - GL_FRAGMENT_SHADER or GL_VERTEX_SHADER.
 // spec: Specifies the language spec the compiler must conform to - SH_GLES2_SPEC or SH_WEBGL_SPEC.
 // output: Specifies the output code type - for example SH_ESSL_OUTPUT, SH_GLSL_OUTPUT,
-//         SH_HLSL_3_0_OUTPUT or SH_HLSL_4_1_OUTPUT. Note: Each output type may only
+//         or SH_HLSL_4_1_OUTPUT. Note: Each output type may only
 //         be supported in some configurations.
 // resources: Specifies the built-in resources.
 ShHandle ConstructCompiler(sh::GLenum type,
@@ -901,9 +934,6 @@ int GetVertexShaderNumViews(const ShHandle handle);
 // not one.
 const std::vector<ShPixelLocalStorageLayout> *GetPixelLocalStorageLayouts(const ShHandle handle);
 
-// Returns specialization constant usage bits
-uint32_t GetShaderSpecConstUsageBits(const ShHandle handle);
-
 // Returns true if the passed in variables pack in maxVectors followingthe packing rules from the
 // GLSL 1.017 spec, Appendix A, section 7.
 // Returns false otherwise. Also look at the enforcePackingRestrictions flag above.
@@ -947,6 +977,8 @@ const std::set<std::string> *GetUsedImage2DFunctionNames(const ShHandle handle);
 
 uint8_t GetClipDistanceArraySize(const ShHandle handle);
 uint8_t GetCullDistanceArraySize(const ShHandle handle);
+uint8_t GetInputClipDistanceArraySize(const ShHandle handle);
+uint8_t GetInputCullDistanceArraySize(const ShHandle handle);
 GLenum GetGeometryShaderInputPrimitiveType(const ShHandle handle);
 GLenum GetGeometryShaderOutputPrimitiveType(const ShHandle handle);
 int GetGeometryShaderInvocations(const ShHandle handle);
@@ -973,10 +1005,8 @@ inline bool IsWebGLBasedSpec(ShShaderSpec spec)
     return (spec == SH_WEBGL_SPEC || spec == SH_WEBGL2_SPEC);
 }
 
-// Can't prefix with just _ because then we might introduce a double underscore, which is not safe
-// in GLSL (ESSL 3.00.6 section 3.8: All identifiers containing a double underscore are reserved for
-// use by the underlying implementation). u is short for user-defined.
-extern const char kUserDefinedNamePrefix;
+extern const char kUserVariableNamePrefix;
+extern const char kUserBlockNamePrefix;
 
 enum class MetadataFlags
 {
@@ -1006,29 +1036,16 @@ enum class MetadataFlags
     EnumCount = InvalidEnum,
 };
 
+// If samplers are extracted from structs, their names will be <prefix><N>, where <N> is a
+// zero-based index assigned in DFS-order of declaration.
+extern const char kExtractedSamplerNamePrefix[];
+
 namespace vk
 {
 
-// Specialization constant ids
-enum class SpecializationConstantId : uint32_t
-{
-    Dither = 0,
-
-    InvalidEnum = 1,
-    EnumCount   = InvalidEnum,
-};
-
-enum class SpecConstUsage : uint32_t
-{
-    Dither = 0,
-
-    InvalidEnum = 1,
-    EnumCount   = InvalidEnum,
-};
-
 enum ColorAttachmentDitherControl
 {
-    // See comments in ContextVk::updateDither and EmulateDithering.cpp
+    // See comments in ContextVk::updateDither
     kDitherControlNoDither   = 0,
     kDitherControlDither4444 = 1,
     kDitherControlDither5551 = 2,
@@ -1062,6 +1079,7 @@ constexpr uint32_t kNonSemanticInstructionMask       = 0xF;
 constexpr uint32_t kOverviewHasSampleRateShadingMask = 0x10;
 constexpr uint32_t kOverviewHasSampleIDMask          = 0x20;
 constexpr uint32_t kOverviewHasOutputPerVertexMask   = 0x40;
+constexpr uint32_t kOverviewHasFragCoordMask         = 0x80;
 
 enum ReservedIds
 {
@@ -1073,6 +1091,7 @@ enum ReservedIds
 
     // Global information
     kIdNonSemanticInstructionSet,
+    kIdGlslStdInstructionSet,
     kIdEntryPoint,
 
     // Basic types
@@ -1085,6 +1104,7 @@ enum ReservedIds
     kIdMat3,
     kIdMat4,
     kIdInt,
+    kIdIVec2,
     kIdIVec4,
     kIdUint,
 
@@ -1093,10 +1113,21 @@ enum ReservedIds
     kIdIntOne,
     kIdIntTwo,
     kIdIntThree,
+    kIdIntFour,
+    kIdIntFive,
+    kIdIntSix,
+    kIdIntSeven,
+
+    kIdFloatTwo,
+
+    kIdVec4Zero,
+    kIdIVec4Zero,
 
     // Type pointers
     kIdIntInputTypePointer,
+    kIdVec4InputTypePointer,
     kIdVec4OutputTypePointer,
+    kIdVec3OutputTypePointer,
     kIdIVec4FunctionTypePointer,
     kIdOutputPerVertexTypePointer,
 
@@ -1116,6 +1147,9 @@ enum ReservedIds
 
     // Multisampling support
     kIdSampleID,
+
+    // Dithering emulation
+    kIdFragCoord,
 
     // =============================================================================================
     // ANGLE internal shader variables, which are not produced as ShaderVariables.
@@ -1168,7 +1202,8 @@ enum ReservedIds
 // - 1 bit for whether depth should be transformed to Vulkan clip space
 // - 1 bit for whether alpha to coverage is enabled
 // - 1 bit for whether the framebuffer is layered
-// - 9 bits unused
+// - 2 bits for the last pre-rasterization shader stage
+// - 7 bits unused
 constexpr uint32_t kDriverUniformsMiscSwapXYMask                  = 0x1;
 constexpr uint32_t kDriverUniformsMiscAdvancedBlendEquationOffset = 1;
 constexpr uint32_t kDriverUniformsMiscAdvancedBlendEquationMask   = 0x1F;
@@ -1182,6 +1217,20 @@ constexpr uint32_t kDriverUniformsMiscAlphaToCoverageOffset       = 21;
 constexpr uint32_t kDriverUniformsMiscAlphaToCoverageMask         = 0x1;
 constexpr uint32_t kDriverUniformsMiscLayeredFramebufferOffset    = 22;
 constexpr uint32_t kDriverUniformsMiscLayeredFramebufferMask      = 0x1;
+constexpr uint32_t kDriverUniformsMiscLastPreRasterizationStageOffset = 23;
+constexpr uint32_t kDriverUniformsMiscLastPreRasterizationStageMask   = 0x3;
+
+// Values of the last pre-rasterization stage field of the driver uniform's misc field.  Only the
+// gl_ClipDistance output of the last pre-rasterization stage is clipped against; the values written
+// by the earlier stages are only observable by the following stages (through gl_in).  The vertex
+// and tessellation evaluation shaders use this to zero out the disabled clip distances only when
+// they are the last stage.
+enum class LastPreRasterizationStage : uint32_t
+{
+    Vertex                 = 0,
+    TessellationEvaluation = 1,
+    Geometry               = 2,
+};
 }  // namespace vk
 
 namespace mtl
@@ -1194,12 +1243,6 @@ extern const char kRasterizerDiscardEnabledConstName[];
 
 // Specialization constant to enable depth write in fragment shaders.
 extern const char kDepthWriteEnabledConstName[];
-
-// Specialization constant to enable alpha to coverage.
-extern const char kEmulateAlphaToCoverageConstName[];
-
-// Specialization constant to write helper sample mask output.
-extern const char kWriteHelperSampleMaskConstName[];
 
 // Specialization constant to enable sample mask output.
 extern const char kSampleMaskWriteEnabledConstName[];

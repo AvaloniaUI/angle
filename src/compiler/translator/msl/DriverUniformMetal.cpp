@@ -22,6 +22,7 @@ namespace
 constexpr const char kXfbBufferOffsets[]       = "xfbBufferOffsets";
 constexpr const char kXfbVerticesPerInstance[] = "xfbVerticesPerInstance";
 constexpr const char kCoverageMask[]           = "coverageMask";
+constexpr const char kOpaqueZero[]             = "opaqueZero";
 constexpr const char kUnused[]                 = "unused";
 
 }  // namespace
@@ -32,20 +33,22 @@ TFieldList *DriverUniformMetal::createUniformFields(TSymbolTable *symbolTable)
 {
     TFieldList *driverFieldList = DriverUniform::createUniformFields(symbolTable);
 
-    constexpr size_t kNumGraphicsDriverUniformsMetal = 4;
+    constexpr size_t kNumGraphicsDriverUniformsMetal = 5;
     constexpr std::array<const char *, kNumGraphicsDriverUniformsMetal>
         kGraphicsDriverUniformNamesMetal = {
-            {kXfbBufferOffsets, kXfbVerticesPerInstance, kCoverageMask, kUnused}};
+            {kXfbBufferOffsets, kXfbVerticesPerInstance, kCoverageMask, kOpaqueZero, kUnused}};
 
     const std::array<TType *, kNumGraphicsDriverUniformsMetal> kDriverUniformTypesMetal = {{
         // xfbBufferOffsets: uvec4
         new TType(EbtInt, EbpHigh, EvqGlobal, 4),
-        // xfbVerticesPerInstance: uint
+        // xfbVerticesPerInstance: int
         new TType(EbtInt, EbpHigh, EvqGlobal),
         // coverageMask: uint
         new TType(EbtUInt, EbpHigh, EvqGlobal),
-        // unused: uvec2
-        new TType(EbtUInt, EbpHigh, EvqGlobal, 2),
+        // opaqueZero: uint (always 0 at runtime)
+        new TType(EbtUInt, EbpHigh, EvqGlobal),
+        // unused: uint
+        new TType(EbtUInt, EbpHigh, EvqGlobal),
     }};
 
     for (size_t uniformIndex = 0; uniformIndex < kNumGraphicsDriverUniformsMetal; ++uniformIndex)
@@ -63,6 +66,11 @@ TFieldList *DriverUniformMetal::createUniformFields(TSymbolTable *symbolTable)
 TIntermTyped *DriverUniformMetal::getCoverageMaskField() const
 {
     return createDriverUniformRef(kCoverageMask);
+}
+
+TIntermTyped *DriverUniformMetal::getOpaqueZeroField() const
+{
+    return createDriverUniformRef(kOpaqueZero);
 }
 
 }  // namespace sh

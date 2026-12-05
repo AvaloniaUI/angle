@@ -127,15 +127,19 @@ std::shared_ptr<ShaderTranslateTask> ShaderGL::compile(const gl::Context *contex
     const angle::FeaturesGL &features = GetFeaturesGL(context);
 
     options->initGLPosition = true;
+    options->initializeUninitializedLocals = true;
 
-    bool isWebGL = context->isWebGL();
-    if (isWebGL || (features.initFragmentOutputVariables.enabled &&
-                    mState.getShaderType() == gl::ShaderType::Fragment))
+    const bool isHardened = context->isHardenedContext();
+    if (isHardened || (features.initFragmentOutputVariables.enabled &&
+                       mState.getShaderType() == gl::ShaderType::Fragment))
     {
         options->initOutputVariables = true;
+        // Some GL vendors crash during compilation before link rejects the shader for having too
+        // many samplers.  Do extra validation in shader, enabled for all vendors for consistency.
+        options->validateResourceUseCount = true;
     }
 
-    if (isWebGL && !context->getState().getEnableFeature(GL_TEXTURE_RECTANGLE_ANGLE))
+    if (isHardened && !context->getState().getEnableFeature(GL_TEXTURE_RECTANGLE_ANGLE))
     {
         options->disableARBTextureRectangle = true;
     }
@@ -163,11 +167,6 @@ std::shared_ptr<ShaderTranslateTask> ShaderGL::compile(const gl::Context *contex
     if (features.removeInvariantAndCentroidForESSL3.enabled)
     {
         options->removeInvariantAndCentroidForESSL3 = true;
-    }
-
-    if (!features.dontInitializeUninitializedLocals.enabled)
-    {
-        options->initializeUninitializedLocals = true;
     }
 
     if (features.clampPointSize.enabled)
@@ -201,7 +200,7 @@ std::shared_ptr<ShaderTranslateTask> ShaderGL::compile(const gl::Context *contex
         options->selectViewInNvGLSLVertexShader          = true;
     }
 
-    if (features.clampArrayAccess.enabled || isWebGL)
+    if (features.clampArrayAccess.enabled || isHardened)
     {
         options->clampIndirectArrayBounds = true;
     }
@@ -224,11 +223,6 @@ std::shared_ptr<ShaderTranslateTask> ShaderGL::compile(const gl::Context *contex
     if (features.preAddTexelFetchOffsets.enabled)
     {
         options->rewriteTexelFetchOffsetToTexelFetch = true;
-    }
-
-    if (features.regenerateStructNames.enabled)
-    {
-        options->regenerateStructNames = true;
     }
 
     if (features.rewriteRowMajorMatrices.enabled)
@@ -256,6 +250,16 @@ std::shared_ptr<ShaderTranslateTask> ShaderGL::compile(const gl::Context *contex
         options->scalarizeVecAndMatConstructorArgs = true;
     }
 
+    if (features.emitWhileAsForWithLatch.enabled)
+    {
+        options->emitWhileAsForWithLatch = true;
+    }
+
+    if (features.avoidComplexExpressionsInStructConstructor.enabled)
+    {
+        options->avoidComplexExpressionsInStructConstructor = true;
+    }
+
     if (features.explicitFragmentLocations.enabled)
     {
         options->explicitFragmentLocations = true;
@@ -269,6 +273,30 @@ std::shared_ptr<ShaderTranslateTask> ShaderGL::compile(const gl::Context *contex
     if (features.validateMaxPerStageUniformBlocksAtCompileTime.enabled)
     {
         options->validatePerStageMaxUniformBlocks = true;
+    }
+
+    if (features.limitVaryingsAtCompileTime.enabled)
+    {
+        options->limitVaryingsAtCompileTime = true;
+    }
+
+    if (features.limitShaderVariableFieldsAtCompileTime.enabled)
+    {
+        options->limitShaderVariableFieldsAtCompileTime = true;
+    }
+
+    if (features.forceHighpPrecision.enabled)
+    {
+        options->ignorePrecisionQualifiers = true;
+
+        // Built-in fragment outputs such as gl_FragData keep their mediump precision, so passing
+        // them to a function whose parameters are promoted to highp copies them between arrays of
+        // different precisions.  PowerVR miscompiles that unless the outputs are initialized first
+        // (see GLSLTest.FragDataPassedToFunction), so initialize them with this workaround.
+        if (mState.getShaderType() == gl::ShaderType::Fragment)
+        {
+            options->initOutputVariables = true;
+        }
     }
 
     return std::shared_ptr<ShaderTranslateTask>(

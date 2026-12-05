@@ -4,15 +4,12 @@
 // found in the LICENSE file.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 // DisplayGLX.cpp: GLX implementation of egl::Display
 
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include "common/unsafe_buffers.h"
 
 #include "common/debug.h"
 #include "common/system_utils.h"
@@ -20,7 +17,6 @@
 #include "libANGLE/Context.h"
 #include "libANGLE/Display.h"
 #include "libANGLE/Surface.h"
-#include "libANGLE/renderer/gl/ContextGL.h"
 #include "libANGLE/renderer/gl/RendererGL.h"
 #include "libANGLE/renderer/gl/renderergl_utils.h"
 
@@ -28,6 +24,7 @@
 
 #include <EGL/eglext.h>
 
+#include "libANGLE/renderer/gl/glx/ContextGLX.h"
 #include "libANGLE/renderer/gl/glx/DisplayGLX_api.h"
 #include "libANGLE/renderer/gl/glx/PbufferSurfaceGLX.h"
 #include "libANGLE/renderer/gl/glx/PixmapSurfaceGLX.h"
@@ -78,9 +75,7 @@ DisplayGLX::DisplayGLX(const egl::DisplayState &state)
     : DisplayGL(state),
       mRequestedVisual(-1),
       mContextConfig(nullptr),
-      mContext(nullptr),
       mCurrentNativeContexts(),
-      mInitPbuffer(0),
       mUsesNewXDisplay(false),
       mIsMesa(false),
       mHasMultisample(false),
@@ -93,12 +88,16 @@ DisplayGLX::DisplayGLX(const egl::DisplayState &state)
       mMinSwapInterval(0),
       mMaxSwapInterval(0),
       mCurrentSwapInterval(-1),
-      mCurrentDrawable(0),
       mXDisplay(nullptr),
       mEGLDisplay(nullptr)
 {}
 
-DisplayGLX::~DisplayGLX() {}
+DisplayGLX::~DisplayGLX()
+{
+    // Make sure mRenderer is released before the rest of DisplayGLX is destroyed.  Its destructor
+    // calls into this object.
+    mRenderer.reset();
+}
 
 egl::Error DisplayGLX::initialize(egl::Display *display)
 {
@@ -182,9 +181,10 @@ egl::Error DisplayGLX::initialize(egl::Display *display)
 
         for (int i = 0; i < nConfigs; ++i)
         {
-            if (getGLXFBConfigAttrib(allConfigs[i], GLX_VISUAL_ID) == mRequestedVisual)
+            if (getGLXFBConfigAttrib(ANGLE_UNSAFE_TODO(allConfigs[i]), GLX_VISUAL_ID) ==
+                mRequestedVisual)
             {
-                mContextConfig = allConfigs[i];
+                mContextConfig = ANGLE_UNSAFE_TODO(allConfigs[i]);
                 break;
             }
         }
@@ -229,10 +229,27 @@ egl::Error DisplayGLX::initialize(egl::Display *display)
         XFree(candidates);
     }
 
-    const auto &eglAttributes = display->getAttributeMap();
+    ANGLE_TRY(createRenderer(0, true, &mRenderer));
+    ASSERT(mRenderer);
+    const gl::Version &maxVersion = mRenderer->getMaxSupportedESVersion();
+    if (maxVersion < gl::Version(2, 0))
+    {
+        return egl::Error(EGL_NOT_INITIALIZED, "OpenGL ES 2.0 is not supportable.");
+    }
+
+    return DisplayGL::initialize(display);
+}
+
+egl::Error DisplayGLX::createRenderer(glx::Context shareContext,
+                                      bool makeNewContextCurrent,
+                                      std::shared_ptr<RendererGLX> *outRenderer)
+{
+    glx::Context context = 0;
+
+    const auto &eglAttributes = mEGLDisplay->getAttributeMap();
     if (mHasARBCreateContext)
     {
-        egl::Error error = initializeContext(mContextConfig, eglAttributes, &mContext);
+        egl::Error error = initializeContext(shareContext, mContextConfig, eglAttributes, &context);
         if (error.isError())
         {
             return error;
@@ -262,17 +279,15 @@ egl::Error DisplayGLX::initialize(egl::Display *display)
         }
         ASSERT(numVisuals == 1);
 
-        mContext = mGLX.createContext(&visuals[0], nullptr, true);
+        context = mGLX.createContext(&visuals[0], shareContext, true);
         XFree(visuals);
 
-        if (!mContext)
+        if (!context)
         {
             return egl::Error(EGL_NOT_INITIALIZED, "Could not create GL context.");
         }
     }
-    ASSERT(mContext);
-
-    mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()] = mContext;
+    ASSERT(context);
 
     // FunctionsGL and DisplayGL need to make a few GL calls, for example to
     // query the version of the context so we need to make the context current.
@@ -287,13 +302,13 @@ egl::Error DisplayGLX::initialize(egl::Display *display)
     int initPbufferAttribs[] = {
         GLX_PBUFFER_WIDTH, 1, GLX_PBUFFER_HEIGHT, 1, None,
     };
-    mInitPbuffer = mGLX.createPbuffer(mContextConfig, initPbufferAttribs);
-    if (!mInitPbuffer)
+    glx::Pbuffer pbuffer = mGLX.createPbuffer(mContextConfig, initPbufferAttribs);
+    if (!pbuffer)
     {
         return egl::Error(EGL_NOT_INITIALIZED, "Could not create the initialization pbuffer.");
     }
 
-    if (!mGLX.makeCurrent(mInitPbuffer, mContext))
+    if (!mGLX.makeCurrent(pbuffer, context))
     {
         return egl::Error(EGL_NOT_INITIALIZED,
                           "Could not make the initialization pbuffer current.");
@@ -326,71 +341,183 @@ egl::Error DisplayGLX::initialize(egl::Display *display)
 
     syncXCommands(false);
 
-    mRenderer.reset(new RendererGL(std::move(functionsGL), eglAttributes, this));
-    const gl::Version &maxVersion = mRenderer->getMaxSupportedESVersion();
-    if (maxVersion < gl::Version(2, 0))
+    outRenderer->reset(
+        new RendererGLX(std::move(functionsGL), eglAttributes, mGLX, this, context, pbuffer));
+
     {
-        return egl::Error(EGL_NOT_INITIALIZED, "OpenGL ES 2.0 is not supportable.");
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        NativeContext &currentContext = mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+
+        if (makeNewContextCurrent)
+        {
+            currentContext = {context, pbuffer};
+        }
+        else
+        {
+            // Reset the current context back to the previous state
+            if (mGLX.makeCurrent(currentContext.drawable, currentContext.context) == EGL_FALSE)
+            {
+                return egl::Error(EGL_CONTEXT_LOST, "Failed to make the previous context current");
+            }
+        }
     }
 
-    return DisplayGL::initialize(display);
+    return egl::NoError();
 }
 
 void DisplayGLX::terminate()
 {
     DisplayGL::terminate();
 
-    if (mInitPbuffer)
+    // The native context created in initialize() is left current on the initializing thread, and
+    // GLX contexts can only be released by the thread they are current on.  If the display is
+    // terminated from a different thread (e.g. eglInitialize on thread A, eglTerminate on thread
+    // B), that context remains current on the other thread even after it is destroyed below.
+    bool nativeContextCurrentOnOtherThread = false;
     {
-        mGLX.destroyPbuffer(mInitPbuffer);
-        mInitPbuffer = 0;
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        const uint64_t currentThreadId = angle::GetCurrentThreadUniqueId();
+        for (const auto &threadContext : mCurrentNativeContexts)
+        {
+            if (threadContext.first != currentThreadId && threadContext.second.context != nullptr)
+            {
+                nativeContextCurrentOnOtherThread = true;
+                break;
+            }
+        }
+        mCurrentNativeContexts.clear();
     }
 
-    mCurrentNativeContexts.clear();
+    // Only release the context on this thread if it is ours; another display may have made its own
+    // context current on this thread since.
+    const bool rendererContextCurrentOnThisThread =
+        mRenderer && mGLX.getCurrentContext() == mRenderer->getContext();
 
-    if (mContext)
+    mRenderer.reset();
+
+    if (rendererContextCurrentOnThisThread)
     {
-        mGLX.destroyContext(mContext);
-        mContext = nullptr;
+        // The context was destroyed above but is kept alive by the driver while it is current.
+        // Release it now so it is freed while the X display is still valid.
+        mGLX.makeCurrent(0, nullptr);
     }
 
     mGLX.terminate();
 
-    mRenderer.reset();
-
     if (mUsesNewXDisplay)
     {
-        XCloseDisplay(mXDisplay);
+        if (nativeContextCurrentOnOtherThread)
+        {
+            // XCloseDisplay() frees the driver's per-display GLX state (screens, DRI screen, ...).
+            // Mesa only unbinds the context current on the calling thread when doing so; contexts
+            // current on other threads are left dangling and the next glXMakeCurrent() on those
+            // threads crashes while unbinding them.  Leak the X connection instead; the driver
+            // frees the stale context once that thread makes another context current.
+            WARN() << "Not closing the X display: a native GLX context is still current on "
+                      "another thread.";
+        }
+        else
+        {
+            XCloseDisplay(mXDisplay);
+        }
     }
 }
 
-egl::Error DisplayGLX::makeCurrent(egl::Display *display,
-                                   egl::Surface *drawSurface,
+egl::Error DisplayGLX::makeCurrent(egl::Surface *drawSurface,
                                    egl::Surface *readSurface,
                                    gl::Context *context)
 {
-    glx::Drawable newDrawable =
-        (drawSurface ? GetImplAs<SurfaceGLX>(drawSurface)->getDrawable() : mInitPbuffer);
-    glx::Context newContext = mContext;
-    // If the thread calling makeCurrent does not have the correct context current (either mContext
-    // or 0), we need to set it current.
-    if (!context)
     {
-        newDrawable = 0;
-        newContext  = 0;
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        NativeContext &currentContext = mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+        glx::Context newContext       = 0;
+        glx::Drawable newDrawable     = 0;
+        if (context)
+        {
+            ContextGLX *newContextGLX = GetImplAs<ContextGLX>(context);
+            newContext                = newContextGLX->getContext();
+            if (drawSurface)
+            {
+                newDrawable = GetImplAs<SurfaceGLX>(drawSurface)->getDrawable();
+            }
+            else
+            {
+                newDrawable = newContextGLX->getPbuffer();
+            }
+        }
+        if (newDrawable != currentContext.drawable || newContext != currentContext.context)
+        {
+            if (mGLX.makeCurrent(newDrawable, newContext) != True)
+            {
+                return egl::Error(EGL_CONTEXT_LOST, "Failed to make the GLX context current");
+            }
+            currentContext = {newContext, newDrawable};
+        }
     }
-    if (newDrawable != mCurrentDrawable ||
-        newContext != mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()])
+
+    return ThreadSafeDisplayGL::makeCurrent(drawSurface, readSurface, context);
+}
+
+egl::Error DisplayGLX::beforeDestroyContext(const gl::Context *context)
+{
+    ASSERT(context != nullptr);
+    ContextGLX *contextGLX       = GetImplAs<ContextGLX>(context);
+    glx::Context nativeContext   = contextGLX->getContext();
+    glx::Drawable nativeDrawable = contextGLX->getPbuffer();
+
+    std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+    NativeContext &currentContext = mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+    if (currentContext.context != nativeContext)
     {
-        if (mGLX.makeCurrent(newDrawable, newContext) != True)
+        if (mGLX.makeCurrent(nativeDrawable, nativeContext) != True)
         {
             return egl::Error(EGL_CONTEXT_LOST, "Failed to make the GLX context current");
         }
-        mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()] = newContext;
-        mCurrentDrawable                                          = newDrawable;
+        currentContext.needsRestore = true;
     }
 
-    return DisplayGL::makeCurrent(display, drawSurface, readSurface, context);
+    return egl::NoError();
+}
+
+egl::Error DisplayGLX::afterDestroyContext()
+{
+    std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+    NativeContext &currentContext = mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+    if (currentContext.needsRestore)
+    {
+        currentContext.needsRestore = false;
+        if (mGLX.makeCurrent(currentContext.drawable, currentContext.context) != True)
+        {
+            return egl::Error(EGL_CONTEXT_LOST, "Failed to make the previous GLX context current");
+        }
+    }
+
+    return egl::NoError();
+}
+
+void DisplayGLX::destroyNativeContext(glx::Context context)
+{
+    // If this context is current, remove it from the tracking of current contexts to make sure we
+    // don't try to make it current again.  If it is current on this thread, also have
+    // afterDestroyContext() release it; that only runs for the calling thread's entry.
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        const uint64_t currentThreadId = angle::GetCurrentThreadUniqueId();
+        for (auto &currentContext : mCurrentNativeContexts)
+        {
+            if (currentContext.second.context == context)
+            {
+                currentContext.second.context  = nullptr;
+                currentContext.second.drawable = 0;
+                if (currentContext.first == currentThreadId)
+                {
+                    currentContext.second.needsRestore = true;
+                }
+            }
+        }
+    }
+
+    mGLX.destroyContext(context);
 }
 
 SurfaceImpl *DisplayGLX::createWindowSurface(const egl::SurfaceState &state,
@@ -464,10 +591,44 @@ ContextImpl *DisplayGLX::createContext(const gl::State &state,
 {
     RobustnessVideoMemoryPurgeStatus robustnessVideoMemoryPurgeStatus =
         GetRobustnessVideoMemoryPurge(attribs);
-    return new ContextGL(state, errorSet, mRenderer, robustnessVideoMemoryPurgeStatus);
+    EGLAttrib virtualizationGroup =
+        attribs.get(EGL_CONTEXT_VIRTUALIZATION_GROUP_ANGLE, EGL_DONT_CARE);
+    bool globalTextureShareGroup =
+        attribs.get(EGL_DISPLAY_TEXTURE_SHARE_GROUP_ANGLE, EGL_FALSE) == EGL_TRUE;
+
+    std::shared_ptr<RendererGLX> renderer = mRenderer;
+
+    if (virtualizationGroup != EGL_DONT_CARE)
+    {
+        renderer = mVirtualizationGroups[virtualizationGroup].lock();
+        if (!renderer)
+        {
+            glx::Context nativeShareContext = 0;
+            if (globalTextureShareGroup)
+            {
+                nativeShareContext = mRenderer->getContext();
+            }
+            else if (shareContext)
+            {
+                ContextGLX *shareContextGLX = GetImplAs<ContextGLX>(shareContext);
+                nativeShareContext          = shareContextGLX->getContext();
+            }
+            // Create a new renderer for this context.
+            egl::Error error = createRenderer(nativeShareContext, false, &renderer);
+            if (error.isError())
+            {
+                ERR() << "Failed to create a shared renderer: " << error.getMessage();
+                return nullptr;
+            }
+
+            mVirtualizationGroups[virtualizationGroup] = renderer;
+        }
+    }
+    return new ContextGLX(state, errorSet, renderer, robustnessVideoMemoryPurgeStatus);
 }
 
-egl::Error DisplayGLX::initializeContext(glx::FBConfig config,
+egl::Error DisplayGLX::initializeContext(glx::Context shareContext,
+                                         glx::FBConfig config,
                                          const egl::AttributeMap &eglAttributes,
                                          glx::Context *context)
 {
@@ -502,7 +663,7 @@ egl::Error DisplayGLX::initializeContext(glx::FBConfig config,
         {
             profileMask |= GLX_CONTEXT_CORE_PROFILE_BIT_ARB;
         }
-        return createContextAttribs(config, requestedVersion, profileMask, context);
+        return createContextAttribs(shareContext, config, requestedVersion, profileMask, context);
     }
 
     // The only way to get a core profile context of the highest version using
@@ -529,7 +690,8 @@ egl::Error DisplayGLX::initializeContext(glx::FBConfig config,
             profileFlag |= GLX_CONTEXT_ES2_PROFILE_BIT_EXT;
         }
 
-        egl::Error error = createContextAttribs(config, info.version, profileFlag, context);
+        egl::Error error =
+            createContextAttribs(shareContext, config, info.version, profileFlag, context);
         if (!error.isError())
         {
             return error;
@@ -574,7 +736,7 @@ egl::ConfigSet DisplayGLX::generateConfigs()
 
     for (int i = 0; i < glxConfigCount; i++)
     {
-        glx::FBConfig glxConfig = glxConfigs[i];
+        glx::FBConfig glxConfig = ANGLE_UNSAFE_TODO(glxConfigs[i]);
         egl::Config config;
 
         // Native stuff
@@ -736,16 +898,6 @@ egl::ConfigSet DisplayGLX::generateConfigs()
     return configs;
 }
 
-bool DisplayGLX::testDeviceLost()
-{
-    return false;
-}
-
-egl::Error DisplayGLX::restoreLostDevice(const egl::Display *display)
-{
-    return egl::Error(EGL_BAD_DISPLAY);
-}
-
 bool DisplayGLX::isValidNativeWindow(EGLNativeWindowType window) const
 {
 
@@ -881,6 +1033,8 @@ void DisplayGLX::generateExtensions(egl::DisplayExtensions *outExtensions) const
 
     outExtensions->robustnessVideoMemoryPurgeNV = mHasNVRobustnessVideoMemoryPurge;
 
+    outExtensions->contextVirtualizationANGLE = true;
+
     DisplayGL::generateExtensions(outExtensions);
 }
 
@@ -903,7 +1057,8 @@ int DisplayGLX::getGLXFBConfigAttrib(glx::FBConfig config, int attrib) const
     return result;
 }
 
-egl::Error DisplayGLX::createContextAttribs(glx::FBConfig,
+egl::Error DisplayGLX::createContextAttribs(glx::Context shareContext,
+                                            glx::FBConfig,
                                             const Optional<gl::Version> &version,
                                             int profileMask,
                                             glx::Context *context) const
@@ -947,7 +1102,7 @@ egl::Error DisplayGLX::createContextAttribs(glx::FBConfig,
     // (the error handler is NOT per-display).
     XSync(mXDisplay, False);
     auto oldErrorHandler = XSetErrorHandler(IgnoreX11Errors);
-    *context = mGLX.createContextAttribsARB(mContextConfig, nullptr, True, attribs.data());
+    *context = mGLX.createContextAttribsARB(mContextConfig, shareContext, True, attribs.data());
     XSetErrorHandler(oldErrorHandler);
 
     if (!*context)

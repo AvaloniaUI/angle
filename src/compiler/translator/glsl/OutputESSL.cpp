@@ -12,13 +12,23 @@ namespace sh
 TOutputESSL::TOutputESSL(TCompiler *compiler,
                          TInfoSinkBase &objSink,
                          const ShCompileOptions &compileOptions)
-    : TOutputGLSLBase(compiler, objSink, compileOptions, false)
+    : TOutputGLSLBase(compiler, objSink, compileOptions, false),
+      mForceHighp(compileOptions.ignorePrecisionQualifiers)
 {}
 
 bool TOutputESSL::writeVariablePrecision(TPrecision precision)
 {
     if (precision == EbpUndefined)
         return false;
+
+    // Precision qualifiers cannot simply be dropped from ESSL.  TranslatorESSL makes the default
+    // float and int precisions highp, but sampler2D and samplerCube default to lowp, and other
+    // opaque types (such as sampler3D and images) have no default precision.  Instead, every
+    // precision qualifier is output as highp.
+    if (mForceHighp)
+    {
+        precision = EbpHigh;
+    }
 
     TInfoSinkBase &out = objSink();
     out << getPrecisionString(precision);
@@ -28,25 +38,6 @@ bool TOutputESSL::writeVariablePrecision(TPrecision precision)
 ImmutableString TOutputESSL::translateTextureFunction(const ImmutableString &name,
                                                       const ShCompileOptions &option)
 {
-    // Check WEBGL_video_texture invocation first.
-    if (name == "textureVideoWEBGL")
-    {
-        if (option.takeVideoTextureAsExternalOES)
-        {
-            // TODO(http://anglebug.com/42262534): Implement external image situation.
-            UNIMPLEMENTED();
-            return ImmutableString("");
-        }
-        else
-        {
-            // For ESSL 300+ (ES 3.0+), use "texture" instead of "texture2D" to match the
-            // translation of samplerVideoWEBGL to sampler2D and the ESSL version's texture
-            // function naming. ESSL 100 (ES 2.0) still uses texture2D.
-            return (getShaderVersion() >= 300) ? ImmutableString("texture")
-                                               : ImmutableString("texture2D");
-        }
-    }
-
     return name;
 }
 

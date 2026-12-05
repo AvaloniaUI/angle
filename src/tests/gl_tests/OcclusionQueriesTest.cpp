@@ -4,10 +4,9 @@
 // found in the LICENSE file.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
+#include <array>
 
+#include "common/unsafe_buffers.h"
 #include "test_utils/ANGLETest.h"
 #include "test_utils/gl_raii.h"
 #include "util/EGLWindow.h"
@@ -396,8 +395,8 @@ TEST_P(OcclusionQueriesTest, FramebufferBindingChange)
     constexpr GLsizei kSize = 4;
 
     // Create two framebuffers, and make sure they are synced.
-    GLFramebuffer fbo[2];
-    GLTexture color[2];
+    std::array<GLFramebuffer, 2> fbo;
+    std::array<GLTexture, 2> color;
 
     for (size_t index = 0; index < 2; ++index)
     {
@@ -573,9 +572,6 @@ TEST_P(OcclusionQueriesTest, MultiQueries)
 
     // http://anglebug.com/42263499
     ANGLE_SKIP_TEST_IF(IsOpenGL() || IsD3D11());
-
-    // TODO(anglebug.com/40096747): Failing on ARM-based Apple DTKs.
-    ANGLE_SKIP_TEST_IF(IsMac() && IsARM64() && IsDesktopOpenGL());
 
     GLQueryEXT query[5];
 
@@ -782,7 +778,7 @@ TEST_P(OcclusionQueriesTest, MultiContext)
         EGLContext context;
         GLuint program;
         GLuint query;
-        bool visiblePasses[passCount];
+        std::array<bool, passCount> visiblePasses;
         bool shouldPass;
     };
 
@@ -1250,12 +1246,609 @@ TEST_P(OcclusionQueriesTestES3, QueryReuseWithMultipleFBOs)
     EXPECT_GL_TRUE(result);
 }
 
+// Test that deleting an FBO while a query result on that FBO is pending does not crash the driver
+// when calling glGetQueryObjectuiv.
+TEST_P(OcclusionQueriesTestES3, DeleteFBOWithPendingQuery)
+{
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+
+    GLTexture texture;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    glViewport(0, 0, 64, 64);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    GLQueryEXT query;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    // Delete the FBO on which the query was executed, while result is still pending
+    fbo.reset();
+
+    // Retrieve query result - flushes pending jobs referencing the deleted FBO
+    GLuint result = GL_FALSE;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+}
+
+// Test that unbinding an FBO while a query result on that FBO is pending does not crash the driver
+// when calling glGetQueryObjectuiv.
+TEST_P(OcclusionQueriesTestES3, UnbindFBOWithPendingQuery)
+{
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+
+    GLTexture texture;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    glViewport(0, 0, 64, 64);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    GLQueryEXT query;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    // Unbind user FBO by switching back to default framebuffer (0)
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    // FORCE the driver to commit the unbind and end the previous render pass.
+    // Because drivers often optimize glClear, issuing geometry (drawQuad)
+    // strictly guarantees a new render pass is initiated in the hardware.
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+    // Retrieve query result
+    GLuint result = GL_FALSE;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+}
+
+// The flushQueriesBeforeDeletingOrUnbindingFbo workaround must also cover framebuffer switches
+// and deletes that happen while an occlusion query is still ACTIVE, not only after glEndQuery (the
+// two tests above).
+TEST_P(OcclusionQueriesTestES3, FBOSwitchAndDeleteWhileQueryActive)
+{
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    glViewport(0, 0, 64, 64);
+
+    auto makeFbo = [&](GLTexture &texture, GLFramebuffer &fbo) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+    };
+
+    GLTexture parkTexture, textureA, textureB, textureC;
+    GLFramebuffer park, fboA, fboB, fboC;
+    makeFbo(parkTexture, park);
+    makeFbo(textureA, fboA);
+    makeFbo(textureB, fboB);
+    makeFbo(textureC, fboC);
+    glBindFramebuffer(GL_FRAMEBUFFER, park);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+    // Rebind variant: the lazy native bind of A inside the first draw is flushed by the
+    // workaround (and clears its flag); A->B and B->C then happen with the query still active.
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    GLQueryEXT query;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboB);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboC);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+    GLuint result = GL_FALSE;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+
+    // Delete variant: D is deleted while the query is still active.
+    GLTexture textureD;
+    GLFramebuffer fboD;
+    makeFbo(textureD, fboD);
+    glBindFramebuffer(GL_FRAMEBUFFER, park);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fboD);
+    GLQueryEXT query2;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query2);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    fboD.reset();
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+    result = GL_FALSE;
+    glGetQueryObjectuiv(query2, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+}
+
+// Same workaround, timer queries: glQueryCounter arms the predicate explicitly, and a TIME_ELAPSED
+// query begun while the native draw binding is 0 keeps it armed across the placeholder framebuffer
+// restore in bindCompleteFramebufferForTimerQueries.
+TEST_P(OcclusionQueriesTestES3, FBOSwitchAfterTimestampQueryAndDuringTimeElapsedQuery)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_disjoint_timer_query"));
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    glViewport(0, 0, 64, 64);
+
+    auto makeFbo = [&](GLTexture &texture, GLFramebuffer &fbo) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+    };
+
+    GLTexture parkTexture, textureA, textureB;
+    GLFramebuffer park, fboA, fboB;
+    makeFbo(parkTexture, park);
+    makeFbo(textureA, fboA);
+    makeFbo(textureB, fboB);
+    glBindFramebuffer(GL_FRAMEBUFFER, park);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+    // Timestamp query, then an FBO switch.
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    GLQueryEXT timestampQuery;
+    glQueryCounterEXT(timestampQuery, GL_TIMESTAMP_EXT);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboB);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    GLuint64 timestamp = 0;
+    glGetQueryObjectui64vEXT(timestampQuery, GL_QUERY_RESULT_EXT, &timestamp);
+    EXPECT_GL_NO_ERROR();
+
+    // TIME_ELAPSED query begun with the native draw binding at 0 (bound FBO deleted), then
+    // two FBO switches while it is active.
+    GLTexture textureX;
+    GLFramebuffer fboX;
+    makeFbo(textureX, fboX);
+    glBindFramebuffer(GL_FRAMEBUFFER, park);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fboX);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    fboX.reset();
+    GLQueryEXT elapsedQuery;
+    glBeginQueryEXT(GL_TIME_ELAPSED_EXT, elapsedQuery);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboA);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glBindFramebuffer(GL_FRAMEBUFFER, fboB);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQueryEXT(GL_TIME_ELAPSED_EXT);
+    GLuint64 elapsed = 0;
+    glGetQueryObjectui64vEXT(elapsedQuery, GL_QUERY_RESULT_EXT, &elapsed);
+    EXPECT_GL_NO_ERROR();
+}
+
+// Test that modifying FBO attachments or deleting attached textures/renderbuffers while a query is
+// pending or active flushes queries properly without errors.
+TEST_P(OcclusionQueriesTestES3, ModifyAndDeleteAttachmentWithPendingQuery)
+{
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    glViewport(0, 0, 64, 64);
+
+    auto initTexture = [](GLTexture &texture) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    };
+
+    // 1. Re-specify color attachment on an already-synced FBO with a pending query.
+    GLTexture tex1, tex2;
+    initTexture(tex1);
+    initTexture(tex2);
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex1, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    GLQueryEXT query1;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query1);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex2, 0);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+    GLuint result = GL_FALSE;
+    glGetQueryObjectuiv(query1, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+
+    // 2. Disable draw buffers (glDrawBuffers -> GL_NONE) and re-enable with a pending query.
+    GLQueryEXT queryDrawBufs;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, queryDrawBufs);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    const GLenum noneBuf = GL_NONE;
+    glDrawBuffers(1, &noneBuf);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    const GLenum colorBuf = GL_COLOR_ATTACHMENT0;
+    glDrawBuffers(1, &colorBuf);
+
+    result = GL_FALSE;
+    glGetQueryObjectuiv(queryDrawBufs, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+
+    // 3a. Re-specify attached texture in-place with an armed pending query.
+    GLRenderbuffer depthRbo;
+    glBindRenderbuffer(GL_RENDERBUFFER, depthRbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, 64, 64);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRbo);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    GLQueryEXT queryTexRespec;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, queryTexRespec);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    glBindTexture(GL_TEXTURE_2D, tex2);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindRenderbuffer(GL_RENDERBUFFER, depthRbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, 32, 32);
+    glViewport(0, 0, 32, 32);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    // 3b. Re-specify attached renderbuffer in-place first with its own armed pending query.
+    GLQueryEXT queryRboRespec;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, queryRboRespec);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, 64, 64);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glViewport(0, 0, 64, 64);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    result = GL_FALSE;
+    glGetQueryObjectuiv(queryTexRespec, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+
+    result = GL_FALSE;
+    glGetQueryObjectuiv(queryRboRespec, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+
+    // 3c. Delete depth renderbuffer first under its own pending query, then color texture under
+    // its own pending query.
+    GLQueryEXT queryDelRbo;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, queryDelRbo);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    depthRbo.reset();
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    GLQueryEXT queryDelTex;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, queryDelTex);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    tex2.reset();
+
+    result = GL_FALSE;
+    glGetQueryObjectuiv(queryDelRbo, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+
+    result = GL_FALSE;
+    glGetQueryObjectuiv(queryDelTex, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+}
+
+// Test separate GL_READ_FRAMEBUFFER and GL_DRAW_FRAMEBUFFER bindings with pending queries:
+// 1. Rebinding GL_READ_FRAMEBUFFER alone must not disarm mHasUnflushedQueries for the draw FBO.
+// 2. Deleting an FBO bound only to GL_READ_FRAMEBUFFER must still flush pending query work.
+TEST_P(OcclusionQueriesTestES3, SeparateReadDrawFBOWithPendingQuery)
+{
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    glViewport(0, 0, 64, 64);
+
+    auto makeFbo = [&](GLTexture &texture, GLFramebuffer &fbo) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+    };
+
+    GLTexture texA, texB, texC;
+    GLFramebuffer fboA, fboB, fboC;
+    makeFbo(texA, fboA);
+    makeFbo(texB, fboB);
+    makeFbo(texC, fboC);
+
+    // 1. Pending query on fboA (draw), switch GL_READ_FRAMEBUFFER to fboB, then switch
+    // GL_DRAW_FRAMEBUFFER to fboC.
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fboA);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fboA);
+
+    GLQueryEXT query1;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query1);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fboB);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fboC);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+    GLuint result = GL_FALSE;
+    glGetQueryObjectuiv(query1, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+
+    // 2. Pending query on fboA (draw) while fboB is bound only to GL_READ_FRAMEBUFFER; delete fboB.
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fboA);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fboB);
+
+    GLQueryEXT query2;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query2);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+
+    fboB.reset();
+
+    result = GL_FALSE;
+    glGetQueryObjectuiv(query2, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+}
+
+// Test that a very large number of scissored clears while an occlusion query is active still
+// yields a correct query result. On backends that emulate scissored clears with draws, each clear
+// pauses and resumes the query in the same render pass; the render pass must be split before the
+// backend's per-pass visibility offset limit is reached.
+TEST_P(OcclusionQueriesTest, ManyScissoredClearsInsideQuery)
+{
+    ANGLE_SKIP_TEST_IF(getClientMajorVersion() < 3 &&
+                       !IsGLExtensionEnabled("GL_EXT_occlusion_query_boolean"));
+
+    // Metal allows at most 32768 visibility result slots per render pass.
+    constexpr int kClearCount = 35000;
+
+    glDepthMask(GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    EXPECT_GL_NO_ERROR();
+
+    GLQueryEXT query;
+    glBeginQueryEXT(GL_ANY_SAMPLES_PASSED_EXT, query);
+
+    // this quad should not be occluded
+    drawQuad(mProgram, essl1_shaders::PositionAttrib(), 0.8f);
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 1, 1);
+    for (int i = 0; i < kClearCount; ++i)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glDisable(GL_SCISSOR_TEST);
+
+    // this quad should not be occluded
+    drawQuad(mProgram, essl1_shaders::PositionAttrib(), 0.8f);
+
+    glEndQueryEXT(GL_ANY_SAMPLES_PASSED_EXT);
+    EXPECT_GL_NO_ERROR();
+
+    GLuint result = GL_FALSE;
+    glGetQueryObjectuivEXT(query, GL_QUERY_RESULT_EXT,
+                           &result);  // will block waiting for result
+    EXPECT_GL_NO_ERROR();
+
+    EXPECT_GL_TRUE(result);
+}
+
+// Test that a very large number of distinct queries and draw calls in a single render pass
+// still works and yields correct query results when exceeding the backend's per-pass
+// visibility offset limit.
+TEST_P(OcclusionQueriesTest, ExcessiveNumberOfQueries)
+{
+    ANGLE_SKIP_TEST_IF(getClientMajorVersion() < 3 &&
+                       !IsGLExtensionEnabled("GL_EXT_occlusion_query_boolean"));
+
+    constexpr int kQueryCount = 35000;
+
+    glDisable(GL_DEPTH_TEST);
+    glClear(GL_COLOR_BUFFER_BIT);
+    EXPECT_GL_NO_ERROR();
+
+    constexpr char kVS[] =
+        "attribute vec4 a_position;\n"
+        "attribute vec4 a_color;\n"
+        "varying vec4 v_color;\n"
+        "void main() {\n"
+        "    gl_Position  = a_position;\n"
+        "    gl_PointSize = 4.0;\n"
+        "    v_color      = a_color;\n"
+        "}\n";
+
+    constexpr char kFS[] =
+        "precision mediump float;\n"
+        "varying vec4 v_color;\n"
+        "void main() {\n"
+        "    gl_FragColor = v_color;\n"
+        "}\n";
+
+    ANGLE_GL_PROGRAM(program, kVS, kFS);
+    glUseProgram(program);
+
+    GLint posLoc   = glGetAttribLocation(program, "a_position");
+    GLint colorLoc = glGetAttribLocation(program, "a_color");
+    ASSERT_NE(-1, posLoc);
+    ASSERT_NE(-1, colorLoc);
+
+    glDisableVertexAttribArray(posLoc);
+    glDisableVertexAttribArray(colorLoc);
+
+    std::vector<GLQueryEXT> queries(kQueryCount);
+
+    for (int i = 0; i < kQueryCount; ++i)
+    {
+        glBeginQueryEXT(GL_ANY_SAMPLES_PASSED_EXT, queries[i]);
+        if (i % 2 != 0)
+        {
+            int idx   = i / 2;
+            GLfloat x = (static_cast<GLfloat>(idx % 30) / 30.0f) * 1.8f - 0.9f;
+            GLfloat y = (static_cast<GLfloat>((idx / 30) % 30) / 30.0f) * 1.8f - 0.9f;
+            glVertexAttrib3f(posLoc, x, y, 0.0f);
+
+            GLfloat r = static_cast<GLfloat>(i % 256) / 255.0f;
+            GLfloat g = static_cast<GLfloat>((i * 7) % 256) / 255.0f;
+            GLfloat b = static_cast<GLfloat>((i * 13) % 256) / 255.0f;
+            glVertexAttrib4f(colorLoc, r, g, b, 1.0f);
+            glDrawArrays(GL_POINTS, 0, 1);
+        }
+        glEndQueryEXT(GL_ANY_SAMPLES_PASSED_EXT);
+    }
+    EXPECT_GL_NO_ERROR();
+
+    for (int i = 0; i < kQueryCount; ++i)
+    {
+        GLuint result = GL_FALSE;
+        glGetQueryObjectuivEXT(queries[i], GL_QUERY_RESULT_EXT, &result);
+        EXPECT_GL_NO_ERROR();
+        if (i % 2 != 0)
+        {
+            EXPECT_GL_TRUE(result) << " at query index " << i;
+        }
+        else
+        {
+            EXPECT_GL_FALSE(result) << " at query index " << i;
+        }
+    }
+}
+
+// Test deleting a occlusion query while it is active.
+TEST_P(OcclusionQueriesTestES3, DeleteActiveOcclusionQueryLeavesValidState)
+{
+    GLQuery query;
+    const GLuint queryId = query;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, queryId);
+    drawQuad(mProgram, essl1_shaders::PositionAttrib(), 0.5f);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+    ASSERT_GL_NO_ERROR();
+
+    GLuint queryResult = 0;
+    glGetQueryObjectuiv(queryId, GL_QUERY_RESULT, &queryResult);
+    ASSERT_GL_NO_ERROR();
+    EXPECT_EQ(queryResult, static_cast<GLuint>(GL_TRUE));
+
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, queryId);
+    EXPECT_GL_NO_ERROR();
+
+    drawQuad(mProgram, essl1_shaders::PositionAttrib(), 0.5f);
+    ASSERT_GL_NO_ERROR();
+
+    GLint activeQueryId = 0;
+    glGetQueryiv(GL_ANY_SAMPLES_PASSED, GL_CURRENT_QUERY, &activeQueryId);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_EQ(static_cast<GLuint>(activeQueryId), queryId);
+
+    // Calls glDeleteQueries().
+    query.reset();
+    EXPECT_GL_NO_ERROR();
+
+    EXPECT_GL_FALSE(glIsQuery(queryId));
+
+    GLint activeQueryAfterDelete = 0;
+    glGetQueryiv(GL_ANY_SAMPLES_PASSED, GL_CURRENT_QUERY, &activeQueryAfterDelete);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_EQ(static_cast<GLuint>(activeQueryAfterDelete), queryId);
+
+    drawQuad(mProgram, essl1_shaders::PositionAttrib(), 0.8f);
+    EXPECT_GL_NO_ERROR();
+
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+    EXPECT_GL_NO_ERROR();
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+    EXPECT_GL_ERROR(GL_INVALID_OPERATION);
+
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::red);
+    EXPECT_GL_NO_ERROR();
+}
+
+// Test that a query spanning two render passes (broken by glClear) accumulates results correctly.
+// First draw fails depth test (no samples pass), then glClear breaks the render pass, then
+// second draw passes. Query result must be TRUE.
+TEST_P(OcclusionQueriesTestES3, QuerySpansRenderPassBreak)
+{
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::SimpleForPoints10(), essl1_shaders::fs::Green());
+    glUseProgram(program);
+    glViewport(0, 0, getWindowWidth(), getWindowHeight());
+
+    glEnable(GL_DEPTH_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // Draw with GL_NEVER does not pass samples.
+    glDepthFunc(GL_NEVER);
+
+    GLQuery query;
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query);
+    glDrawArrays(GL_POINTS, 0, 1);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+    GLuint result = GL_FALSE;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+
+    // Test setup validation: draw with GL_NEVER does not pass samples.
+    EXPECT_GL_FALSE(result);
+    EXPECT_PIXEL_COLOR_EQ(getWindowWidth() / 2 - 1, getWindowHeight() / 2, GLColor::black);
+
+    // Test the sample accumulation across render passes:
+    // Draw with GL_NEVER -> no samples pass yet.
+    // Mid-render-pass clear
+    // Draw with GL_ALWAYS -> samples pass.
+    glBeginQuery(GL_ANY_SAMPLES_PASSED, query);
+    glDrawArrays(GL_POINTS, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDepthFunc(GL_ALWAYS);
+    glDrawArrays(GL_POINTS, 0, 1);
+    glEndQuery(GL_ANY_SAMPLES_PASSED);
+    EXPECT_GL_NO_ERROR();
+
+    // Query should report TRUE because the second draw passed samples.
+    result = GL_FALSE;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result);
+    EXPECT_GL_NO_ERROR();
+    EXPECT_GL_TRUE(result);
+
+    EXPECT_PIXEL_COLOR_EQ(getWindowWidth() / 2 - 1, getWindowHeight() / 2, GLColor::green);
+}
+
 ANGLE_INSTANTIATE_TEST_ES2_AND_ES3(OcclusionQueriesTest);
 
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(OcclusionQueriesTestES3);
 ANGLE_INSTANTIATE_TEST_ES3_AND(
     OcclusionQueriesTestES3,
-    ES3_VULKAN().enable(Feature::PreferSubmitOnAnySamplesPassedQueryEnd));
+    ES3_VULKAN().enable(Feature::PreferSubmitOnAnySamplesPassedQueryEnd),
+    // Mali default feature set on a non-Mali GL driver (workaround 488 coverage tests).
+    ES3_OPENGL()
+        .enable(Feature::FlushQueriesBeforeDeletingOrUnbindingFbo)
+        .enable(Feature::BindCompleteFramebufferForTimerQueries),
+    ES3_OPENGLES()
+        .enable(Feature::FlushQueriesBeforeDeletingOrUnbindingFbo)
+        .enable(Feature::BindCompleteFramebufferForTimerQueries));
 
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(OcclusionQueriesNoSurfaceTestES3);
 ANGLE_INSTANTIATE_TEST_ES3(OcclusionQueriesNoSurfaceTestES3);

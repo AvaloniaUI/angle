@@ -49,6 +49,7 @@ import logging
 import os
 import pathlib
 import posixpath
+import queue
 import re
 import statistics
 import subprocess
@@ -65,6 +66,7 @@ if PY_UTILS not in sys.path:
 import android_helper
 import angle_path_util
 import angle_test_util
+import frame_times_summary
 
 DEFAULT_TEST_DIR = '.'
 DEFAULT_LOG_LEVEL = 'info'
@@ -121,7 +123,31 @@ def run_async_adb_command(args):
 
 def cleanup():
     run_adb_shell_command_with_run_as('rm -f ' + _global.storage_dir + '/out.txt ' +
-                                      _global.storage_dir + '/gpumem.txt')
+                                      _global.storage_dir + '/gpumem.txt ' +
+                                      get_device_frame_times_path())
+
+
+def get_device_frame_times_path():
+    return _global.storage_dir + '/frame_times.csv'
+
+
+def get_local_frame_times_dir(args):
+    return 'frame_times.%s' % args.output_tag if args.output_tag else 'frame_times'
+
+
+def pull_frame_times(args, test, renderer, loop):
+    # Copy the per-frame CSV written by the test (--frame-times-file) to the host
+    result = run_adb_shell_command_with_run_as('cat ' + get_device_frame_times_path() +
+                                               ' 2>/dev/null || true')
+    if not result.strip():
+        logging.warning('No per-frame times found for %s (%s)', test, renderer)
+        return None
+    out_dir = get_local_frame_times_dir(args)
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, '%s.%s.%d.csv' % (test, renderer, loop))
+    with open(out_path, 'w') as f:
+        f.write(result.replace('\r\n', '\n'))
+    return out_path
 
 
 def clear_blob_cache():
@@ -244,7 +270,7 @@ def run_from_dir(dir):
         os.chdir(cwd)
 
 
-def run_trace(trace, args, screenshot_device_dir):
+def run_trace(trace, args, screenshot_device_dir, extra_args):
     mode = get_mode(args)
 
     # Kick off a subprocess that collects peak gpu memory periodically
@@ -263,10 +289,15 @@ def run_trace(trace, args, screenshot_device_dir):
     ]
     if mode != '':
         flags.append('--' + mode)
+    if args.cold_run:
+        # With --compare-frame-times, add a second (warm) pass in the same process to compare
+        # against
+        trials = '2' if args.compare_frame_times else '1'
+        flags += ['--trials', trials, '--captured-framecount-only']
+    if args.compare_frame_times:
+        flags += ['--frame-times-file', get_device_frame_times_path()]
     if args.maxsteps != '':
         flags += ['--max-steps-performed', args.maxsteps]
-    if args.run_to_key_frame:
-        flags.append('--run-to-key-frame')
     if args.fixedtime != '':
         flags += ['--fixed-test-time-with-warmup', args.fixedtime]
     if args.minimizegpuwork:
@@ -275,17 +306,25 @@ def run_trace(trace, args, screenshot_device_dir):
         flags += ['--screenshot-dir', screenshot_device_dir]
     if args.screenshot_frame != '':
         flags += ['--screenshot-frame', args.screenshot_frame]
-    if args.fps_limit != '':
-        flags += ['--fps-limit', args.fps_limit]
-    if args.fps_limit_uses_busy_wait:
-        flags.append('--fps-limit-uses-busy-wait')
     if args.gpu_time:
         # Keep internal argument name the same for compatibility with the C++ executable
         flags.append('--track-gpu-time')
-    if args.add_swap_into_gpu_time:
-        flags.append('--add-swap-into-gpu-time')
+    if args.frame_wall_time:
+        flags.append('--track-frame-wall-time')
     if args.add_swap_into_frame_wall_time:
-        flags.append('--add-swap-into-frame-wall-time')
+        if args.frame_wall_time:
+            flags.append('--add-swap-into-frame-wall-time')
+        else:
+            print("WARNING: '--add-swap-into-frame-wall-time' requires `--frame-wall-time`. "
+                  "Ignoring...\n")
+    if args.vulkan_api_wall_time:
+        if args.frame_wall_time:
+            flags.append('--track-vulkan-api-wall-time 1')
+        else:
+            print("WARNING: '--vulkan-api-wall-time' requires `--frame-wall-time`. Ignoring...\n")
+
+    # Pass through any unrecognized args directly to the test executable
+    flags += extra_args
 
     # Build a command that can be run directly over ADB, for example:
     r'''
@@ -474,6 +513,22 @@ def get_frame_wall_time():
     return frame_wall_time
 
 
+def get_vk_api_wall_time():
+    # Pull the results from the device and parse
+    result = run_adb_shell_command_with_run_as('cat ' + _global.storage_dir + '/out.txt')
+    vk_api_wall_time = '0'
+
+    for line in result.splitlines():
+        # Look for "vk_api_wall_time" in the line and grab the second to last entry:
+        logging.debug('Checking line: %s' % line)
+
+        if "vk_api_wall_time" in line:
+            vk_api_wall_time = line.split()[-2]
+            break
+
+    return vk_api_wall_time
+
+
 def get_cpu_time():
     # Pull the results from the device and parse
     result = run_adb_shell_command_with_run_as('cat ' + _global.storage_dir + '/out.txt')
@@ -605,30 +660,46 @@ def wait_for_test_warmup(done_event):
                          stdout=subprocess.PIPE,
                          text=True,
                          bufsize=1)  # line-buffered
-    os.set_blocking(p.stdout.fileno(), False)
+    line_queue = queue.Queue()
 
-    start_time = time.time()
-    while True:
-        line = p.stdout.readline()  # non-blocking as per set_blocking above
+    def reader():
+        try:
+            for line in p.stdout:
+                line_queue.put(line)
+        except Exception as e:
+            logging.exception('Error while reading logcat output: %s', e)
+        finally:
+            line_queue.put(None)  # signal EOF
 
-        # Look for text logged by the harness when warmup is complete and a test is starting
-        if 'running test name' in line:
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
+
+    try:
+        while True:
+            if done_event.is_set():
+                logging.warning('Test finished without logging to logcat')
+                break
+
+            try:
+                line = line_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            if line is None:
+                logging.warning('Logcat terminated unexpectedly')
+                break
+
+            if 'running test name' in line:
+                break
+    finally:
+        try:
             p.kill()
-            break
-        if done_event.is_set():
-            logging.warning('Test finished without logging to logcat')
-            p.kill()
-            break
-
-        time.sleep(0.05)
-
-        p.poll()
-        if p.returncode != None:
-            logging.warning('Logcat terminated unexpectedly')
-            return
+            p.wait()
+        except OSError:
+            pass
 
 
-def collect_cpu_inst(done_event, test_fixedtime, results):
+def collect_cpu_inst(done_event, target_cpu_inst, results):
     try:
         tmp_data_file = run_adb_shell_command('mktemp /data/local/tmp/tmp.XXXXXX').strip()
 
@@ -636,17 +707,24 @@ def collect_cpu_inst(done_event, test_fixedtime, results):
         wait_for_test_warmup(done_event)
 
         if done_event.is_set():
-            logging.debug('Test finished earlier than expected by collect_cpu_inst')
+            logging.warning('Test finished earlier than expected by collect_cpu_inst')
             return
 
         # Start simpleperf record right after warmup is done
         logging.debug('Starting cpu instruction count')
 
+        event = "instructions"
+        if target_cpu_inst == 'user':
+            event += ":u"
+        else:
+            assert target_cpu_inst == 'user_and_kernel', 'Unrecognized target_cpu_inst option: %s' % target_cpu_inst
+
         # Collect cpu instructions of "com.android.angle.test:test_process"
         run_adb_shell_command(f'''simpleperf record \
             -o {tmp_data_file} \
-            -e instructions:u \
+            -e {event} \
             -f 4000 \
+            -g \
             --app com.android.angle.test''')
 
         # Get the start time of simple perf to filter simpleperf data file
@@ -679,26 +757,30 @@ def collect_cpu_inst(done_event, test_fixedtime, results):
         perf_output = run_adb_shell_command(f'''simpleperf report \
             --sort dso \
             --print-event-count \
+            --children \
+            -g \
             --filter-file {temp_filter_file} \
             -i {tmp_data_file}''')
 
         perf_output = perf_output.split('\n')
-
         for line in perf_output:
             if 'Event count:' in line:
                 results['Total'] = safe_cast_float(line.split()[-1].strip())
 
             if re.search('libGLES.*_.*\.so', line):
-                if ('angle' in line):
-                    results['angle_lib'] = safe_cast_float(line.split()[-2].strip())
-                else:
-                    results['gles_lib'] = safe_cast_float(line.split()[-2].strip())
+                if 'angle' in line:
+                    results['angle_lib'] = safe_cast_float(line.split()[-3].strip())
+
+                # Consider only the user mode GPU drivers
+                elif '/system/lib64/libGLESv1_CM.so' not in line and \
+                     '/system/lib64/libGLESv2.so' not in line:
+                    results['gles_lib'] = safe_cast_float(line.split()[-3].strip())
 
             if re.search('vulkan\..*\.so', line):
-                results['vulkan_lib'] = safe_cast_float(line.split()[-2].strip())
+                results['vulkan_lib'] = safe_cast_float(line.split()[-3].strip())
 
             if 'libc.so' in line:
-                results['libc_lib'] = safe_cast_float(line.split()[-2].strip())
+                results['libc_lib'] = safe_cast_float(line.split()[-3].strip())
     finally:
         run_adb_shell_command(f'rm -f {tmp_data_file}')
         run_adb_shell_command(f'rm -f {temp_filter_file}')
@@ -901,11 +983,27 @@ def get_raw_data_name(args):
     else:
         return ''
 
-def run_traces(args):
+
+def get_traces_with_tag(tag):
+    # Tags follow the trace name and version in restricted_traces.json, e.g.
+    # "ace_racer 1 ci representative"
+    traces_json = os.path.join(angle_path_util.ANGLE_ROOT_DIR, 'src', 'tests', 'restricted_traces',
+                               'restricted_traces.json')
+    with open(traces_json) as f:
+        entries = json.load(f)['traces']
+    return {e.split()[0] for e in entries if tag in e.split()[2:]}
+
+
+def run_traces(args, extra_args):
     # Load trace names
     test_json = os.path.join(args.build_dir, 'gen/trace_list.json')
     with open(os.path.join(DEFAULT_TEST_DIR, test_json)) as f:
         traces = json.loads(f.read())
+
+    if args.tag:
+        tagged = get_traces_with_tag(args.tag)
+        traces = [t for t in traces if t.split(' ')[0] in tagged]
+        logging.info('Running %d traces with tag "%s"', len(traces), args.tag)
 
     failures = []
 
@@ -944,6 +1042,7 @@ def run_traces(args):
         'wall_time': 15,
         'gpu_time': 15,
         'frame_wall_time': 15,
+        'vk_api_wall_time': 16,
         'cpu_time': 15,
         'gpu_power': 10,
         'cpu_power': 10,
@@ -965,6 +1064,7 @@ def run_traces(args):
         'wall_time': 'wall_time(ms)',
         'gpu_time': 'gpu_time(ms)',
         'frame_wall_time': 'frame_wall_time(ms)',
+        'vk_api_wall_time': 'vk_api_wall_time(ms)',
         'cpu_time': 'cpu_time(ms)',
         'gpu_power': 'gpu_power(W)',
         'cpu_power': 'cpu_power(W)',
@@ -989,8 +1089,12 @@ def run_traces(args):
         output_columns.append('wall_time')
         if args.gpu_time:
             output_columns.append('gpu_time')
+        if args.frame_wall_time:
+            output_columns.append('frame_wall_time')
+            if args.vulkan_api_wall_time:
+                output_columns.append('vk_api_wall_time')
 
-        output_columns.extend(['frame_wall_time', 'cpu_time'])
+        output_columns.append('cpu_time')
 
         if args.power:
             output_columns.extend(['gpu_power', 'cpu_power', 'infra_power'])
@@ -1005,10 +1109,10 @@ def run_traces(args):
     else:
         # Output all columns when minimal-output is not requested
         output_columns.extend([
-            'wall_time', 'gpu_time', 'frame_wall_time', 'cpu_time', 'gpu_power', 'cpu_power',
-            'infra_power', 'gpu_mem_sustained', 'gpu_mem_peak', 'proc_mem_median', 'proc_mem_peak',
-            'process_cpuinst', 'gfxlib_cpuinst', 'angle_cpuinst', 'vulkan_cpuinst', 'gles_cpuinst',
-            'libc_cpuinst'
+            'wall_time', 'gpu_time', 'frame_wall_time', 'vk_api_wall_time', 'cpu_time',
+            'gpu_power', 'cpu_power', 'infra_power', 'gpu_mem_sustained', 'gpu_mem_peak',
+            'proc_mem_median', 'proc_mem_peak', 'process_cpuinst', 'gfxlib_cpuinst',
+            'angle_cpuinst', 'vulkan_cpuinst', 'gles_cpuinst', 'libc_cpuinst'
         ])
 
     # Format string that easily sizes itself to the dynamically loaded variables
@@ -1037,6 +1141,7 @@ def run_traces(args):
     wall_times = defaultdict(dict)
     gpu_times = defaultdict(dict)
     frame_wall_times = defaultdict(dict)
+    vk_api_wall_times = defaultdict(dict)
     cpu_times = defaultdict(dict)
     gpu_powers = defaultdict(dict)
     cpu_powers = defaultdict(dict)
@@ -1058,7 +1163,8 @@ def run_traces(args):
     with run_from_dir(args.build_dir):
         android_helper.PrepareTestSuite("angle_trace_tests")
 
-    for trace in fnmatch.filter(traces, args.filter):
+    filters = args.filter.split(',')
+    for trace in [t for t in traces if any(fnmatch.fnmatch(t, f) for f in filters)]:
 
         print(
             "\nStarting run for %s loopcount %i with %s at %s\n" %
@@ -1072,6 +1178,7 @@ def run_traces(args):
         wall_times.clear()
         gpu_times.clear()
         frame_wall_times.clear()
+        vk_api_wall_times.clear()
         cpu_times.clear()
         gpu_powers.clear()
         cpu_powers.clear()
@@ -1138,7 +1245,6 @@ def run_traces(args):
                     done_event = threading.Event()
 
                 if args.cpu_inst:
-                    assert args.fixedtime, '--cpu_inst requires --fixedtime'
                     cpu_inst_results = {
                         "Total": 0,
                         "gles_lib": 0,
@@ -1148,7 +1254,7 @@ def run_traces(args):
                     }  # output arg
                     cpu_inst_thread = threading.Thread(
                         target=collect_cpu_inst,
-                        args=(done_event, float(args.fixedtime), cpu_inst_results))
+                        args=(done_event, args.cpu_inst, cpu_inst_results))
                     cpu_inst_thread.daemon = True
                     cpu_inst_thread.start()
 
@@ -1169,7 +1275,7 @@ def run_traces(args):
                         screenshot_device_dir = temp_dir
 
                     logging.debug('Running %s' % test)
-                    test_time = run_trace(test, args, screenshot_device_dir)
+                    test_time = run_trace(test, args, screenshot_device_dir, extra_args)
 
                     if screenshot_device_dir:
                         pull_screenshot(args, screenshot_device_dir, renderer)
@@ -1184,7 +1290,7 @@ def run_traces(args):
                 gles_cpuinst = 0
                 libc_cpuinst = 0
                 if args.cpu_inst:
-                    cpu_inst_thread.join(timeout=10)
+                    cpu_inst_thread.join(timeout=120)
                     if cpu_inst_thread.is_alive():
                         logging.warning('collect_cpu_inst thread did not terminate')
                     else:
@@ -1195,7 +1301,6 @@ def run_traces(args):
 
                         gfxlib_cpuinst = cpu_inst_results["gles_lib"]
                         gfxlib_cpuinst += cpu_inst_results["angle_lib"]
-                        gfxlib_cpuinst += cpu_inst_results["vulkan_lib"]
                         gfxlib_cpuinst = safe_divide(gfxlib_cpuinst, frame_count)
 
                         angle_cpuinst = cpu_inst_results["angle_lib"]
@@ -1223,9 +1328,26 @@ def run_traces(args):
 
                 wall_time = get_test_time()
 
+                if args.compare_frame_times:
+                    frame_times_path = pull_frame_times(args, test, renderer, i)
+                    if frame_times_path:
+                        logging.info('Saved per-frame times to %s', frame_times_path)
+                        if args.cold_run:
+                            # --cold-run added a warm trial, so "Mean result time" would average
+                            # the cold and warm passes.  Report the cold pass alone.
+                            cold_wall_time = frame_times_summary.cold_pass_mean_ms(
+                                frame_times_path)
+                            if cold_wall_time is not None:
+                                wall_time = '%.4f' % cold_wall_time
+
                 gpu_time = get_gpu_time() if args.gpu_time else '0'
 
-                frame_wall_time = get_frame_wall_time()
+                if args.frame_wall_time:
+                    frame_wall_time = get_frame_wall_time()
+                    vk_api_wall_time = get_vk_api_wall_time() if args.vulkan_api_wall_time else '0'
+                else:
+                    frame_wall_time = '0'
+                    vk_api_wall_time = '0'
 
                 cpu_time = get_cpu_time()
 
@@ -1252,6 +1374,10 @@ def run_traces(args):
                 if len(frame_wall_times[test]) == 0:
                     frame_wall_times[test] = defaultdict(list)
                 frame_wall_times[test][renderer].append(safe_cast_float(frame_wall_time))
+
+                if len(vk_api_wall_times[test]) == 0:
+                    vk_api_wall_times[test] = defaultdict(list)
+                vk_api_wall_times[test][renderer].append(safe_cast_float(vk_api_wall_time))
 
                 if len(cpu_times[test]) == 0:
                     cpu_times[test] = defaultdict(list)
@@ -1315,6 +1441,7 @@ def run_traces(args):
                     'wall_time': wall_time,
                     'gpu_time': gpu_time,
                     'frame_wall_time': frame_wall_time,
+                    'vk_api_wall_time': vk_api_wall_time,
                     'cpu_time': cpu_time,
                     'gpu_power': '%.3f' % gpu_power,
                     'cpu_power': '%.3f' % cpu_power,
@@ -1337,6 +1464,7 @@ def run_traces(args):
                     'wall_time': wall_time,
                     'gpu_time': gpu_time,
                     'frame_wall_time': frame_wall_time,
+                    'vk_api_wall_time': vk_api_wall_time,
                     'cpu_time': cpu_time,
                     'gpu_power': gpu_power,
                     'cpu_power': cpu_power,
@@ -1387,11 +1515,16 @@ def run_traces(args):
         output_file.close()
 
 
+def get_frame_summary_name(args):
+    return 'frame_summary.%s.csv' % args.output_tag if args.output_tag else ''
+
+
 def generate_summary(raw_data_filename, summary_filename):
 
     wall_times = defaultdict(lambda: defaultdict(list))
     gpu_times = defaultdict(lambda: defaultdict(list))
     frame_wall_times = defaultdict(lambda: defaultdict(list))
+    vk_api_wall_times = defaultdict(lambda: defaultdict(list))
     cpu_times = defaultdict(lambda: defaultdict(list))
     gpu_powers = defaultdict(lambda: defaultdict(list))
     cpu_powers = defaultdict(lambda: defaultdict(list))
@@ -1444,6 +1577,8 @@ def generate_summary(raw_data_filename, summary_filename):
                 gpu_times[trace][renderer].append(safe_cast_float(row.get('gpu_time(ms)', '')))
                 frame_wall_times[trace][renderer].append(
                     safe_cast_float(row.get('frame_wall_time(ms)', '')))
+                vk_api_wall_times[trace][renderer].append(
+                    safe_cast_float(row.get('vk_api_wall_time(ms)', '')))
                 cpu_times[trace][renderer].append(safe_cast_float(row.get('cpu_time(ms)', '')))
                 gpu_powers[trace][renderer].append(safe_cast_float(row.get('gpu_power(W)', '')))
                 cpu_powers[trace][renderer].append(safe_cast_float(row.get('cpu_power(W)', '')))
@@ -1506,6 +1641,8 @@ def generate_summary(raw_data_filename, summary_filename):
         header_row.extend([
             f"\"{renderer_name}\nFrame\nwall\ntime\nper\nframe\n(ms)\"",
             f"\"{renderer_name}\nFrame\nwall\ntime\nvariance\"",
+            f"\"{renderer_name}\nvk\napi\nwall\ntime\nper\nframe\n(ms)\"",
+            f"\"{renderer_name}\nvk\napi\nwall\ntime\nvariance\"",
             f"\"{renderer_name}\nCPU\ntime\nper\nframe\n(ms)\"",
             f"\"{renderer_name}\nCPU\ntime\nvariance\""
         ])
@@ -1561,7 +1698,15 @@ def generate_summary(raw_data_filename, summary_filename):
             "\"Native\nFrame\nwall\ntime\nper\nframe\n(ms)\"",
             "\"Native\nFrame\nwall\ntime\nvariance\"",
             "\"ANGLE\nFrame\nwall\ntime\nper\nframe\n(ms)\"",
-            "\"ANGLE\nFrame\nwall\ntime\nvariance\"", "\"Frame\nwall\ntime\ncompare\"",
+            "\"ANGLE\nFrame\nwall\ntime\nvariance\"", "\"Frame\nwall\ntime\ncompare\""
+        ])
+        header_row.extend([
+            "\"Native\nvk\napi\nwall\ntime\nper\nframe\n(ms)\"",
+            "\"Native\nvk\napi\nwall\ntime\nvariance\"",
+            "\"ANGLE\nvk\napi\nwall\ntime\nper\nframe\n(ms)\"",
+            "\"ANGLE\nvk\napi\nwall\ntime\nvariance\"", "\"vk\napi\nwall\ntime\ncompare\""
+        ])
+        header_row.extend([
             "\"Native\nCPU\ntime\nper\nframe\n(ms)\"", "\"Native\nCPU\ntime\nvariance\"",
             "\"ANGLE\nCPU\ntime\nper\nframe\n(ms)\"", "\"ANGLE\nCPU\ntime\nvariance\"",
             "\"CPU\ntime\ncompare\""
@@ -1618,6 +1763,9 @@ def generate_summary(raw_data_filename, summary_filename):
         populate_summary_row(rows, name, results)
 
     for name, results in frame_wall_times.items():
+        populate_summary_row(rows, name, results)
+
+    for name, results in vk_api_wall_times.items():
         populate_summary_row(rows, name, results)
 
     for name, results in cpu_times.items():
@@ -1680,58 +1828,61 @@ def generate_summary(raw_data_filename, summary_filename):
                 # Frame wall time
                 "%.3f" % data[renderer_name][4],
                 percent(data[renderer_name][5]),
-                # CPU time
+                # Vulkan API wall time
                 "%.3f" % data[renderer_name][6],
-                percent(data[renderer_name][7])
+                percent(data[renderer_name][7]),
+                # CPU time
+                "%.3f" % data[renderer_name][8],
+                percent(data[renderer_name][9])
             ])
 
             if has_power:
                 data_row.extend([
                     # GPU power
-                    "%.3f" % data[renderer_name][8],
-                    percent(data[renderer_name][9]),
-                    # CPU power
                     "%.3f" % data[renderer_name][10],
                     percent(data[renderer_name][11]),
-                    # Infra power
+                    # CPU power
                     "%.3f" % data[renderer_name][12],
-                    percent(data[renderer_name][13])
+                    percent(data[renderer_name][13]),
+                    # Infra power
+                    "%.3f" % data[renderer_name][14],
+                    percent(data[renderer_name][15])
                 ])
             if has_memory:
                 data_row.extend([
                     # GPU mem
-                    int(data[renderer_name][14]),
-                    percent(data[renderer_name][15]),
-                    # GPU peak mem
                     int(data[renderer_name][16]),
                     percent(data[renderer_name][17]),
-                    # process mem
+                    # GPU peak mem
                     int(data[renderer_name][18]),
                     percent(data[renderer_name][19]),
-                    # process peak mem
+                    # process mem
                     int(data[renderer_name][20]),
-                    percent(data[renderer_name][21])
+                    percent(data[renderer_name][21]),
+                    # process peak mem
+                    int(data[renderer_name][22]),
+                    percent(data[renderer_name][23])
                 ])
             if has_cpuinst:
                 data_row.extend([
                     # process cpuinst
-                    "%.3f" % data[renderer_name][22],
-                    percent(data[renderer_name][23]),
-                    # gfxlib cpuinst
                     "%.3f" % data[renderer_name][24],
                     percent(data[renderer_name][25]),
-                    # angle cpuinst
+                    # gfxlib cpuinst
                     "%.3f" % data[renderer_name][26],
                     percent(data[renderer_name][27]),
-                    # vulkan cpuinst
+                    # angle cpuinst
                     "%.3f" % data[renderer_name][28],
                     percent(data[renderer_name][29]),
-                    # gles cpuinst
+                    # vulkan cpuinst
                     "%.3f" % data[renderer_name][30],
                     percent(data[renderer_name][31]),
-                    # libc cpuinst
+                    # gles cpuinst
                     "%.3f" % data[renderer_name][32],
-                    percent(data[renderer_name][33])
+                    percent(data[renderer_name][33]),
+                    # libc cpuinst
+                    "%.3f" % data[renderer_name][34],
+                    percent(data[renderer_name][35])
                 ])
             summary_writer.writerow(data_row)
     else:
@@ -1763,107 +1914,122 @@ def generate_summary(raw_data_filename, summary_filename):
                 "%.3f" % data["vulkan"][4],
                 percent(data["vulkan"][5]),
                 percent(safe_divide(data["native"][4], data["vulkan"][4])),
-                # CPU time
+                # VK API wall_time
                 "%.3f" % data["native"][6],
                 percent(data["native"][7]),
                 "%.3f" % data["vulkan"][6],
                 percent(data["vulkan"][7]),
-                percent(safe_divide(data["native"][6], data["vulkan"][6]))
+                percent(safe_divide(data["native"][6], data["vulkan"][6])),
+                # CPU time
+                "%.3f" % data["native"][8],
+                percent(data["native"][9]),
+                "%.3f" % data["vulkan"][8],
+                percent(data["vulkan"][9]),
+                percent(safe_divide(data["native"][8], data["vulkan"][8]))
             ])
 
             if has_power:
                 data_row.extend([
                     # GPU power
-                    "%.3f" % data["native"][8],
-                    percent(data["native"][9]),
-                    "%.3f" % data["vulkan"][8],
-                    percent(data["vulkan"][9]),
-                    percent(safe_divide(data["native"][8], data["vulkan"][8])),
-                    # CPU power
                     "%.3f" % data["native"][10],
                     percent(data["native"][11]),
                     "%.3f" % data["vulkan"][10],
                     percent(data["vulkan"][11]),
                     percent(safe_divide(data["native"][10], data["vulkan"][10])),
-                    # Infra power
+                    # CPU power
                     "%.3f" % data["native"][12],
                     percent(data["native"][13]),
                     "%.3f" % data["vulkan"][12],
                     percent(data["vulkan"][13]),
-                    percent(safe_divide(data["native"][12], data["vulkan"][12]))
+                    percent(safe_divide(data["native"][12], data["vulkan"][12])),
+                    # Infra power
+                    "%.3f" % data["native"][14],
+                    percent(data["native"][15]),
+                    "%.3f" % data["vulkan"][14],
+                    percent(data["vulkan"][15]),
+                    percent(safe_divide(data["native"][14], data["vulkan"][14]))
                 ])
             if has_memory:
                 data_row.extend([
                     # GPU mem
-                    int(data["native"][14]),
-                    percent(data["native"][15]),
-                    int(data["vulkan"][14]),
-                    percent(data["vulkan"][15]),
-                    percent(safe_divide(data["native"][14], data["vulkan"][14])),
-                    # GPU peak mem
                     int(data["native"][16]),
                     percent(data["native"][17]),
                     int(data["vulkan"][16]),
                     percent(data["vulkan"][17]),
                     percent(safe_divide(data["native"][16], data["vulkan"][16])),
-                    # process mem
+                    # GPU peak mem
                     int(data["native"][18]),
                     percent(data["native"][19]),
                     int(data["vulkan"][18]),
                     percent(data["vulkan"][19]),
                     percent(safe_divide(data["native"][18], data["vulkan"][18])),
-                    # process peak mem
+                    # process mem
                     int(data["native"][20]),
                     percent(data["native"][21]),
                     int(data["vulkan"][20]),
                     percent(data["vulkan"][21]),
-                    percent(safe_divide(data["native"][20], data["vulkan"][20]))
+                    percent(safe_divide(data["native"][20], data["vulkan"][20])),
+                    # process peak mem
+                    int(data["native"][22]),
+                    percent(data["native"][23]),
+                    int(data["vulkan"][22]),
+                    percent(data["vulkan"][23]),
+                    percent(safe_divide(data["native"][22], data["vulkan"][22]))
                 ])
             if has_cpuinst:
                 data_row.extend([
                     # process cpuinst
-                    "%.3f" % data["native"][22],
-                    percent(data["native"][23]),
-                    "%.3f" % data["vulkan"][22],
-                    percent(data["vulkan"][23]),
-                    percent(safe_divide(data["native"][22], data["vulkan"][22])),
-                    # gfxlib cpuinst
                     "%.3f" % data["native"][24],
                     percent(data["native"][25]),
                     "%.3f" % data["vulkan"][24],
                     percent(data["vulkan"][25]),
                     percent(safe_divide(data["native"][24], data["vulkan"][24])),
-                    # angle cpuinst
+                    # gfxlib cpuinst
                     "%.3f" % data["native"][26],
                     percent(data["native"][27]),
                     "%.3f" % data["vulkan"][26],
                     percent(data["vulkan"][27]),
                     percent(safe_divide(data["native"][26], data["vulkan"][26])),
-                    # vulkan cpuinst
+                    # angle cpuinst
                     "%.3f" % data["native"][28],
                     percent(data["native"][29]),
                     "%.3f" % data["vulkan"][28],
                     percent(data["vulkan"][29]),
                     percent(safe_divide(data["native"][28], data["vulkan"][28])),
-                    # gles cpuinst
+                    # vulkan cpuinst
                     "%.3f" % data["native"][30],
                     percent(data["native"][31]),
                     "%.3f" % data["vulkan"][30],
                     percent(data["vulkan"][31]),
                     percent(safe_divide(data["native"][30], data["vulkan"][30])),
-                    # libc cpuinst
+                    # gles cpuinst
                     "%.3f" % data["native"][32],
                     percent(data["native"][33]),
                     "%.3f" % data["vulkan"][32],
                     percent(data["vulkan"][33]),
-                    percent(safe_divide(data["native"][32], data["vulkan"][32]))
+                    percent(safe_divide(data["native"][32], data["vulkan"][32])),
+                    # libc cpuinst
+                    "%.3f" % data["native"][34],
+                    percent(data["native"][35]),
+                    "%.3f" % data["vulkan"][34],
+                    percent(data["vulkan"][35]),
+                    percent(safe_divide(data["native"][34], data["vulkan"][34]))
                 ])
             summary_writer.writerow(data_row)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('-f', '--filter', help='Trace filter. Defaults to all.', default='*')
+    parser.add_argument(
+        '-f',
+        '--filter',
+        help='Trace filter, or comma-separated list of filters. Defaults to all.',
+        default='*')
+    parser.add_argument(
+        '--tag',
+        help='Only run traces with this tag in restricted_traces.json, e.g. "representative". '
+        'Can be combined with --filter.',
+        default='')
     parser.add_argument('-l', '--log', help='Logging level.', default=DEFAULT_LOG_LEVEL)
     parser.add_argument(
         '--renderer',
@@ -1884,18 +2050,23 @@ def main():
         '--power', help='Include CPU/GPU power used per trace', action='store_true', default=False)
     parser.add_argument(
         '--cpu-inst',
-        help='Include cpu instruction count of gpu user mode driver per trace',
-        action='store_true',
-        default=False)
+        help='Include cpu instruction count of process: [\'user\', \'user_and_kernel\']',
+        default=None)
     parser.add_argument(
         '--memory',
         help='Include CPU/GPU memory used per trace',
         action='store_true',
         default=False)
-    parser.add_argument('--maxsteps', help='Run for fixed set of frames', default='')
-    parser.add_argument(
-        '--run-to-key-frame', help='Run to key-frame', action='store_true', default=False)
-    parser.add_argument('--fixedtime', help='Run for fixed set of time', default='')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--maxsteps', help='Run for fixed set of frames', default='')
+    group.add_argument('--fixedtime', help='Run for fixed set of time', default='')
+    group.add_argument(
+        '--cold-run',
+        help='Measure cold-start performance. Clears the shader/pipeline cache for every '
+        'iteration, running exactly one pass through the trace with no warmup. Use '
+        '--loop-count N to collect N cold samples.',
+        action='store_true',
+        default=False)
     parser.add_argument(
         '--minimizegpuwork',
         help='Whether to run with minimized GPU work',
@@ -1942,8 +2113,6 @@ def main():
         '--screenshot-frame',
         help='Specify a specific frame to screenshot. Uses --screenshot-dir if provied.',
         default='')
-    parser.add_argument(
-        '--fps-limit', help='Limit replay framerate to specified value', default='')
 
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -1957,15 +2126,10 @@ def main():
         action='store_true',
         default=False)
     parser.add_argument(
-        '--fps-limit-uses-busy-wait',
-        help='Use busy wait instead of sleep to limit the framerate.',
-        action='store_true',
-        default=False)
-    parser.add_argument(
         '--gpu-time', help='Enables GPU time tracking', action='store_true', default=False)
     parser.add_argument(
-        '--add-swap-into-gpu-time',
-        help='Adds swap/offscreen blit into the gpu_time tracking',
+        '--frame-wall-time',
+        help='Enables frame_wall_time tracking',
         action='store_true',
         default=False)
     parser.add_argument(
@@ -1974,17 +2138,44 @@ def main():
         action='store_true',
         default=False)
     parser.add_argument(
+        '--vulkan-api-wall-time',
+        help='Enables ANGLE vulkan back-end `vk*()` calls wall time tracking',
+        action='store_true',
+        default=False)
+    parser.add_argument(
+        '--compare-frame-times',
+        help='Record per-frame times for each run into frame_times.<output-tag>/ and compare each '
+        'frame\'s first (cold) pass against its later (warm) passes, for native vs. ANGLE (see '
+        'frame_times_summary.py). Writes frame_summary.<output-tag>.csv and '
+        'frame_summary.<output-tag>.frames.csv. With --cold-run, a second pass through the trace '
+        'is added in the same process and wall_time reports the first pass only. Other modes '
+        'already repeat the trace, though note the warmup pass of --fixedtime finishes every '
+        'frame.',
+        action='store_true',
+        default=False)
+    parser.add_argument(
         '--summarize-only',
         nargs=2,
         metavar=('raw_data', 'summary'),
         help='Generates summary from raw_data CSV. Takes exactly two arguments - raw_data filename followed by summary filename.'
     )
+    parser.add_argument(
+        '--summarize-frame-times-only',
+        nargs=2,
+        metavar=('frame_times_dir', 'summary'),
+        help='Generates the --compare-frame-times summary from an existing frame_times directory. '
+        'Takes exactly two arguments - the directory followed by summary filename. Equivalent to '
+        'running frame_times_summary.py directly.')
 
-    args = parser.parse_args()
+    args, extra_args = parser.parse_known_args()
 
     angle_test_util.SetupLogging(args.log.upper())
 
-    if args.summarize_only:
+    if args.summarize_frame_times_only:
+        frame_times_dir, summary = args.summarize_frame_times_only
+        frame_times_summary.summarize_frame_times(frame_times_dir, summary)
+
+    elif args.summarize_only:
 
         # Ensure the user knows we're just generating a summary
         other_flags = [a for a in sys.argv[1:] if a.startswith('-') and a != '--summarize-only']
@@ -2009,9 +2200,12 @@ def main():
         try:
             if args.custom_throttling_temp:
                 set_vendor_thermal_control(disabled=1)
-            run_traces(args)
+            run_traces(args, extra_args)
             if args.output_tag:
                 generate_summary(get_raw_data_name(args), get_summary_name(args))
+            if args.compare_frame_times:
+                frame_times_summary.summarize_frame_times(
+                    get_local_frame_times_dir(args), get_frame_summary_name(args))
         finally:
             if args.custom_throttling_temp:
                 set_vendor_thermal_control(disabled=0)

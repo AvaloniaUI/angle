@@ -7,15 +7,14 @@
 // context_private_call.inl.h:
 //   Helpers that set/get state that is entirely locally accessed by the context.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
+#include "common/unsafe_buffers.h"
 #include "libANGLE/context_private_call_autogen.h"
 
 #include "common/debug.h"
 #include "libANGLE/queryconversions.h"
 #include "libANGLE/queryutils.h"
+
+#include <array>
 
 namespace
 {
@@ -26,7 +25,7 @@ inline angle::Mat4 FixedMatrixToMat4(const GLfixed *m)
 
     for (int i = 0; i < 16; i++)
     {
-        floatData[i] = gl::ConvertFixedToFloat(m[i]);
+        ANGLE_UNSAFE_TODO(floatData[i] = gl::ConvertFixedToFloat(m[i]));
     }
 
     return matrixAsFloat;
@@ -292,7 +291,7 @@ inline void ContextPrivateVertexAttrib2fv(PrivateState *privateState,
                                           GLuint index,
                                           const GLfloat *values)
 {
-    GLfloat vals[4] = {values[0], values[1], 0, 1};
+    GLfloat vals[4] = {values[0], ANGLE_UNSAFE_TODO(values[1]), 0, 1};
     privateState->setVertexAttribf(index, vals);
     privateStateCache->onDefaultVertexAttributeChange();
 }
@@ -314,7 +313,7 @@ inline void ContextPrivateVertexAttrib3fv(PrivateState *privateState,
                                           GLuint index,
                                           const GLfloat *values)
 {
-    GLfloat vals[4] = {values[0], values[1], values[2], 1};
+    ANGLE_UNSAFE_TODO(GLfloat vals[4] = {values[0], values[1], values[2], 1});
     privateState->setVertexAttribf(index, vals);
     privateStateCache->onDefaultVertexAttributeChange();
 }
@@ -431,6 +430,15 @@ inline void ContextPrivateLogicOp(PrivateState *privateState,
     privateState->getMutableGLES1State()->setLogicOp(opcode);
 }
 
+inline void ContextPrivateBlobCacheCallbacks(PrivateState *privateState,
+                                             PrivateStateCache *privateStateCache,
+                                             GLSETBLOBPROCANGLE set,
+                                             GLGETBLOBPROCANGLE get,
+                                             const void *userParam)
+{
+    privateState->setBlobCacheCallbacks(set, get, userParam);
+}
+
 inline void ContextPrivateLogicOpANGLE(PrivateState *privateState,
                                        PrivateStateCache *privateStateCache,
                                        LogicalOperation opcode)
@@ -447,26 +455,11 @@ inline void ContextPrivatePolygonMode(PrivateState *privateState,
     privateState->setPolygonMode(mode);
 }
 
-inline void ContextPrivatePolygonModeNV(PrivateState *privateState,
-                                        PrivateStateCache *privateStateCache,
-                                        GLenum face,
-                                        PolygonMode mode)
-{
-    ContextPrivatePolygonMode(privateState, privateStateCache, face, mode);
-}
-
 inline void ContextPrivateProvokingVertex(PrivateState *privateState,
                                           PrivateStateCache *privateStateCache,
                                           ProvokingVertexConvention provokeMode)
 {
     privateState->setProvokingVertex(provokeMode);
-}
-
-inline void ContextPrivateCoverageModulation(PrivateState *privateState,
-                                             PrivateStateCache *privateStateCache,
-                                             GLenum components)
-{
-    privateState->setCoverageModulation(components);
 }
 
 inline void ContextPrivateClipControl(PrivateState *privateState,
@@ -703,70 +696,44 @@ inline void ContextPrivateStencilOpSeparate(PrivateState *privateState,
 
 inline void ContextPrivatePixelStorei(PrivateState *privateState,
                                       PrivateStateCache *privateStateCache,
-                                      GLenum pname,
+                                      PackUnpackParameter pnamePacked,
                                       GLint param)
 {
-    switch (pname)
+    switch (pnamePacked)
     {
-        case GL_UNPACK_ALIGNMENT:
-            privateState->setUnpackAlignment(param);
-            break;
-
-        case GL_PACK_ALIGNMENT:
-            privateState->setPackAlignment(param);
-            break;
-
-        case GL_PACK_REVERSE_ROW_ORDER_ANGLE:
-            ASSERT(privateState->getExtensions().packReverseRowOrderANGLE);
-            privateState->setPackReverseRowOrder(param != 0);
-            break;
-
-        case GL_UNPACK_ROW_LENGTH:
-            ASSERT(privateState->getClientVersion() >= ES_3_0 ||
-                   privateState->getExtensions().unpackSubimageEXT);
+        case PackUnpackParameter::UnpackRowLength:
             privateState->setUnpackRowLength(param);
             break;
-
-        case GL_UNPACK_IMAGE_HEIGHT:
-            ASSERT(privateState->getClientVersion() >= ES_3_0);
-            privateState->setUnpackImageHeight(param);
-            break;
-
-        case GL_UNPACK_SKIP_IMAGES:
-            ASSERT(privateState->getClientVersion() >= ES_3_0);
-            privateState->setUnpackSkipImages(param);
-            break;
-
-        case GL_UNPACK_SKIP_ROWS:
-            ASSERT((privateState->getClientVersion() >= ES_3_0) ||
-                   privateState->getExtensions().unpackSubimageEXT);
+        case PackUnpackParameter::UnpackSkipRows:
             privateState->setUnpackSkipRows(param);
             break;
-
-        case GL_UNPACK_SKIP_PIXELS:
-            ASSERT((privateState->getClientVersion() >= ES_3_0) ||
-                   privateState->getExtensions().unpackSubimageEXT);
+        case PackUnpackParameter::UnpackSkipPixels:
             privateState->setUnpackSkipPixels(param);
             break;
-
-        case GL_PACK_ROW_LENGTH:
-            ASSERT((privateState->getClientVersion() >= ES_3_0) ||
-                   privateState->getExtensions().packSubimageNV);
+        case PackUnpackParameter::UnpackAlignment:
+            privateState->setUnpackAlignment(param);
+            break;
+        case PackUnpackParameter::PackRowLength:
             privateState->setPackRowLength(param);
             break;
-
-        case GL_PACK_SKIP_ROWS:
-            ASSERT((privateState->getClientVersion() >= ES_3_0) ||
-                   privateState->getExtensions().packSubimageNV);
+        case PackUnpackParameter::PackSkipRows:
             privateState->setPackSkipRows(param);
             break;
-
-        case GL_PACK_SKIP_PIXELS:
-            ASSERT((privateState->getClientVersion() >= ES_3_0) ||
-                   privateState->getExtensions().packSubimageNV);
+        case PackUnpackParameter::PackSkipPixels:
             privateState->setPackSkipPixels(param);
             break;
-
+        case PackUnpackParameter::PackAlignment:
+            privateState->setPackAlignment(param);
+            break;
+        case PackUnpackParameter::UnpackSkipImages:
+            privateState->setUnpackSkipImages(param);
+            break;
+        case PackUnpackParameter::UnpackImageHeight:
+            privateState->setUnpackImageHeight(param);
+            break;
+        case PackUnpackParameter::PackReverseRowOrder:
+            privateState->setPackReverseRowOrder(param != 0);
+            break;
         default:
             UNREACHABLE();
             return;
@@ -820,14 +787,8 @@ inline void ContextPrivatePatchParameteri(PrivateState *privateState,
                                           GLenum pname,
                                           GLint value)
 {
-    switch (pname)
-    {
-        case GL_PATCH_VERTICES:
-            privateState->setPatchVertices(value);
-            break;
-        default:
-            break;
-    }
+    ASSERT(pname == GL_PATCH_VERTICES);
+    privateState->setPatchVertices(value);
 }
 
 inline void ContextPrivateAlphaFunc(PrivateState *privateState,
@@ -861,9 +822,9 @@ inline void ContextPrivateClipPlanex(PrivateState *privateState,
 {
     const GLfloat equationf[4] = {
         ConvertFixedToFloat(equation[0]),
-        ConvertFixedToFloat(equation[1]),
-        ConvertFixedToFloat(equation[2]),
-        ConvertFixedToFloat(equation[3]),
+        ConvertFixedToFloat(ANGLE_UNSAFE_TODO(equation[1])),
+        ConvertFixedToFloat(ANGLE_UNSAFE_TODO(equation[2])),
+        ConvertFixedToFloat(ANGLE_UNSAFE_TODO(equation[3])),
     };
 
     ContextPrivateClipPlanef(privateState, privateStateCache, plane, equationf);
@@ -944,13 +905,13 @@ inline void ContextPrivateFogxv(PrivateState *privateState,
 
     if (paramCount > 0)
     {
-        GLfloat paramsf[4];
+        std::array<GLfloat, 4> paramsf;
         for (int i = 0; i < paramCount; i++)
         {
-            paramsf[i] =
-                pname == GL_FOG_MODE ? ConvertToGLenum(params[i]) : ConvertFixedToFloat(params[i]);
+            paramsf[i] = pname == GL_FOG_MODE ? ConvertToGLenum(ANGLE_UNSAFE_TODO(params[i]))
+                                              : ConvertFixedToFloat(ANGLE_UNSAFE_TODO(params[i]));
         }
-        ContextPrivateFogfv(privateState, privateStateCache, pname, paramsf);
+        ContextPrivateFogfv(privateState, privateStateCache, pname, paramsf.data());
     }
     else
     {
@@ -997,13 +958,13 @@ inline void ContextPrivateGetClipPlanex(PrivateState *privateState,
                                         GLenum plane,
                                         GLfixed *equation)
 {
-    GLfloat equationf[4] = {};
+    std::array<GLfloat, 4> equationf = {};
 
-    ContextPrivateGetClipPlanef(privateState, privateStateCache, plane, equationf);
+    ContextPrivateGetClipPlanef(privateState, privateStateCache, plane, equationf.data());
 
     for (int i = 0; i < 4; i++)
     {
-        equation[i] = ConvertFloatToFixed(equationf[i]);
+        ANGLE_UNSAFE_TODO(equation[i]) = ConvertFloatToFixed(equationf[i]);
     }
 }
 
@@ -1022,12 +983,12 @@ inline void ContextPrivateGetLightxv(PrivateState *privateState,
                                      LightParameter pname,
                                      GLfixed *params)
 {
-    GLfloat paramsf[4];
-    ContextPrivateGetLightfv(privateState, privateStateCache, light, pname, paramsf);
+    std::array<GLfloat, 4> paramsf;
+    ContextPrivateGetLightfv(privateState, privateStateCache, light, pname, paramsf.data());
 
     for (unsigned int i = 0; i < GetLightParameterCount(pname); i++)
     {
-        params[i] = ConvertFloatToFixed(paramsf[i]);
+        ANGLE_UNSAFE_TODO(params[i]) = ConvertFloatToFixed(paramsf[i]);
     }
 }
 
@@ -1046,12 +1007,12 @@ inline void ContextPrivateGetMaterialxv(PrivateState *privateState,
                                         MaterialParameter pname,
                                         GLfixed *params)
 {
-    GLfloat paramsf[4];
-    ContextPrivateGetMaterialfv(privateState, privateStateCache, face, pname, paramsf);
+    std::array<GLfloat, 4> paramsf;
+    ContextPrivateGetMaterialfv(privateState, privateStateCache, face, pname, paramsf.data());
 
     for (unsigned int i = 0; i < GetMaterialParameterCount(pname); i++)
     {
-        params[i] = ConvertFloatToFixed(paramsf[i]);
+        ANGLE_UNSAFE_TODO(params[i]) = ConvertFloatToFixed(paramsf[i]);
     }
 }
 
@@ -1116,14 +1077,14 @@ inline void ContextPrivateLightModelxv(PrivateState *privateState,
                                        GLenum pname,
                                        const GLfixed *param)
 {
-    GLfloat paramsf[4];
+    std::array<GLfloat, 4> paramsf;
 
     for (unsigned int i = 0; i < GetLightModelParameterCount(pname); i++)
     {
-        paramsf[i] = ConvertFixedToFloat(param[i]);
+        paramsf[i] = ConvertFixedToFloat(ANGLE_UNSAFE_TODO(param[i]));
     }
 
-    ContextPrivateLightModelfv(privateState, privateStateCache, pname, paramsf);
+    ContextPrivateLightModelfv(privateState, privateStateCache, pname, paramsf.data());
 }
 
 inline void ContextPrivateLightf(PrivateState *privateState,
@@ -1159,14 +1120,14 @@ inline void ContextPrivateLightxv(PrivateState *privateState,
                                   LightParameter pname,
                                   const GLfixed *params)
 {
-    GLfloat paramsf[4];
+    std::array<GLfloat, 4> paramsf;
 
     for (unsigned int i = 0; i < GetLightParameterCount(pname); i++)
     {
-        paramsf[i] = ConvertFixedToFloat(params[i]);
+        paramsf[i] = ConvertFixedToFloat(ANGLE_UNSAFE_TODO(params[i]));
     }
 
-    ContextPrivateLightfv(privateState, privateStateCache, light, pname, paramsf);
+    ContextPrivateLightfv(privateState, privateStateCache, light, pname, paramsf.data());
 }
 
 inline void ContextPrivateLoadIdentity(PrivateState *privateState,
@@ -1223,14 +1184,14 @@ inline void ContextPrivateMaterialxv(PrivateState *privateState,
                                      MaterialParameter pname,
                                      const GLfixed *param)
 {
-    GLfloat paramsf[4];
+    std::array<GLfloat, 4> paramsf;
 
     for (unsigned int i = 0; i < GetMaterialParameterCount(pname); i++)
     {
-        paramsf[i] = ConvertFixedToFloat(param[i]);
+        paramsf[i] = ConvertFixedToFloat(ANGLE_UNSAFE_TODO(param[i]));
     }
 
-    ContextPrivateMaterialfv(privateState, privateStateCache, face, pname, paramsf);
+    ContextPrivateMaterialfv(privateState, privateStateCache, face, pname, paramsf.data());
 }
 
 inline void ContextPrivateMatrixMode(PrivateState *privateState,
@@ -1357,12 +1318,12 @@ inline void ContextPrivatePointParameterxv(PrivateState *privateState,
                                            PointParameter pname,
                                            const GLfixed *params)
 {
-    GLfloat paramsf[4] = {};
+    std::array<GLfloat, 4> paramsf = {};
     for (unsigned int i = 0; i < GetPointParameterCount(pname); i++)
     {
-        paramsf[i] = ConvertFixedToFloat(params[i]);
+        paramsf[i] = ConvertFixedToFloat(ANGLE_UNSAFE_TODO(params[i]));
     }
-    ContextPrivatePointParameterfv(privateState, privateStateCache, pname, paramsf);
+    ContextPrivatePointParameterfv(privateState, privateStateCache, pname, paramsf.data());
 }
 
 inline void ContextPrivatePointSize(PrivateState *privateState,

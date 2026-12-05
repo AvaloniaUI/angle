@@ -11,15 +11,13 @@
 #ifndef LIBANGLE_RENDERER_D3D_D3D11_RENDERER11_UTILS_H_
 #define LIBANGLE_RENDERER_D3D_D3D11_RENDERER11_UTILS_H_
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include <array>
 #include <functional>
 #include <vector>
+#include "common/unsafe_buffers.h"
 
 #include "common/Color.h"
+#include "common/com_utils.h"
 
 #include "libANGLE/Caps.h"
 #include "libANGLE/Error.h"
@@ -104,19 +102,11 @@ ANGLED3D11DeviceType GetDeviceType(ID3D11Device *device);
 
 void MakeValidSize(bool isImage,
                    DXGI_FORMAT format,
-                   GLsizei *requestWidth,
-                   GLsizei *requestHeight,
-                   int *levelOffset);
-
-angle::Result GenerateInitialTextureData(
-    const gl::Context *context,
-    GLint internalFormat,
-    const Renderer11DeviceCaps &renderer11DeviceCaps,
-    GLuint width,
-    GLuint height,
-    GLuint depth,
-    GLuint mipLevels,
-    gl::TexLevelArray<D3D11_SUBRESOURCE_DATA> *outSubresourceData);
+                   gl::TextureType type,
+                   GLsizei &requestWidth,
+                   GLsizei &requestHeight,
+                   GLsizei &requestDepth,
+                   int &levelOffset);
 
 UINT GetPrimitiveRestartIndex();
 
@@ -175,23 +165,6 @@ struct RasterizerStateKey final
 
 bool operator==(const RasterizerStateKey &a, const RasterizerStateKey &b);
 bool operator!=(const RasterizerStateKey &a, const RasterizerStateKey &b);
-
-template <typename outType>
-outType *DynamicCastComObject(IUnknown *object)
-{
-    outType *outObject = nullptr;
-    HRESULT result =
-        object->QueryInterface(__uuidof(outType), reinterpret_cast<void **>(&outObject));
-    if (SUCCEEDED(result))
-    {
-        return outObject;
-    }
-    else
-    {
-        SafeRelease(outObject);
-        return nullptr;
-    }
-}
 
 inline bool isDeviceLostError(HRESULT errorCode)
 {
@@ -303,7 +276,7 @@ void SetBufferData(ID3D11DeviceContext *context, ID3D11Buffer *constantBuffer, c
     ASSERT(SUCCEEDED(result));
     if (SUCCEEDED(result))
     {
-        memcpy(mappedResource.pData, &value, sizeof(T));
+        ANGLE_UNSAFE_TODO(memcpy(mappedResource.pData, &value, sizeof(T)));
         context->Unmap(constantBuffer, 0);
     }
 }
@@ -340,29 +313,30 @@ class [[nodiscard]] ScopedUnmapper final : angle::NonCopyable
 
 struct GenericData
 {
-    GenericData() {}
-    ~GenericData()
+    GenericData() = default;
+    ~GenericData() { reset(); }
+
+    void reset()
     {
         if (object)
         {
             // We can have a nullptr factory when holding passed-in resources.
             if (manager)
             {
-                manager->onReleaseGeneric(resourceType, object);
+                manager->onReleaseGeneric(resourceType, object.Get());
                 manager = nullptr;
             }
-            object->Release();
-            object = nullptr;
+            object.Reset();
         }
     }
 
-    ResourceType resourceType  = ResourceType::Last;
-    ID3D11Resource *object     = nullptr;
+    ResourceType resourceType = ResourceType::Last;
+    angle::ComPtr<ID3D11Resource> object;
     ResourceManager11 *manager = nullptr;
 };
 
 // A helper class which wraps a 2D or 3D texture.
-class TextureHelper11 : public Resource11Base<ID3D11Resource, std::shared_ptr, GenericData>
+class TextureHelper11 : public Resource11Base<ID3D11Resource, std::shared_ptr<GenericData>>
 {
   public:
     TextureHelper11();
@@ -372,10 +346,10 @@ class TextureHelper11 : public Resource11Base<ID3D11Resource, std::shared_ptr, G
     TextureHelper11 &operator=(TextureHelper11 &&other);
     TextureHelper11 &operator=(const TextureHelper11 &other);
 
-    bool isBuffer() const { return mData->resourceType == ResourceType::Buffer; }
-    bool is2D() const { return mData->resourceType == ResourceType::Texture2D; }
-    bool is3D() const { return mData->resourceType == ResourceType::Texture3D; }
-    ResourceType getTextureType() const { return mData->resourceType; }
+    bool isBuffer() const { return data().resourceType == ResourceType::Buffer; }
+    bool is2D() const { return data().resourceType == ResourceType::Texture2D; }
+    bool is3D() const { return data().resourceType == ResourceType::Texture3D; }
+    ResourceType getTextureType() const { return data().resourceType; }
     gl::Extents getExtents() const { return mExtents; }
     DXGI_FORMAT getFormat() const { return mFormatSet->texFormat; }
     const d3d11::Format &getFormatSet() const { return *mFormatSet; }
@@ -384,25 +358,31 @@ class TextureHelper11 : public Resource11Base<ID3D11Resource, std::shared_ptr, G
     template <typename DescT, typename ResourceT>
     void init(Resource11<ResourceT> &&texture, const DescT &desc, const d3d11::Format &format)
     {
-        std::swap(mData->manager, texture.mData->manager);
+        if (mData.use_count() > 1)
+        {
+            mData = std::make_shared<GenericData>();
+        }
+        else
+        {
+            data().reset();
+        }
 
-        // Can't use std::swap because texture is typed, and here we use ID3D11Resource.
-        ID3D11Resource *temp  = mData->object;
-        mData->object         = texture.mData->object;
-        texture.mData->object = static_cast<ResourceT *>(temp);
+        data().manager         = texture.data().manager;
+        texture.data().manager = nullptr;
+        data().object          = std::move(texture.data().object);
 
         mFormatSet = &format;
         initDesc(desc);
     }
 
     template <typename ResourceT>
-    void set(ResourceT *object, const d3d11::Format &format)
+    void set(angle::ComPtr<ResourceT> object, const d3d11::Format &format)
     {
         ASSERT(!valid());
 
         mFormatSet     = &format;
-        mData->object  = object;
-        mData->manager = nullptr;
+        data().object  = std::move(object);
+        data().manager = nullptr;
 
         GetDescFromD3D11<ResourceT> desc;
         getDesc(&desc);
@@ -433,6 +413,29 @@ enum class StagingAccess
 };
 
 bool UsePresentPathFast(const Renderer11 *renderer, const gl::FramebufferAttachment *colorbuffer);
+
+// Helper for D3D11 framebuffer readback paths (e.g., Renderer11::readFromAttachment for client
+// memory glReadPixels / glCopyTex*Image, and Buffer11::PackStorage::packPixels for PBO
+// glReadPixels).
+//
+// Call this before allocating a staging texture or issuing CopySubresourceRegion from a
+// RenderTarget11:
+// 1. If |invertTexture| is true (i.e., UsePresentPathFast is active on the source attachment),
+//    flips |readArea.y| from GL bottom-up coordinates to D3D11 top-down coordinates and toggles
+//    |reverseRowOrderIn|.
+// 2. Clips the resulting read rectangle against the actual D3D11 subresource dimensions of
+//    |renderTarget| (which may be smaller than the GL frontend's FramebufferAttachment::getSize()).
+//
+// Returns true and populates |clippedReadAreaOut| and |reverseRowOrderOut| if the clipped region
+// is non-empty; callers must size the staging texture, D3D11_BOX, and PackPixelsParams using
+// |clippedReadAreaOut| and |reverseRowOrderOut|. Returns false if the clipped region is empty, in
+// which case the caller should early-out without performing a copy.
+[[nodiscard]] bool ClipRenderTargetReadArea(const RenderTarget11 &renderTarget,
+                                            const gl::Rectangle &readArea,
+                                            bool invertTexture,
+                                            bool reverseRowOrderIn,
+                                            gl::Rectangle *clippedReadAreaOut,
+                                            bool *reverseRowOrderOut);
 bool UsePrimitiveRestartWorkaround(bool primitiveRestartFixedIndexEnabled,
                                    gl::DrawElementsType type);
 

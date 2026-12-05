@@ -6,19 +6,22 @@
 
 // system_utils: Defines common utility functions
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "util/test_utils.h"
+#include "common/unsafe_buffers.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+#include <array>
+#include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <string_view>
+
+#include "common/span.h"
 
 namespace angle
 {
@@ -31,7 +34,7 @@ void DeleteArg(int *argc, char **argv, int argIndex)
     // the last one always being NULL.  The following loop moves the trailing NULL element as well.
     for (int index = argIndex; index < *argc; ++index)
     {
-        argv[index] = argv[index + 1];
+        ANGLE_UNSAFE_TODO(argv[index]) = ANGLE_UNSAFE_TODO(argv[index + 1]);
     }
     (*argc)--;
 }
@@ -42,9 +45,9 @@ const char *GetSingleArg(const char *flag,
                          int argIndex,
                          ArgHandling handling)
 {
-    if (strstr(argv[argIndex], flag) == argv[argIndex])
+    if (ANGLE_UNSAFE_TODO(strstr(argv[argIndex], flag)) == ANGLE_UNSAFE_TODO(argv[argIndex]))
     {
-        const char *ptr = argv[argIndex] + strlen(flag);
+        const char *ptr = ANGLE_UNSAFE_TODO(argv[argIndex] + strlen(flag));
 
         if (*ptr == '=')
         {
@@ -52,12 +55,12 @@ const char *GetSingleArg(const char *flag,
             {
                 DeleteArg(argc, argv, argIndex);
             }
-            return ptr + 1;
+            return ANGLE_UNSAFE_TODO(ptr + 1);
         }
 
         if (*ptr == '\0' && argIndex < *argc - 1)
         {
-            ptr = argv[argIndex + 1];
+            ptr = ANGLE_UNSAFE_TODO(argv[argIndex + 1]);
             if (handling == ArgHandling::Delete)
             {
                 DeleteArg(argc, argv, argIndex);
@@ -70,19 +73,22 @@ const char *GetSingleArg(const char *flag,
     return nullptr;
 }
 
-using DisplayTypeInfo = std::pair<const char *, EGLint>;
+struct DisplayTypeInfo
+{
+    std::string_view name;
+    EGLint eglEnum;
+};
 
-const DisplayTypeInfo kDisplayTypes[] = {
-    {"d3d9", EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE},
-    {"d3d11", EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE},
-    {"gl", EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE},
-    {"gles", EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE},
-    {"metal", EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE},
-    {"null", EGL_PLATFORM_ANGLE_TYPE_NULL_ANGLE},
-    {"swiftshader", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
-    {"vulkan", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
-    {"vulkan-null", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
-    {"webgpu", EGL_PLATFORM_ANGLE_TYPE_WEBGPU_ANGLE},
+constexpr std::array kDisplayTypes = {
+    DisplayTypeInfo{"d3d11", EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE},
+    DisplayTypeInfo{"gl", EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE},
+    DisplayTypeInfo{"gles", EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE},
+    DisplayTypeInfo{"metal", EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE},
+    DisplayTypeInfo{"null", EGL_PLATFORM_ANGLE_TYPE_NULL_ANGLE},
+    DisplayTypeInfo{"swiftshader", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
+    DisplayTypeInfo{"vulkan", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
+    DisplayTypeInfo{"vulkan-null", EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE},
+    DisplayTypeInfo{"webgpu", EGL_PLATFORM_ANGLE_TYPE_WEBGPU_ANGLE},
 };
 }  // anonymous namespace
 
@@ -153,6 +159,8 @@ void ProcessHandle::reset()
     }
 }
 
+namespace
+{
 bool ParseIntArgWithHandling(const char *flag,
                              int *argc,
                              char **argv,
@@ -166,52 +174,63 @@ bool ParseIntArgWithHandling(const char *flag,
         return false;
     }
 
-    char *end            = nullptr;
-    const long longValue = strtol(value, &end, 10);
+    const std::string_view valueView(value);
+    const Span valueSpan(valueView);
+    int intValue = 0;
+    const std::from_chars_result result =
+        std::from_chars(valueSpan.begin(), valueSpan.end(), intValue);
 
-    if (*end != '\0')
+    if (result.ptr != valueSpan.end() || result.ec == std::errc::invalid_argument)
     {
         printf("Error parsing integer flag value.\n");
         exit(EXIT_FAILURE);
     }
 
-    if (longValue == LONG_MAX || longValue == LONG_MIN || static_cast<int>(longValue) != longValue)
+    if (result.ec == std::errc::result_out_of_range)
     {
         printf("Overflow when parsing integer flag value.\n");
         exit(EXIT_FAILURE);
     }
 
-    *valueOut = static_cast<int>(longValue);
+    *valueOut = intValue;
     // Note: return value is always false with ArgHandling::Preserve handling
     return handling == ArgHandling::Delete;
 }
 
-bool ParseIntArg(const char *flag, int *argc, char **argv, int argIndex, int *valueOut)
+bool ParseFlagWithHandling(const char *flag,
+                           int *argc,
+                           char **argv,
+                           int argIndex,
+                           bool *flagOut,
+                           ArgHandling handling)
 {
-    return ParseIntArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
-}
-
-bool ParseFlag(const char *flag, int *argc, char **argv, int argIndex, bool *flagOut)
-{
-    if (strcmp(flag, argv[argIndex]) == 0)
+    if (ANGLE_UNSAFE_TODO(strcmp(flag, argv[argIndex])) == 0)
     {
         *flagOut = true;
-        DeleteArg(argc, argv, argIndex);
-        return true;
+        if (handling == ArgHandling::Delete)
+        {
+            DeleteArg(argc, argv, argIndex);
+            return true;
+        }
     }
     return false;
 }
 
-bool ParseStringArg(const char *flag, int *argc, char **argv, int argIndex, std::string *valueOut)
+bool ParseStringArgWithHandling(const char *flag,
+                                int *argc,
+                                char **argv,
+                                int argIndex,
+                                std::string *valueOut,
+                                ArgHandling handling)
 {
-    const char *value = GetSingleArg(flag, argc, argv, argIndex, ArgHandling::Delete);
+    const char *value = GetSingleArg(flag, argc, argv, argIndex, handling);
     if (!value)
     {
         return false;
     }
 
     *valueOut = value;
-    return true;
+    return handling == ArgHandling::Delete;
 }
 
 bool ParseCStringArgWithHandling(const char *flag,
@@ -231,17 +250,69 @@ bool ParseCStringArgWithHandling(const char *flag,
     // Note: return value is always false with ArgHandling::Preserve handling
     return handling == ArgHandling::Delete;
 }
+}  // anonymous namespace
 
-bool ParseCStringArg(const char *flag, int *argc, char **argv, int argIndex, const char **valueOut)
+bool ParseAndDeleteFlag(const char *flag, int *argc, char **argv, int argIndex, bool *flagOut)
+{
+    return ParseFlagWithHandling(flag, argc, argv, argIndex, flagOut, ArgHandling::Delete);
+}
+
+bool ParseAndDeleteIntArg(const char *flag, int *argc, char **argv, int argIndex, int *valueOut)
+{
+    return ParseIntArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
+}
+
+bool ParseAndDeleteStringArg(const char *flag,
+                             int *argc,
+                             char **argv,
+                             int argIndex,
+                             std::string *valueOut)
+{
+    return ParseStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
+}
+
+bool ParseAndDeleteCStringArg(const char *flag,
+                              int *argc,
+                              char **argv,
+                              int argIndex,
+                              const char **valueOut)
 {
     return ParseCStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Delete);
+}
+
+bool ParseAndPreserveFlag(const char *flag, int *argc, char **argv, int argIndex, bool *flagOut)
+{
+    return ParseFlagWithHandling(flag, argc, argv, argIndex, flagOut, ArgHandling::Preserve);
+}
+
+bool ParseAndPreserveIntArg(const char *flag, int *argc, char **argv, int argIndex, int *valueOut)
+{
+    return ParseIntArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Preserve);
+}
+
+bool ParseAndPreserveStringArg(const char *flag,
+                               int *argc,
+                               char **argv,
+                               int argIndex,
+                               std::string *valueOut)
+{
+    return ParseStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Preserve);
+}
+
+bool ParseAndPreserveCStringArg(const char *flag,
+                                int *argc,
+                                char **argv,
+                                int argIndex,
+                                const char **valueOut)
+{
+    return ParseCStringArgWithHandling(flag, argc, argv, argIndex, valueOut, ArgHandling::Preserve);
 }
 
 void AddArg(int *argc, char **argv, const char *arg)
 {
     // This unsafe const_cast is necessary to work around gtest limitations.
-    argv[*argc]     = const_cast<char *>(arg);
-    argv[*argc + 1] = nullptr;
+    ANGLE_UNSAFE_TODO(argv[*argc])     = const_cast<char *>(arg);
+    ANGLE_UNSAFE_TODO(argv[*argc + 1]) = nullptr;
     (*argc)++;
 }
 
@@ -252,12 +323,13 @@ uint32_t GetPlatformANGLETypeFromArg(const char *useANGLEArg, uint32_t defaultPl
         return defaultPlatformType;
     }
 
+    const std::string_view useANGLEView(useANGLEArg);
     for (const DisplayTypeInfo &displayTypeInfo : kDisplayTypes)
     {
-        if (strcmp(displayTypeInfo.first, useANGLEArg) == 0)
+        if (displayTypeInfo.name == useANGLEView)
         {
-            std::cout << "Using ANGLE back-end API: " << displayTypeInfo.first << std::endl;
-            return displayTypeInfo.second;
+            std::cout << "Using ANGLE back-end API: " << displayTypeInfo.name << std::endl;
+            return displayTypeInfo.eglEnum;
         }
     }
 
@@ -269,15 +341,33 @@ uint32_t GetANGLEDeviceTypeFromArg(const char *useANGLEArg, uint32_t defaultDevi
 {
     if (useANGLEArg)
     {
-        if (strcmp(useANGLEArg, "swiftshader") == 0)
+        const std::string_view useANGLEView(useANGLEArg);
+        if (useANGLEView == "swiftshader")
         {
             return EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE;
         }
-        if (strstr(useANGLEArg, "null") != 0)
+        if (useANGLEView.find("null") != std::string_view::npos)
         {
             return EGL_PLATFORM_ANGLE_DEVICE_TYPE_NULL_ANGLE;
         }
     }
     return defaultDeviceType;
+}
+
+bool IsStackTraceDisabled()
+{
+    // Allow suppressing stack backtraces in large test sweeps to avoid slow
+    // symbol resolution (addr2line on POSIX, StackWalker on Windows) on each
+    // test failure. Uses raw getenv() to avoid heap allocation in crash and
+    // signal handling contexts.
+    // Treats empty or "0" as enabled, and any other non-null value (e.g. "1")
+    // as disabled.
+    const char *env = getenv("ANGLE_DISABLE_STACK_TRACES");
+    if (env == nullptr)
+    {
+        return false;
+    }
+    std::string_view envView(env);
+    return !envView.empty() && envView != "0";
 }
 }  // namespace angle

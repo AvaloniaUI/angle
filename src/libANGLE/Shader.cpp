@@ -8,11 +8,8 @@
 // VertexShader and FragmentShader. Implements GL shader objects and related
 // functionality. [OpenGL ES 2.0.24] section 2.10 page 24 and section 3.8 page 84.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/Shader.h"
+#include "common/unsafe_buffers.h"
 
 #include <functional>
 #include <sstream>
@@ -54,19 +51,6 @@ size_t ComputeShaderHash(const std::string &mergedSource)
     return std::hash<std::string>{}(mergedSource);
 }
 
-std::string GetShaderDumpFilePath(size_t shaderHash, const char *suffix)
-{
-    std::stringstream path;
-    std::string shaderDumpDir = GetShaderDumpFileDirectory();
-    if (!shaderDumpDir.empty())
-    {
-        path << shaderDumpDir << "/";
-    }
-    path << shaderHash << "." << suffix;
-
-    return path.str();
-}
-
 void GetSourceImpl(const std::string &source, GLsizei bufSize, GLsizei *length, char *buffer)
 {
     int index = 0;
@@ -74,9 +58,9 @@ void GetSourceImpl(const std::string &source, GLsizei bufSize, GLsizei *length, 
     if (bufSize > 0)
     {
         index = std::min(bufSize - 1, static_cast<GLsizei>(source.length()));
-        memcpy(buffer, source.c_str(), index);
+        ANGLE_UNSAFE_TODO(memcpy(buffer, source.c_str(), index));
 
-        buffer[index] = '\0';
+        ANGLE_UNSAFE_TODO(buffer[index]) = '\0';
     }
 
     if (length)
@@ -395,6 +379,19 @@ std::string GetShaderDumpFileName(size_t shaderHash)
     return name.str();
 }
 
+std::string GetShaderDumpFilePath(size_t shaderHash, const char *suffix)
+{
+    std::stringstream path;
+    std::string shaderDumpDir = GetShaderDumpFileDirectory();
+    if (!shaderDumpDir.empty())
+    {
+        path << shaderDumpDir << "/";
+    }
+    path << shaderHash << "." << suffix;
+
+    return path.str();
+}
+
 struct CompileJob
 {
     virtual ~CompileJob() = default;
@@ -537,9 +534,9 @@ void Shader::getInfoLog(const Context *context, GLsizei bufSize, GLsizei *length
     if (bufSize > 0)
     {
         index = std::min(bufSize - 1, static_cast<GLsizei>(mInfoLog.length()));
-        memcpy(infoLog, mInfoLog.c_str(), index);
+        ANGLE_UNSAFE_TODO(memcpy(infoLog, mInfoLog.c_str(), index));
 
-        infoLog[index] = '\0';
+        ANGLE_UNSAFE_TODO(infoLog[index]) = '\0';
     }
 
     if (length)
@@ -632,9 +629,9 @@ void Shader::compile(const Context *context, angle::JobResultExpectancy resultEx
     options.objectCode       = true;
     options.emulateGLDrawID  = true;
 
-    // Add default options to WebGL shaders to prevent unexpected behavior during
-    // compilation.
-    if (context->isWebGL() || context->isHardenedContext())
+    // Add default options to WebGL shaders to prevent unexpected behavior during compilation.
+    // Similarly protect hardened contexts.
+    if (context->isHardenedContext())
     {
         options.initGLPosition             = true;
         options.limitCallStackDepth        = true;
@@ -642,6 +639,13 @@ void Shader::compile(const Context *context, angle::JobResultExpectancy resultEx
         options.initSharedVariables        = true;
         options.rejectWebglShadersWithLargeVariables    = true;
         options.rejectWebglShadersWithUndefinedBehavior = true;
+        options.expandFragmentOutputsToVec4             = true;
+        options.rejectCollidingLongNames                = true;
+
+        if (context->getFrontendFeatures().allowExtensionDisableAfterNonPpTokens.enabled)
+        {
+            options.allowExtensionDisableAfterNonPPTokensInWebGL = true;
+        }
     }
     else if (!context->isWebGL())
     {
@@ -661,13 +665,21 @@ void Shader::compile(const Context *context, angle::JobResultExpectancy resultEx
         options.initializeUninitializedLocals = true;
     }
 
+    if (context->getFrontendFeatures().ensureLoopForwardProgress.enabled)
+    {
+        options.ensureLoopForwardProgress = true;
+    }
+
 #if defined(ANGLE_ENABLE_ASSERTS)
     options.validateAST = true;
 #endif
 
-    if (context->getState().usesPassthroughShaders())
+    // For text-based outputs, it's easy for transformations to mix up shadowed variables during AST
+    // transformations.  Retaining debug info (in AST generators, not IR) is off by default, but can
+    // be enabled with this debug feature.
+    if (context->getFrontendFeatures().retainShaderDebugInfo.enabled)
     {
-        options.skipAllValidationAndTransforms = true;
+        options.outputDebugInfo = true;
     }
 
     // Find a shader in Blob Cache
@@ -697,7 +709,10 @@ void Shader::compile(const Context *context, angle::JobResultExpectancy resultEx
 
     if (context->getState().usesPassthroughShaders())
     {
-        passthroughCompile(context, &options, resultExpectancy);
+        // Note: the passthrough compile path is only supported for the GL backend, and it doesn't
+        // actually compile the shader by ANGLE's translator; it behaves as if the shader binary is
+        // loaded.
+        passthroughCompile(context, resultExpectancy);
         return;
     }
 
@@ -910,7 +925,8 @@ bool Shader::loadBinaryImpl(const Context *context,
                             angle::JobResultExpectancy resultExpectancy,
                             bool generatedWithOfflineCompiler)
 {
-    BinaryInputStream stream(angle::Span(static_cast<const uint8_t *>(binary), length));
+    BinaryInputStream stream(
+        ANGLE_UNSAFE_TODO(angle::Span(static_cast<const uint8_t *>(binary), length)));
 
     mState.mCompiledState = std::make_shared<CompiledShaderState>(mState.getShaderType());
 
@@ -922,8 +938,8 @@ bool Shader::loadBinaryImpl(const Context *context,
         // type match
         std::vector<uint8_t> commitString(angle::GetANGLEShaderProgramVersionHashSize(), 0);
         stream.readBytes(commitString);
-        ASSERT(memcmp(commitString.data(), angle::GetANGLEShaderProgramVersion(),
-                      commitString.size()) == 0);
+        ANGLE_UNSAFE_TODO(ASSERT(memcmp(commitString.data(), angle::GetANGLEShaderProgramVersion(),
+                                        commitString.size()) == 0));
 
         gl::ShaderType shaderType;
         stream.readEnum(&shaderType);
@@ -980,7 +996,6 @@ bool Shader::loadBinaryImpl(const Context *context,
 }
 
 void Shader::passthroughCompile(const Context *context,
-                                ShCompileOptions *compileOptions,
                                 angle::JobResultExpectancy resultExpectancy)
 {
     mState.mCompiledState = std::make_shared<CompiledShaderState>(mState.getShaderType());
@@ -988,9 +1003,11 @@ void Shader::passthroughCompile(const Context *context,
 
     mState.mCompileStatus = CompileStatus::COMPILE_REQUESTED;
 
-    // Ask the backend to prepare the translate task
+    // Ask the backend to prepare the translate task.  Note that only the GL backend is supported in
+    // this path, and ultimately only the load() function of the translate task will be used.
+    ShCompileOptions unusedOptions = {};
     std::shared_ptr<rx::ShaderTranslateTask> translateTask =
-        mImplementation->compile(context, compileOptions);
+        mImplementation->compile(context, &unusedOptions);
 
     std::shared_ptr<CompileTask> compileTask(new CompileTask(
         context->getFrontendFeatures(), mState.mCompiledState, std::move(translateTask)));
@@ -1021,7 +1038,10 @@ void Shader::setShaderKey(const Context *context,
                   angle::GetANGLEShaderProgramVersionHashSize());
 
     angle::UpdateHashWithValue(hasher, Compiler::SelectShaderSpec(context->getState()));
-    angle::UpdateHashWithValue(hasher, outputType);
+    // If using passthrough shaders, use SH_NULL_OUTPUT as key just to differentiate between them
+    // and non-passthrough shaders.
+    angle::UpdateHashWithValue(
+        hasher, context->getState().usesPassthroughShaders() ? SH_NULL_OUTPUT : outputType);
     hasher.Update(reinterpret_cast<const uint8_t *>(&compileOptions), sizeof(compileOptions));
 
     // Include the ShBuiltInResources, which represent the extensions and constants used by the
@@ -1030,7 +1050,7 @@ void Shader::setShaderKey(const Context *context,
 
     // Get the hash.
     hasher.Final();
-    memcpy(mShaderHash.data(), hasher.Digest(), angle::kBlobCacheKeyLength);
+    ANGLE_UNSAFE_TODO(memcpy(mShaderHash.data(), hasher.Digest(), angle::kBlobCacheKeyLength));
 }
 
 bool WaitCompileJobUnlocked(const SharedCompileJob &compileJob)

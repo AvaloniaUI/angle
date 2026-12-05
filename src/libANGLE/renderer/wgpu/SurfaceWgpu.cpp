@@ -7,11 +7,8 @@
 //    Implements the class methods for SurfaceWgpu.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/wgpu/SurfaceWgpu.h"
+#include "common/unsafe_buffers.h"
 
 #include "common/debug.h"
 
@@ -73,9 +70,9 @@ OffscreenSurfaceWgpu::OffscreenSurfaceWgpu(const egl::SurfaceState &surfaceState
 
 OffscreenSurfaceWgpu::~OffscreenSurfaceWgpu() {}
 
-egl::Error OffscreenSurfaceWgpu::initialize(const egl::Display *display)
+egl::Error OffscreenSurfaceWgpu::initialize(const egl::ThreadSafeDisplay *display)
 {
-    return angle::ResultToEGL(initializeImpl(display));
+    return angle::ResultToEGL(initializeImpl(static_cast<const egl::Display *>(display)));
 }
 
 egl::Error OffscreenSurfaceWgpu::swap(const gl::Context *context, SurfaceSwapFeedback *feedback)
@@ -98,7 +95,8 @@ egl::Error OffscreenSurfaceWgpu::releaseTexImage(const gl::Context *context, EGL
     return egl::NoError();
 }
 
-void OffscreenSurfaceWgpu::setSwapInterval(const egl::Display *display, EGLint interval) {}
+void OffscreenSurfaceWgpu::setSwapInterval(const egl::ThreadSafeDisplay *display, EGLint interval)
+{}
 
 gl::Extents OffscreenSurfaceWgpu::getSize() const
 {
@@ -117,20 +115,6 @@ angle::Result OffscreenSurfaceWgpu::initializeContents(const gl::Context *contex
 {
     UNIMPLEMENTED();
     return angle::Result::Continue;
-}
-
-egl::Error OffscreenSurfaceWgpu::attachToFramebuffer(const gl::Context *context,
-                                                     gl::Framebuffer *framebuffer)
-{
-    UNIMPLEMENTED();
-    return egl::NoError();
-}
-
-egl::Error OffscreenSurfaceWgpu::detachFromFramebuffer(const gl::Context *context,
-                                                       gl::Framebuffer *framebuffer)
-{
-    UNIMPLEMENTED();
-    return egl::NoError();
 }
 
 angle::Result OffscreenSurfaceWgpu::getAttachmentRenderTarget(
@@ -232,12 +216,12 @@ WindowSurfaceWgpu::WindowSurfaceWgpu(const egl::SurfaceState &surfaceState,
 
 WindowSurfaceWgpu::~WindowSurfaceWgpu() {}
 
-egl::Error WindowSurfaceWgpu::initialize(const egl::Display *display)
+egl::Error WindowSurfaceWgpu::initialize(const egl::ThreadSafeDisplay *display)
 {
-    return angle::ResultToEGL(initializeImpl(display));
+    return angle::ResultToEGL(initializeImpl(static_cast<const egl::Display *>(display)));
 }
 
-void WindowSurfaceWgpu::destroy(const egl::Display *display)
+void WindowSurfaceWgpu::destroy(const egl::ThreadSafeDisplay *display)
 {
     mSurface   = nullptr;
     mColorAttachment.renderTarget.reset();
@@ -265,7 +249,7 @@ egl::Error WindowSurfaceWgpu::releaseTexImage(const gl::Context *context, EGLint
     return egl::NoError();
 }
 
-void WindowSurfaceWgpu::setSwapInterval(const egl::Display *display, EGLint interval)
+void WindowSurfaceWgpu::setSwapInterval(const egl::ThreadSafeDisplay *display, EGLint interval)
 {
     UNIMPLEMENTED();
 }
@@ -289,20 +273,17 @@ angle::Result WindowSurfaceWgpu::initializeContents(const gl::Context *context,
     return angle::Result::Continue;
 }
 
-egl::Error WindowSurfaceWgpu::attachToFramebuffer(const gl::Context *context,
-                                                  gl::Framebuffer *framebuffer)
+void WindowSurfaceWgpu::attachToFramebuffer(const gl::Context *context,
+                                            gl::Framebuffer *framebuffer)
 {
     FramebufferWgpu *framebufferWgpu = GetImplAs<FramebufferWgpu>(framebuffer);
     framebufferWgpu->setFlipY(true);
-    return egl::NoError();
 }
 
-egl::Error WindowSurfaceWgpu::detachFromFramebuffer(const gl::Context *context,
-                                                    gl::Framebuffer *framebuffer)
+void WindowSurfaceWgpu::detachFromFramebuffer(gl::Framebuffer *framebuffer)
 {
     FramebufferWgpu *framebufferWgpu = GetImplAs<FramebufferWgpu>(framebuffer);
     framebufferWgpu->setFlipY(false);
-    return egl::NoError();
 }
 
 angle::Result WindowSurfaceWgpu::getAttachmentRenderTarget(
@@ -349,10 +330,11 @@ angle::Result WindowSurfaceWgpu::initializeImpl(const egl::Display *display)
     const egl::Config *config = mState.config;
     ASSERT(config->renderTargetFormat != GL_NONE);
     mSurfaceTextureFormat = &displayWgpu->getFormat(config->renderTargetFormat);
-    ASSERT(std::find(surfaceCapabilities.formats,
-                     surfaceCapabilities.formats + surfaceCapabilities.formatCount,
-                     mSurfaceTextureFormat->getActualWgpuTextureFormat()) !=
-           (surfaceCapabilities.formats + surfaceCapabilities.formatCount));
+    ANGLE_UNSAFE_TODO(
+        ASSERT(std::find(surfaceCapabilities.formats,
+                         surfaceCapabilities.formats + surfaceCapabilities.formatCount,
+                         mSurfaceTextureFormat->getActualWgpuTextureFormat()) !=
+               (surfaceCapabilities.formats + surfaceCapabilities.formatCount)));
 
     mSurfaceTextureUsage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc |
                            WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
@@ -362,7 +344,7 @@ angle::Result WindowSurfaceWgpu::initializeImpl(const egl::Display *display)
     mPresentMode = WGPUPresentMode_Fifo;
     for (size_t i = 0; i < surfaceCapabilities.presentModeCount; i++)
     {
-        if (surfaceCapabilities.presentModes[i] == WGPUPresentMode_Mailbox)
+        if (ANGLE_UNSAFE_TODO(surfaceCapabilities.presentModes[i]) == WGPUPresentMode_Mailbox)
         {
             mPresentMode = WGPUPresentMode_Mailbox;
         }

@@ -27,10 +27,10 @@ ImageVk::ImageVk(const egl::ImageState &state, const gl::Context *context)
 
 ImageVk::~ImageVk() {}
 
-void ImageVk::onDestroy(const egl::Display *display)
+void ImageVk::onDestroy(const egl::ThreadSafeDisplay *display)
 {
-    DisplayVk *displayVk   = vk::GetImpl(display);
-    vk::Renderer *renderer = displayVk->getRenderer();
+    ThreadSafeDisplayVk *displayVk = vk::GetImpl(display);
+    vk::Renderer *renderer = vk::GetImpl(display)->getRenderer();
 
     if (mImage != nullptr && mOwnsImage)
     {
@@ -45,6 +45,18 @@ void ImageVk::onDestroy(const egl::Display *display)
         ASSERT(mState.source != nullptr);
         ExternalImageSiblingVk *externalImageSibling =
             GetImplAs<ExternalImageSiblingVk>(GetAs<egl::ExternalImageSibling>(mState.source));
+
+        // Since this path does not submit any commands, first observe any fences that have been
+        // signaled since the last submission.  If the GPU is done with the image, releaseImage()
+        // frees the imported memory immediately instead of queueing it as garbage, which may never
+        // be collected if no further submissions occur.
+        //
+        // If the fence status check fails, the device must be lost.  The error has already been
+        // reported through handleError(), and future commands will fail too.  Since the
+        // |checkCompletedCommands| call is an optimization, ignoring its failure does not cause a
+        // functional error.
+        (void)renderer->checkCompletedCommands(displayVk);
+
         externalImageSibling->release(renderer);
         mImage = nullptr;
 
@@ -74,8 +86,8 @@ egl::Error ImageVk::initialize(const egl::Display *display)
         ANGLE_TRY(ResultToEGL(textureVk->ensureRenderable(contextVk, &updateResult)));
 
         // Make sure the texture has created its backing storage
-        ANGLE_TRY(ResultToEGL(
-            textureVk->ensureImageInitialized(contextVk, ImageMipLevels::EnabledLevels)));
+        ANGLE_TRY(ResultToEGL(textureVk->ensureImageAndReadViewsInitialized(
+            contextVk, ImageMipLevels::EnabledLevels)));
 
         mImage = &textureVk->getImage();
 
@@ -161,38 +173,16 @@ bool ImageVk::isFixedRatedCompression(const gl::Context *context)
     ASSERT(mImage != nullptr && mImage->valid());
     ASSERT(renderer->getFeatures().supportsImageCompressionControl.enabled);
 
-    VkImageSubresource2EXT imageSubresource2      = {};
-    imageSubresource2.sType                       = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT;
-    imageSubresource2.imageSubresource.aspectMask = mImage->getAspectFlags();
-
     VkImageCompressionPropertiesEXT compressionProperties = {};
-    compressionProperties.sType               = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
-    VkSubresourceLayout2EXT subresourceLayout = {};
-    subresourceLayout.sType                   = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT;
-    subresourceLayout.pNext                   = &compressionProperties;
+    compressionProperties.sType            = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
+    VkSubresourceLayout2 subresourceLayout = {};
+    subresourceLayout.sType                = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT;
+    subresourceLayout.pNext                = &compressionProperties;
 
-    vkGetImageSubresourceLayout2EXT(renderer->getDevice(), mImage->getImage().getHandle(),
-                                    &imageSubresource2, &subresourceLayout);
+    mImage->getImageSubresourceLayout(renderer, &subresourceLayout);
 
     return compressionProperties.imageCompressionFixedRateFlags >
-                   VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT
-               ? true
-               : false;
-}
-
-gl::TextureType ImageVk::getImageTextureType() const
-{
-    return mState.imageIndex.getType();
-}
-
-gl::LevelIndex ImageVk::getImageLevel() const
-{
-    return gl::LevelIndex(mState.imageIndex.getLevelIndex());
-}
-
-uint32_t ImageVk::getImageLayer() const
-{
-    return mState.imageIndex.hasLayer() ? mState.imageIndex.getLayerIndex() : 0;
+           VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
 }
 
 }  // namespace rx

@@ -206,15 +206,30 @@ def upgrade_single_trace(args, trace_binary, trace, out_path, no_overwrite, c_so
     metadata = json_data['TraceMetadata']
     logging.debug('Read metadata: %s' % str(metadata))
 
-    max_steps = min(args.limit, num_frames) if args.limit else num_frames
+    # First (1-based) frame of the original trace to include in the new trace.
+    start_frame = args.start
+    if start_frame < 1 or start_frame > num_frames:
+        logging.error('Start frame %d is out of range for "%s" (1-%d)' %
+                      (start_frame, trace, num_frames))
+        return False
 
-    # We start tracing from frame 2. --retrace-mode issues a Swap() after Setup() so we can
-    # accurately re-trace the MEC.
+    # Last frame of the original trace to include in the new trace.
+    remaining_frames = num_frames - start_frame + 1
+    end_frame = start_frame - 1 + (
+        min(args.limit, remaining_frames) if args.limit else remaining_frames)
+
+    # Replay the original trace up to and including the last frame we want to capture.
+    max_steps = end_frame
+
+    # --retrace-mode issues a Swap() after Setup(), so capture frame N corresponds to frame N-1 of
+    # the original trace. With the default start frame of 1, we start tracing from frame 2 so we
+    # can accurately re-trace the MEC. With a later start frame, the MEC captures the state at the
+    # end of the frame preceding start_frame.
     additional_env = {
         'ANGLE_CAPTURE_LABEL': trace,
         'ANGLE_CAPTURE_OUT_DIR': trace_path,
-        'ANGLE_CAPTURE_FRAME_START': '2',
-        'ANGLE_CAPTURE_FRAME_END': str(max_steps + 1),
+        'ANGLE_CAPTURE_FRAME_START': str(start_frame + 1),
+        'ANGLE_CAPTURE_FRAME_END': str(end_frame + 1),
     }
     if args.validation:
         additional_env['ANGLE_CAPTURE_VALIDATION'] = '1'
@@ -228,7 +243,7 @@ def upgrade_single_trace(args, trace_binary, trace, out_path, no_overwrite, c_so
     if c_sources:
         additional_env['ANGLE_CAPTURE_SOURCE_EXT'] = 'c'
 
-    additional_args = ['--retrace-mode']
+    additional_args = ['--retrace-mode', '--include-inactive-resources']
 
     try:
         if not os.path.isdir(trace_path):
@@ -242,10 +257,31 @@ def upgrade_single_trace(args, trace_binary, trace, out_path, no_overwrite, c_so
                 f'There was a problem tracing "{trace}", could not find json file: {json_file}')
             return False
 
+        new_data = read_json(json_file)
+        modified = False
+
         # Copy over the list obtained by get_min_reqs if present
         if 'RequiredExtensions' in json_data:
-            new_data = read_json(json_file)
             new_data['RequiredExtensions'] = json_data['RequiredExtensions']
+            modified = True
+
+        # Preserve original Config*Bits (e.g. -1 for don't-care) so retracing doesn't lock
+        # them to the host EGLConfig values.
+        config_bit_keys = (
+            'ConfigAlphaBits',
+            'ConfigBlueBits',
+            'ConfigDepthBits',
+            'ConfigGreenBits',
+            'ConfigRedBits',
+            'ConfigStencilBits',
+        )
+        new_metadata = new_data.get('TraceMetadata', {})
+        for key in config_bit_keys:
+            if key in metadata and new_metadata.get(key) != metadata[key]:
+                new_metadata[key] = metadata[key]
+                modified = True
+
+        if modified:
             write_json(json_file, new_data)
 
     except subprocess.CalledProcessError as e:
@@ -381,7 +417,32 @@ def add_upgrade_args(parser):
         help='Limits the number of captured frames to produce a shorter trace than the original.')
 
 
+def get_min_reqs_registration_error(trace, traces):
+    # get_min_reqs will run only if the target trace listed in restricted_traces.json and added
+    # to DEPS so output a message if either step is needed
+    if trace not in traces:
+        return 'Trace "%s" is not listed in %s.' % (trace, DEFAULT_TEST_JSON)
+
+    deps_path = os.path.join(SCRIPT_DIR, '..', '..', '..', 'DEPS')
+    with open(deps_path) as f:
+        deps_contents = f.read()
+    if "'checkout_angle_restricted_trace_%s'" % trace not in deps_contents:
+        return 'Trace "%s" is listed in %s but missing from DEPS.' % (trace, DEFAULT_TEST_JSON)
+    return None
+
+
 def get_min_reqs(args, traces):
+    registration_error = get_min_reqs_registration_error(args.traces, traces)
+    if registration_error:
+        logging.error(
+            '%s\nBefore running get_min_reqs, register the trace by running these commands '
+            'in %s:\n'
+            '    jq ".traces = (.traces + [\\"%s <version>\\"] | unique)" %s | sponge %s\n'
+            '    vpython3 gen_restricted_traces.py' %
+            (registration_error, os.path.relpath(SCRIPT_DIR), args.traces, DEFAULT_TEST_JSON,
+             DEFAULT_TEST_JSON))
+        return EXIT_FAILURE
+
     run_autoninja(args)
 
     env = {}
@@ -391,8 +452,10 @@ def get_min_reqs(args, traces):
     ]
     # List of extensions which de facto imply others. The implied extensions are removed
     # from the RequiredExtensions list for wider platform support: http://anglebug.com/380026310
-    implied_extension_filter = [("GL_OES_compressed_ETC1_RGB8_texture",
-                                 "GL_EXT_compressed_ETC1_RGB8_sub_texture")]
+    implied_extension_filter = [
+        ("GL_OES_compressed_ETC1_RGB8_texture", "GL_EXT_compressed_ETC1_RGB8_sub_texture"),
+        ("GL_EXT_shader_framebuffer_fetch", "GL_ARM_shader_framebuffer_fetch")
+    ]
     default_args = ["--no-warmup"]
 
     skipped_traces = []
@@ -530,6 +593,11 @@ def get_min_reqs(args, traces):
                 set_gles_version(json_data, (3, 1))
                 recurse_reqs.remove("GL_EXT_separate_shader_objects")
 
+            # For replay portability, if GL_EXT_buffer_storage is required
+            #  bump version to 3.1 as per the requirement in the extension spec
+            if "GL_EXT_buffer_storage" in recurse_reqs and min_version < (3, 1):
+                set_gles_version(json_data, (3, 1))
+
             json_data['RequiredExtensions'] = recurse_reqs
             save_trace_json(trace, json_data)
 
@@ -607,6 +675,15 @@ def main():
     upgrade_parser.add_argument(
         '-c', '--c-sources', help='Output to c sources instead of cpp.', action='store_true')
     add_upgrade_args(upgrade_parser)
+    upgrade_parser.add_argument(
+        '-s',
+        '--start',
+        '--start-frame',
+        type=int,
+        default=1,
+        help='First frame (1-based) of the original trace to include in the new trace. Frames '
+        'before it are replayed and folded into Setup via mid-execution capture. Combine with '
+        '--limit to set the number of frames captured from this point. Defaults to 1.')
     upgrade_parser.add_argument(
         '--show-test-stdout', help='Log test output.', action='store_true', default=False)
 

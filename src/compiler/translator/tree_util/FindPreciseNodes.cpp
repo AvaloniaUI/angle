@@ -74,8 +74,9 @@ const TVariable *AccessChain::build(TIntermTyped *lvalue)
     {
         const TVariable *var = &lvalue->getAsSymbolNode()->variable();
 
-        // For fields of nameless interface blocks, add the field index too.
-        if (var->getType().getInterfaceBlock() != nullptr)
+        // For fields of nameless interface blocks, add the index stored in the symbol's type.
+        // For named blocks, the index is added when handling EOpIndexDirectInterfaceBlock below.
+        if (var->getType().getInterfaceBlock() != nullptr && !var->getType().isInterfaceBlock())
         {
             mChain.push_back(var->getType().getInterfaceBlockFieldIndex());
         }
@@ -281,9 +282,9 @@ void AddPreciseSubObjects(ASTInfo *info, const ObjectAndAccessChain &object)
     }
     const TVector<size_t> &accessChain = object.accessChain.getChain();
 
-    for (size_t length = 0; length < accessChain.size(); ++length)
+    for (size_t fieldIndex : accessChain)
     {
-        block = block->fields()[accessChain[length]]->type()->getStruct();
+        block = block->fields()[fieldIndex]->type()->getStruct();
     }
 
     if (block == nullptr)

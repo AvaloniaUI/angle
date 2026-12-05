@@ -9,8 +9,17 @@ use crate::*;
 
 #[cxx::bridge(namespace = "sh::ir::ffi")]
 mod ffi {
-    // TODO(http://anglebug.com/349994211): equivalent enums to the options in ShaderLang.h, eventually all options need to be
-    // passed to IR: add them as the translator is converted to IR.
+    // Matching ShShaderSpec
+    #[derive(Copy, Clone)]
+    #[repr(u32)]
+    enum ShaderSpec {
+        GLES2,
+        WEBGL,
+        GLES3,
+        WEBGL2,
+        GLES3_1,
+        GLES3_2,
+    }
 
     // Matching ShShaderOutput
     #[derive(Copy, Clone)]
@@ -26,7 +35,6 @@ mod ffi {
         Glsl430Core,
         Glsl440Core,
         Glsl450Core,
-        Hlsl3,
         Hlsl41,
         Spirv,
         Msl,
@@ -91,7 +99,6 @@ mod ffi {
         OES_texture_storage_multisample_2d_array: bool,
         OVR_multiview: bool,
         OVR_multiview2: bool,
-        WEBGL_video_texture: bool,
     }
 
     // Limits corresponding to ShBuiltInResources
@@ -152,6 +159,8 @@ mod ffi {
     struct CompileOptions {
         // Input shader and device properties:
 
+        // The API version in which the shader is being compiled
+        shader_spec: ShaderSpec,
         // The version of the input version
         shader_version: i32,
         // Extensions that were enabled, mostly useful for the GLSL/ESSL output to replicate them.
@@ -207,6 +216,12 @@ mod ffi {
         scalarize_vec_and_mat_constructor_args: bool,
         // Clamp non-constant indices to the bounds of the entity being indexed for robustness.
         clamp_indirect_indices: bool,
+        // Whether ESSL300 fragment outputs should be expanded to vec4s.
+        expand_fragment_outputs_to_vec4: bool,
+        // Generate support code for emulating transform feedback in Vulkan transform feedback.
+        add_vulkan_xfb_emulation_support_code: bool,
+        // Add texelFetchOffset offsets to coordinates before fetching.
+        rewrite_texel_fetch_offset: bool,
 
         // Whether the ANGLE_pixel_local_storage extension has been used and there are PLS uniforms
         // to rewrite.
@@ -252,12 +267,12 @@ mod ffi {
     struct ShaderVariable {
         gl_type: u32,
         gl_precision: u32,
-        name: String,
-        mapped_name: String,
+        name: Vec<u8>,
+        mapped_name: Vec<u8>,
 
         // Used by varyings of struct type, or I/O blocks.
-        struct_or_block_name: String,
-        mapped_struct_or_block_name: String,
+        struct_or_block_name: Vec<u8>,
+        mapped_struct_or_block_name: Vec<u8>,
         fields: Vec<ShaderVariable>,
 
         // Outermost array size is stored at the end of the vector.
@@ -307,9 +322,9 @@ mod ffi {
 
     // Corresponding to sh::InterfaceBlock
     struct InterfaceBlock {
-        name: String,
-        mapped_name: String,
-        instance_name: String,
+        name: Vec<u8>,
+        mapped_name: Vec<u8>,
+        instance_name: Vec<u8>,
 
         fields: Vec<ShaderVariable>,
 
@@ -321,6 +336,9 @@ mod ffi {
         block_layout: BlockLayout,
         binding: i32,
 
+        // UBOs and SSBOs, used for linking only:
+        is_row_major: bool,
+
         // SSBOs:
         readonly: bool,
 
@@ -329,9 +347,12 @@ mod ffi {
     }
 
     struct Output {
-        // Note: For now, generate always results in an AST. Eventually either text or binary
-        // should be returned.
+        // CXX does not support Rust enums with data payloads (tagged unions) across the FFI
+        // boundary, so AST and text outputs are represented as separate fields. When generating
+        // text source directly from IR (e.g. WGSL), `ast` is null and `output_source` is
+        // populated; otherwise `ast` is non-null and `output_source` is empty.
         ast: *mut TIntermBlock,
+        output_source: String,
 
         // Reflection info
         inputs: Vec<ShaderVariable>,
@@ -342,7 +363,7 @@ mod ffi {
         storage_blocks: Vec<InterfaceBlock>,
     }
 
-    extern "C++" {
+    unsafe extern "C++" {
         include!("compiler/translator/ir/src/output/legacy.h");
 
         #[namespace = "sh"]
@@ -361,11 +382,13 @@ mod ffi {
         type IR = crate::ir::IR;
 
         include!("compiler/translator/ir/src/pool_alloc.h");
-        unsafe fn initialize_global_pool_index();
-        unsafe fn free_global_pool_index();
+        fn initialize_global_pool_index();
+        fn free_global_pool_index();
+        // SAFETY: Pointer must be obtained from C++ and passed back unmodified.
         unsafe fn set_global_pool_allocator(allocator: *mut PoolAllocator);
     }
     extern "Rust" {
+        // SAFETY: Pointers must be obtained from C++ and passed back unmodified.
         unsafe fn generate_ast(
             mut ir: Box<IR>,
             compiler: *mut TCompiler,
@@ -387,29 +410,27 @@ pub use ffi::OutputLanguage;
 pub use ffi::PixelLocalStorageImpl;
 pub use ffi::PixelLocalStorageOptions;
 pub use ffi::PixelLocalStorageSync;
+pub use ffi::ShaderSpec;
 pub use ffi::ShaderVariable;
 
 unsafe fn generate_ast(
-    mut ir: Box<IR>,
+    ir: Box<IR>,
     compiler: *mut ffi::TCompiler,
     allocator: *mut ffi::PoolAllocator,
     options: &Options,
 ) -> ffi::Output {
+    // SAFETY: Pointer is obtained from C++ and passed back to it.
     unsafe { ffi::set_global_pool_allocator(allocator) };
 
-    // Apply transforms shared by multiple generators:
-    common_pre_variable_collection_transforms(&mut ir, options);
-    collect_reflection_info(&mut ir, options);
-    common_post_variable_collection_transforms(&mut ir, options);
-
-    // Generator-specific transformations and codegen.  Note that currently no codegen is actually
-    // implemented from IR, so these would only do transformations and the common IR->AST generator
-    // is used for all.
+    // Generator-specific transformations and codegen. WGSL generates source code directly from IR,
+    // while other backends currently run IR transformations and use the common IR->AST generator.
     match options.output {
-        OutputLanguage::Null => output::null::generate(&mut ir, options),
+        OutputLanguage::Null => generate_null(ir, compiler, options),
         OutputLanguage::Essl => {
             #[cfg(angle_enable_essl)]
-            output::essl::generate(&mut ir, options);
+            {
+                generate_essl(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_essl))]
             panic!("Internal error: ESSL generator is not built");
         }
@@ -422,37 +443,115 @@ unsafe fn generate_ast(
         | OutputLanguage::Glsl440Core
         | OutputLanguage::Glsl450Core => {
             #[cfg(angle_enable_glsl)]
-            output::glsl::generate(&mut ir, options);
+            {
+                generate_glsl(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_glsl))]
             panic!("Internal error: GLSL generator is not built");
         }
-        OutputLanguage::Hlsl3 | OutputLanguage::Hlsl41 => {
+        OutputLanguage::Hlsl41 => {
             #[cfg(angle_enable_hlsl)]
-            output::hlsl::generate(&mut ir, options);
+            {
+                generate_hlsl(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_hlsl))]
             panic!("Internal error: HLSL generator is not built");
         }
         OutputLanguage::Spirv => {
             #[cfg(angle_enable_spirv)]
-            output::spirv::generate(&mut ir, options);
+            {
+                generate_spirv(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_spirv))]
             panic!("Internal error: SPIR-V generator is not built");
         }
         OutputLanguage::Msl => {
             #[cfg(angle_enable_msl)]
-            output::msl::generate(&mut ir, options);
+            {
+                generate_msl(ir, compiler, options)
+            }
             #[cfg(not(angle_enable_msl))]
             panic!("Internal error: MSL generator is not built");
         }
         OutputLanguage::Wgsl => {
             #[cfg(angle_enable_wgsl)]
-            output::wgsl::generate(&mut ir, options);
+            {
+                generate_wgsl(ir, options)
+            }
             #[cfg(not(angle_enable_wgsl))]
             panic!("Internal error: WGSL generator is not built");
         }
         _ => panic!("Internal error: Invalid generator"),
-    };
+    }
+}
 
+fn generate_null(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::null::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_essl)]
+fn generate_essl(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::essl::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_glsl)]
+fn generate_glsl(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::glsl::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_hlsl)]
+fn generate_hlsl(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::hlsl::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_spirv)]
+fn generate_spirv(
+    mut ir: Box<IR>,
+    compiler: *mut ffi::TCompiler,
+    options: &Options,
+) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::spirv::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_msl)]
+fn generate_msl(mut ir: Box<IR>, compiler: *mut ffi::TCompiler, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::msl::generate(&mut ir, options);
+    generate_legacy_ast(ir, compiler, options)
+}
+
+#[cfg(angle_enable_wgsl)]
+fn generate_wgsl(mut ir: Box<IR>, options: &Options) -> ffi::Output {
+    pre_codegen_transforms(&mut ir, options);
+    output::wgsl::generate(&mut ir, options);
+
+    let mut wgsl_gen = output::wgsl::Generator::new();
+    let (output_source, reflection_info) = generate_from_ast_target(ir, options, &mut wgsl_gen);
+    build_output(reflection_info, std::ptr::null_mut(), output_source)
+}
+
+fn pre_codegen_transforms(ir: &mut IR, options: &Options) {
+    // Apply transforms shared by multiple generators:
+    common_pre_variable_collection_transforms(ir, options);
+    collect_reflection_info(ir, options);
+    common_post_variable_collection_transforms(ir, options);
+}
+
+fn generate_from_ast_target<T: ast::Target>(
+    mut ir: Box<IR>,
+    options: &Options,
+    target: &mut T,
+) -> (T::BlockResult, reflection::Info) {
     // Run dead-code elimination again before generating output, so that any stray instructions the
     // transformations might have left around are removed.
     transform::run!(dead_code_eliminate, &mut ir);
@@ -466,12 +565,28 @@ unsafe fn generate_ast(
     };
     let uncached_registers_with_side_effect = transform::run!(astify, &mut ir, &astify_options);
 
-    let mut ast_gen = output::legacy::Generator::new(compiler, options);
     let mut generator = ast::Generator::new(*ir, uncached_registers_with_side_effect);
-    let ast = generator.generate(&mut ast_gen);
+    (generator.generate(target), reflection_info)
+}
 
+fn generate_legacy_ast(
+    ir: Box<IR>,
+    compiler: *mut ffi::TCompiler,
+    options: &Options,
+) -> ffi::Output {
+    let mut ast_gen = output::legacy::Generator::new(compiler, options);
+    let (ast, reflection_info) = generate_from_ast_target(ir, options, &mut ast_gen);
+    build_output(reflection_info, ast, String::new())
+}
+
+fn build_output(
+    reflection_info: reflection::Info,
+    ast: *mut ffi::TIntermBlock,
+    output_source: String,
+) -> ffi::Output {
     ffi::Output {
         ast,
+        output_source,
         inputs: reflection_info.inputs,
         outputs: reflection_info.outputs,
         uniforms: reflection_info.uniforms,
@@ -507,6 +622,7 @@ fn common_pre_variable_collection_transforms(ir: &mut IR, options: &Options) {
             atomic_counter: false,
             array_of_array_of_sampler_or_image: false,
             pixel_local_storage: true,
+            sampler: false,
         };
         transform::run!(monomorphize_unsupported_functions, ir, &transform_options);
 
@@ -550,6 +666,9 @@ fn common_pre_variable_collection_transforms(ir: &mut IR, options: &Options) {
         && options.extensions.EXT_draw_buffers
         && options.limits.max_draw_buffers > 1
     {
+        // In WebGL2, gl_FragData has only one element.  But in WebGL2, EXT_draw_buffers is not a
+        // supported extension.
+        debug_assert!(options.shader_spec != ShaderSpec::WEBGL2);
         let transform_options = transform::broadcast_fragcolor::Options {
             max_draw_buffers: options.limits.max_draw_buffers,
             max_dual_source_draw_buffers: options.limits.max_dual_source_draw_buffers,
@@ -569,6 +688,7 @@ fn collect_reflection_info(ir: &mut IR, options: &Options) {
     // variables can be detected as inactive.  However, reflection info for inactive variables must
     // also be collected, so the transformation reports the set of active interface variables
     // without removing inactive ones.
+    ir.meta.cache_built_in_static_use_before_dce();
     let active_interface_variables = transform::run!(dead_code_eliminate, ir);
 
     {
@@ -587,24 +707,31 @@ fn collect_reflection_info(ir: &mut IR, options: &Options) {
     // varying, but the FS reading from it, which is not allowed.  That's why inactive shader
     // outputs are not removed.  Inactive fragment shader outputs can be removed though.
     //
-    // For now, inactive built-ins are also retained.
-    if options.remove_inactive_interface_variables {
-        let retain_inactive_outputs = options.retain_inactive_fragment_outputs
-            || ir.meta.get_shader_type() != ShaderType::Fragment;
+    let shader_type = ir.meta.get_shader_type();
+    let retain_inactive_outputs = !options.remove_inactive_interface_variables
+        || options.retain_inactive_fragment_outputs
+        || shader_type != ShaderType::Fragment;
 
-        ir.meta.prune_global_variables(|variable_id, variable| {
-            // Keep the variable if:
-            //
-            // * Not an interface variable, or
-            // * Is active, or
-            // * Is output and should be kept, or
-            // * Is built-in
-            !variable.is_interface_variable()
-                || active_interface_variables.contains(&variable_id)
-                || (retain_inactive_outputs && variable.decorations.has(Decoration::Output))
-                || variable.is_built_in()
-        });
-    }
+    ir.meta.prune_global_variables(|variable_id, variable| {
+        // Keep the variable if:
+        //
+        // * Not an interface variable, or
+        // * Is active, or
+        // * Is output and should be kept, or
+        // * Is not built-in and options.remove_inactive_interface_variables is not set.
+        //   * Inactive built-ins are always removed.
+        //   * gl_Position is exceptionally retained so it can be zero-initialized.
+        //   * gl_ClipDistance and gl_CullDistance are retained, as various AST transformations
+        //     don't expect them to be pruned.
+        !variable.is_interface_variable()
+            || active_interface_variables.contains(&variable_id)
+            || (retain_inactive_outputs && variable.decorations.has(Decoration::Output))
+            || (!options.remove_inactive_interface_variables && !variable.is_built_in())
+            || matches!(
+                variable.built_in,
+                Some(BuiltIn::Position) | Some(BuiltIn::ClipDistance) | Some(BuiltIn::CullDistance)
+            )
+    });
 }
 
 fn common_post_variable_collection_transforms(ir: &mut IR, options: &Options) {
@@ -639,14 +766,20 @@ fn common_post_variable_collection_transforms(ir: &mut IR, options: &Options) {
     if options.clamp_indirect_indices {
         let transform_options = transform::localized_workarounds::Options {
             clamp_indirect_indices: options.clamp_indirect_indices,
+            max_dual_source_draw_buffers: options.limits.max_dual_source_draw_buffers,
         };
         transform::run!(localized_workarounds, ir, &transform_options);
+    }
+
+    if options.expand_fragment_outputs_to_vec4 && options.shader_version >= 300 {
+        debug_assert!(ir.meta.get_shader_type() == ShaderType::Fragment);
+        transform::run!(expand_fragment_outputs_to_vec4, ir);
     }
 }
 
 fn initialize_global_pool_index_workaround() {
-    unsafe { ffi::initialize_global_pool_index() };
+    ffi::initialize_global_pool_index();
 }
 fn free_global_pool_index_workaround() {
-    unsafe { ffi::free_global_pool_index() };
+    ffi::free_global_pool_index();
 }

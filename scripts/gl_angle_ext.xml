@@ -68,6 +68,11 @@
             <enum name="GL_NAND_ANGLE"/>
             <enum name="GL_SET_ANGLE"/>
         </group>
+        <group name="MemoryTrimLevel">
+            <enum name="GL_MEMORY_TRIM_LOW_ANGLE"/>
+            <enum name="GL_MEMORY_TRIM_MEDIUM_ANGLE"/>
+            <enum name="GL_MEMORY_TRIM_HIGH_ANGLE"/>
+        </group>
     </groups>
 
     <!-- SECTION: GL command definitions. -->
@@ -77,10 +82,6 @@
             <param><ptype>GLuint</ptype> <name>program</name></param>
             <param><ptype>GLint</ptype> <name>location</name></param>
             <param>const <ptype>GLchar</ptype> *<name>name</name></param>
-        </command>
-        <command>
-            <proto>void <name>glCoverageModulationCHROMIUM</name></proto>
-            <param><ptype>GLenum</ptype> <name>components</name></param>
         </command>
         <command>
             <proto>void <name>glMatrixLoadfCHROMIUM</name></proto>
@@ -575,8 +576,19 @@
             <param><ptype>GLboolean</ptype> <name>fixedsamplelocations</name></param>
             <alias name="glTexStorage2DMultisample"/>
         </command>
-       <command>
-       <proto>void <name>glGetTexLevelParameterivANGLE</name></proto>
+        <command>
+            <proto>void <name>glTexStorage3DMultisampleANGLE</name></proto>
+            <param><ptype>GLenum</ptype> <name>target</name></param>
+            <param><ptype>GLsizei</ptype> <name>samples</name></param>
+            <param><ptype>GLenum</ptype> <name>internalformat</name></param>
+            <param><ptype>GLsizei</ptype> <name>width</name></param>
+            <param><ptype>GLsizei</ptype> <name>height</name></param>
+            <param><ptype>GLsizei</ptype> <name>depth</name></param>
+            <param><ptype>GLboolean</ptype> <name>fixedsamplelocations</name></param>
+            <alias name="glTexStorage3DMultisample"/>
+        </command>
+        <command>
+            <proto>void <name>glGetTexLevelParameterivANGLE</name></proto>
             <param group="TextureTarget"><ptype>GLenum</ptype> <name>target</name></param>
             <param group="CheckedInt32"><ptype>GLint</ptype> <name>level</name></param>
             <param group="TextureImageParameterName"><ptype>GLenum</ptype> <name>pname</name></param>
@@ -692,21 +704,6 @@
             <proto>void <name>glLoseContextCHROMIUM</name></proto>
             <param group="GraphicsResetStatus"><ptype>GLenum</ptype> <name>current</name></param>
             <param group="GraphicsResetStatus"><ptype>GLenum</ptype> <name>other</name></param>
-        </command>
-        <command>
-            <proto>void <name>glTexImage2DExternalANGLE</name></proto>
-            <param group="TextureTarget"><ptype>GLenum</ptype> <name>target</name></param>
-            <param group="CheckedInt32"><ptype>GLint</ptype> <name>level</name></param>
-            <param group="InternalFormat"><ptype>GLint</ptype> <name>internalformat</name></param>
-            <param><ptype>GLsizei</ptype> <name>width</name></param>
-            <param><ptype>GLsizei</ptype> <name>height</name></param>
-            <param group="CheckedInt32"><ptype>GLint</ptype> <name>border</name></param>
-            <param group="PixelFormat"><ptype>GLenum</ptype> <name>format</name></param>
-            <param group="PixelType"><ptype>GLenum</ptype> <name>type</name></param>
-        </command>
-        <command>
-            <proto>void <name>glInvalidateTextureANGLE</name></proto>
-            <param group="TextureTarget"><ptype>GLenum</ptype> <name>target</name></param>
         </command>
         <command>
             <proto>void <name>glGetTexImageANGLE</name></proto>
@@ -898,6 +895,10 @@
             <param len="1">void **<name>params</name></param>
             <alias name="glGetPointerv"/>
         </command>
+        <command>
+            <proto>void <name>glTrimMemoryANGLE</name></proto>
+            <param group="MemoryTrimLevel"><ptype>GLenum</ptype> <name>trimLevel</name></param>
+        </command>
     </commands>
 
     <!-- SECTION: ANGLE extension interface definitions -->
@@ -905,11 +906,6 @@
         <extension name="GL_CHROMIUM_bind_uniform_location" supported='gles2'>
             <require>
                 <command name="glBindUniformLocationCHROMIUM"/>
-            </require>
-        </extension>
-        <extension name="GL_CHROMIUM_framebuffer_mixed_samples" supported='gles2'>
-            <require>
-                <command name="glCoverageModulationCHROMIUM"/>
             </require>
         </extension>
         <extension name="GL_CHROMIUM_copy_texture" supported='gles2'>
@@ -1002,9 +998,11 @@
         <extension name="GL_ANGLE_texture_multisample" supported='gles2'>
             <require>
                 <command name="glTexStorage2DMultisampleANGLE"/>
+                <command name="glTexStorage3DMultisampleANGLE"/>
                 <command name="glGetMultisamplefvANGLE"/>
                 <command name="glSampleMaskiANGLE"/>
                 <enum name="GL_TEXTURE_2D_MULTISAMPLE_ANGLE"/>
+                <enum name="GL_TEXTURE_2D_MULTISAMPLE_ARRAY_ANGLE"/>
                 <enum name="GL_SAMPLE_POSITION_ANGLE"/>
                 <enum name="GL_SAMPLE_MASK_ANGLE"/>
                 <enum name="GL_SAMPLE_MASK_VALUE_ANGLE"/>
@@ -1013,9 +1011,13 @@
                 <enum name="GL_MAX_DEPTH_TEXTURE_SAMPLES_ANGLE"/>
                 <enum name="GL_MAX_INTEGER_SAMPLES_ANGLE"/>
                 <enum name="GL_TEXTURE_BINDING_2D_MULTISAMPLE_ANGLE"/>
+                <enum name="GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY_ANGLE"/>
                 <enum name="GL_SAMPLER_2D_MULTISAMPLE_ANGLE"/>
                 <enum name="GL_INT_SAMPLER_2D_MULTISAMPLE_ANGLE"/>
                 <enum name="GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ANGLE"/>
+                <enum name="GL_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE"/>
+                <enum name="GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE"/>
+                <enum name="GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE"/>
             </require>
         </extension>
         <extension name="GL_ANGLE_multi_draw" supported='gles2'>
@@ -1083,12 +1085,6 @@
                 <enum name="GL_INNOCENT_CONTEXT_RESET"/>
                 <enum name="GL_UNKNOWN_CONTEXT_RESET"/>
                 <command name="glLoseContextCHROMIUM"/>
-            </require>
-        </extension>
-        <extension name="GL_ANGLE_texture_external_update" supported='gl|gles2'>
-            <require>
-                <command name="glTexImage2DExternalANGLE"/>
-                <command name="glInvalidateTextureANGLE"/>
             </require>
         </extension>
         <extension name ="GL_ANGLE_get_image" supported='gles2'>
@@ -1234,21 +1230,6 @@
         </extension>
         <!-- NOTE: GL_ANGLE_texture_compression_dxt3 is defined in the upstream Khronos gl.xml and should not be defined here. -->
         <!-- NOTE: GL_ANGLE_texture_compression_dxt5 is defined in the upstream Khronos gl.xml and should not be defined here. -->
-        <extension name="GL_ANGLE_lossy_etc_decode" supported='gles2'>
-            <require>
-                <enum name="GL_ETC1_RGB8_LOSSY_DECODE_ANGLE"/>
-                <enum name="GL_COMPRESSED_R11_LOSSY_DECODE_EAC_ANGLE"/>
-                <enum name="GL_COMPRESSED_SIGNED_R11_LOSSY_DECODE_EAC_ANGLE"/>
-                <enum name="GL_COMPRESSED_RG11_LOSSY_DECODE_EAC_ANGLE"/>
-                <enum name="GL_COMPRESSED_SIGNED_RG11_LOSSY_DECODE_EAC_ANGLE"/>
-                <enum name="GL_COMPRESSED_RGB8_LOSSY_DECODE_ETC2_ANGLE"/>
-                <enum name="GL_COMPRESSED_SRGB8_LOSSY_DECODE_ETC2_ANGLE"/>
-                <enum name="GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_LOSSY_DECODE_ETC2_ANGLE"/>
-                <enum name="GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_LOSSY_DECODE_ETC2_ANGLE"/>
-                <enum name="GL_COMPRESSED_RGBA8_LOSSY_DECODE_ETC2_EAC_ANGLE"/>
-                <enum name="GL_COMPRESSED_SRGB8_ALPHA8_LOSSY_DECODE_ETC2_EAC_ANGLE"/>
-            </require>
-        </extension>
         <extension name="GL_ANGLE_yuv_internal_format" supported='gles2'>
             <require>
                 <enum name="GL_G8_B8R8_2PLANE_420_UNORM_ANGLE"/>
@@ -1307,6 +1288,14 @@
                 <command name="glGetPointervANGLE"/>
             </require>
         </extension>
+        <extension name="GL_ANGLE_trim_memory" supported="gles2">
+            <require>
+                <command name="glTrimMemoryANGLE"/>
+                <enum name="GL_MEMORY_TRIM_LOW_ANGLE"/>
+                <enum name="GL_MEMORY_TRIM_MEDIUM_ANGLE"/>
+                <enum name="GL_MEMORY_TRIM_HIGH_ANGLE"/>
+            </require>
+        </extension>
     </extensions>
 
     <!-- SECTION: GL enumerant (token) definitions. -->
@@ -1352,17 +1341,6 @@
     <enums namespace="GL" vendor="ANGLE">
         <enum value="0x83F0" name="GL_COMPRESSED_RGB_S3TC_DXT1_ANGLE" group="InternalFormat,SizedInternalFormat"/>
         <enum value="0x83F1" name="GL_COMPRESSED_RGBA_S3TC_DXT1_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9690" name="GL_ETC1_RGB8_LOSSY_DECODE_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9691" name="GL_COMPRESSED_R11_LOSSY_DECODE_EAC_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9692" name="GL_COMPRESSED_SIGNED_R11_LOSSY_DECODE_EAC_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9693" name="GL_COMPRESSED_RG11_LOSSY_DECODE_EAC_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9694" name="GL_COMPRESSED_SIGNED_RG11_LOSSY_DECODE_EAC_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9695" name="GL_COMPRESSED_RGB8_LOSSY_DECODE_ETC2_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9696" name="GL_COMPRESSED_SRGB8_LOSSY_DECODE_ETC2_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9697" name="GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_LOSSY_DECODE_ETC2_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9698" name="GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_LOSSY_DECODE_ETC2_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x9699" name="GL_COMPRESSED_RGBA8_LOSSY_DECODE_ETC2_EAC_ANGLE" group="InternalFormat,SizedInternalFormat"/>
-        <enum value="0x969A" name="GL_COMPRESSED_SRGB8_ALPHA8_LOSSY_DECODE_ETC2_EAC_ANGLE" group="InternalFormat,SizedInternalFormat"/>
         <enum value="0x96B1" name="GL_G8_B8R8_2PLANE_420_UNORM_ANGLE"/>
         <enum value="0x96B2" name="GL_G8_B8_R8_3PLANE_420_UNORM_ANGLE"/>
         <enum value="0x96B3" name="GL_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16_ANGLE"/>
@@ -1400,6 +1378,7 @@
 
     <enums>
         <enum value="0x9100" name="GL_TEXTURE_2D_MULTISAMPLE_ANGLE"/>
+        <enum value="0x9102" name="GL_TEXTURE_2D_MULTISAMPLE_ARRAY_ANGLE"/>
         <enum value="0x8E50" name="GL_SAMPLE_POSITION_ANGLE"/>
         <enum value="0x8E51" name="GL_SAMPLE_MASK_ANGLE"/>
         <enum value="0x8E52" name="GL_SAMPLE_MASK_VALUE_ANGLE"/>
@@ -1408,9 +1387,13 @@
         <enum value="0x910F" name="GL_MAX_DEPTH_TEXTURE_SAMPLES_ANGLE"/>
         <enum value="0x9110" name="GL_MAX_INTEGER_SAMPLES_ANGLE"/>
         <enum value="0x9104" name="GL_TEXTURE_BINDING_2D_MULTISAMPLE_ANGLE"/>
+        <enum value="0x9105" name="GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY_ANGLE"/>
         <enum value="0x9108" name="GL_SAMPLER_2D_MULTISAMPLE_ANGLE"/>
         <enum value="0x9109" name="GL_INT_SAMPLER_2D_MULTISAMPLE_ANGLE"/>
         <enum value="0x910A" name="GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ANGLE"/>
+        <enum value="0x910B" name="GL_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE"/>
+        <enum value="0x910C" name="GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE"/>
+        <enum value="0x910D" name="GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE"/>
     </enums>
 
     <enums namespace="GL" vendor="ANGLE">
@@ -1513,5 +1496,11 @@
         <enum value="0x96BF" name="GL_BLOB_CACHE_GET_FUNCTION_ANGLE"/>
         <enum value="0x96EF" name="GL_BLOB_CACHE_SET_FUNCTION_ANGLE"/>
         <enum value="0x972D" name="GL_BLOB_CACHE_USER_PARAM_ANGLE"/>
+    </enums>
+
+    <enums namespace="GL" vendor="ANGLE">
+        <enum value="0x0960" name="GL_MEMORY_TRIM_LOW_ANGLE" group="MemoryTrimLevel"/>
+        <enum value="0x0961" name="GL_MEMORY_TRIM_MEDIUM_ANGLE" group="MemoryTrimLevel"/>
+        <enum value="0x0962" name="GL_MEMORY_TRIM_HIGH_ANGLE" group="MemoryTrimLevel"/>
     </enums>
 </registry>

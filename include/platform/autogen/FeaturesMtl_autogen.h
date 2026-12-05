@@ -92,9 +92,9 @@ struct FeaturesMtl : FeatureSetBase
         &members,
     };
 
-    FeatureInfo allowSamplerCompareGradient = {
-        "allowSamplerCompareGradient",
-        FeatureCategory::MetalFeatures,
+    FeatureInfo emulateSamplerCompareGradient = {
+        "emulateSamplerCompareGradient",
+        FeatureCategory::MetalWorkarounds,
         &members,
     };
 
@@ -160,6 +160,12 @@ struct FeaturesMtl : FeatureSetBase
 
     FeatureInfo writeHelperSampleMask = {
         "writeHelperSampleMask",
+        FeatureCategory::MetalWorkarounds,
+        &members,
+    };
+
+    FeatureInfo useBarycentricCoordinatesForHelperInvocations = {
+        "useBarycentricCoordinatesForHelperInvocations",
         FeatureCategory::MetalWorkarounds,
         &members,
     };
@@ -284,12 +290,6 @@ struct FeaturesMtl : FeatureSetBase
         &members,
     };
 
-    FeatureInfo generateShareableShaders = {
-        "generateShareableShaders",
-        FeatureCategory::MetalFeatures,
-        &members,
-    };
-
     FeatureInfo disableMetalOnNvidia = {
         "disableMetalOnNvidia",
         FeatureCategory::MetalFeatures,
@@ -326,15 +326,39 @@ struct FeaturesMtl : FeatureSetBase
         &members,
     };
 
-    FeatureInfo injectAsmStatementIntoLoopBodies = {
-        "injectAsmStatementIntoLoopBodies",
+    FeatureInfo allocateNonZeroTextures = {
+        "allocateNonZeroTextures",
         FeatureCategory::MetalFeatures,
         &members,
     };
 
-    FeatureInfo ensureLoopForwardProgress = {
-        "ensureLoopForwardProgress",
+    FeatureInfo limitMaxVisibilityQueryOffset = {
+        "limitMaxVisibilityQueryOffset",
         FeatureCategory::MetalFeatures,
+        &members,
+    };
+
+    FeatureInfo purgeableBufferPool = {
+        "purgeableBufferPool",
+        FeatureCategory::MetalFeatures,
+        &members,
+    };
+
+    FeatureInfo useTempCopyForDepthStencilBlit = {
+        "useTempCopyForDepthStencilBlit",
+        FeatureCategory::MetalWorkarounds,
+        &members,
+    };
+
+    FeatureInfo obscureIndirectIndices = {
+        "obscureIndirectIndices",
+        FeatureCategory::MetalWorkarounds,
+        &members,
+    };
+
+    FeatureInfo obscureIndirectIndicesWithExtractBits = {
+        "obscureIndirectIndicesWithExtractBits",
+        FeatureCategory::MetalWorkarounds,
         &members,
     };
 

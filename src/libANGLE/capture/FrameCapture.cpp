@@ -21,6 +21,7 @@
 
 #include "common/aligned_memory.h"
 #include "common/angle_version_info.h"
+#include "common/base/anglebase/no_destructor.h"
 #include "common/frame_capture_utils.h"
 #include "common/gl_enum_utils.h"
 #include "common/mathutil.h"
@@ -66,6 +67,31 @@
 
 namespace angle
 {
+// Thread specific record suspension flag to prevent re-recording cmds from the fixture
+static thread_local bool g_skipCapture = false;
+
+// Check if we've found a fixture injection marker and set the skip flag
+// so that neither suppression markers or marked calls are recorded
+static bool MaybeSkipCapture(const CallCapture &call)
+{
+    if (call.entryPoint != EntryPoint::GLDebugMessageInsert &&
+        call.entryPoint != EntryPoint::GLDebugMessageInsertKHR)
+    {
+        return false;
+    }
+    const GLuint markerId = call.params.getParam("id", ParamType::TGLuint, 2).value.GLuintVal;
+    if (markerId == kFixtureInjectedCommandsBeginId)
+    {
+        g_skipCapture = true;
+        return true;
+    }
+    if (markerId == kFixtureInjectedCommandsEndId)
+    {
+        g_skipCapture = false;
+        return true;
+    }
+    return false;
+}
 
 struct FramebufferCaptureFuncs
 {
@@ -542,7 +568,10 @@ void MaybeMergeClientAttributes(const gl::VertexArray *vao,
         const gl::VertexBinding &binding  = vao->getVertexBinding(attrib.bindingIndex);
 
         const void *clientSideAddress = clientVertexArrayData[attribIndex];
-        ASSERT(clientSideAddress != nullptr);
+        if (clientSideAddress == nullptr)
+        {
+            continue;
+        }
 
         size_t bytesToCapture = attrib.format->pixelBytes;
         if (shouldCaptureClientArrayData)
@@ -614,10 +643,9 @@ void MaybeMergeClientAttributes(const gl::VertexArray *vao,
         size_t mergedIndex = mergedIndexMapOut[attribIndex];
         size_t offset      = addrOffset[attribIndex];
 
-        for (auto vaIndex = clientVACallIndices.rbegin(); vaIndex != clientVACallIndices.rend();
-             vaIndex++)
+        for (size_t callIndex : Reversed(clientVACallIndices))
         {
-            CallCapture &framecall = frameCalls->at(*vaIndex);
+            CallCapture &framecall = frameCalls->at(callIndex);
             ASSERT(framecall.params.hasClientArrayData());
 
             // The client pointer index is originally set to the attribute index. It should now be
@@ -635,6 +663,107 @@ void MaybeMergeClientAttributes(const gl::VertexArray *vao,
     }
 }
 
+void TrackResetCallStateChanges(const CallCapture &call, StateResetHelper &stateResetHelper)
+{
+    switch (call.entryPoint)
+    {
+        case EntryPoint::GLActiveTexture:
+        {
+            GLenum texture = call.params.getParam("texture", ParamType::TGLenum, 0).value.GLenumVal;
+            stateResetHelper.setCurrentResetActiveTexture(texture - GL_TEXTURE0);
+            break;
+        }
+        case EntryPoint::GLBindTexture:
+        {
+            gl::TextureType target =
+                call.params.getParam("targetPacked", ParamType::TTextureType, 0)
+                    .value.TextureTypeVal;
+            stateResetHelper.setTextureBindingDirty(stateResetHelper.getCurrentResetActiveTexture(),
+                                                    target);
+            break;
+        }
+        case EntryPoint::GLBindBuffer:
+        {
+            gl::BufferBinding target =
+                call.params.getParam("targetPacked", ParamType::TBufferBinding, 0)
+                    .value.BufferBindingVal;
+            stateResetHelper.setBufferBindingDirty(target);
+            break;
+        }
+        case EntryPoint::GLBindFramebuffer:
+        case EntryPoint::GLBindFramebufferOES:
+            stateResetHelper.setEntryPointDirty(EntryPoint::GLBindFramebuffer);
+            break;
+        case EntryPoint::GLUseProgram:
+            stateResetHelper.setEntryPointDirty(EntryPoint::GLUseProgram);
+            break;
+        case EntryPoint::GLBindVertexArray:
+        case EntryPoint::GLBindVertexArrayOES:
+            stateResetHelper.setEntryPointDirty(EntryPoint::GLBindVertexArray);
+            break;
+        default:
+            break;
+    }
+}
+
+bool HasDirtyTextureParams(const TextureParamResetPerParamMap &paramCalls)
+{
+    for (const auto &paramIter : paramCalls)
+    {
+        if (paramIter.second.isDirty)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ResetDirtyTextureParams(TextureParamResetPerParamMap &paramCalls,
+                             ReplayWriter &replayWriter,
+                             std::stringstream &out,
+                             std::stringstream &header,
+                             FrameCaptureBinaryData *binaryData,
+                             size_t *maxResourceIDBufferSize,
+                             StateResetHelper &stateResetHelper)
+{
+    for (auto &paramIter : paramCalls)
+    {
+        if (paramIter.second.isDirty)
+        {
+            out << "    ";
+            WriteCppReplayForCall(paramIter.second.call, replayWriter, out, header, binaryData,
+                                  maxResourceIDBufferSize);
+            out << ";\n";
+            TrackResetCallStateChanges(paramIter.second.call, stateResetHelper);
+        }
+    }
+}
+
+void BindTextureForDirtyParamsReset(const TextureParamResetPerParamMap &paramCalls,
+                                    GLuint id,
+                                    const gl::Context *context,
+                                    ReplayWriter &replayWriter,
+                                    std::stringstream &out,
+                                    std::stringstream &header,
+                                    FrameCaptureBinaryData *binaryData,
+                                    size_t *maxResourceIDBufferSize,
+                                    StateResetHelper &stateResetHelper)
+{
+    ASSERT(!paramCalls.empty());
+
+    // Bind to the texture target from the first call
+    gl::TextureType target =
+        paramCalls.begin()
+            ->second.call.params.getParam("targetPacked", ParamType::TTextureType, 0)
+            .value.TextureTypeVal;
+
+    CallCapture bindCall = CaptureBindTexture(context->getState(), true, target, gl::TextureID{id});
+    out << "    ";
+    WriteCppReplayForCall(bindCall, replayWriter, out, header, binaryData, maxResourceIDBufferSize);
+    out << ";\n";
+    TrackResetCallStateChanges(bindCall, stateResetHelper);
+}
+
 // TODO (http://anglebug.com/42263204): Reset more state on frame loop
 void MaybeResetResources(egl::Display *display,
                          gl::ContextID contextID,
@@ -649,6 +778,16 @@ void MaybeResetResources(egl::Display *display,
 {
     // Track the initial output position so we can detect if it has moved
     std::streampos initialOutPos = out.tellp();
+
+    egl::ScopedContextRef contextRef   = display->getContextRef(contextID);
+    gl::Context *context               = contextRef.get();
+    StateResetHelper &stateResetHelper = context->getFrameCapture()->getStateResetHelper();
+    auto emitResetCall                 = [&](CallCapture &call) {
+        out << "    ";
+        WriteCppReplayForCall(call, replayWriter, out, header, binaryData, maxResourceIDBufferSize);
+        out << ";\n";
+        TrackResetCallStateChanges(call, stateResetHelper);
+    };
 
     switch (resourceIDType)
     {
@@ -674,10 +813,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their regen calls
                 for (CallCapture &call : bufferRegenCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
 
@@ -691,20 +827,14 @@ void MaybeResetResources(egl::Display *display,
                     // which violates the spec. See gl::Buffer::bufferDataImpl().
                     for (CallCapture &call : bufferUnmapCalls[id])
                     {
-                        out << "    ";
-                        WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                              maxResourceIDBufferSize);
-                        out << ";\n";
+                        emitResetCall(call);
                     }
                 }
 
                 // Emit their restore calls
                 for (CallCapture &call : bufferRestoreCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
 
                     // Also note that this buffer has been implicitly unmapped by this call
                     resourceTracker->setBufferUnmapped(contextID, id);
@@ -722,10 +852,7 @@ void MaybeResetResources(egl::Display *display,
                     // Emit their map calls
                     for (CallCapture &call : bufferMapCalls[id])
                     {
-                        out << "    ";
-                        WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                              maxResourceIDBufferSize);
-                        out << ";\n";
+                        emitResetCall(call);
                     }
                 }
                 // If the buffer was unmapped at the start, but is mapped now, we need to unmap
@@ -735,10 +862,7 @@ void MaybeResetResources(egl::Display *display,
                     // Emit their unmap calls
                     for (CallCapture &call : bufferUnmapCalls[id])
                     {
-                        out << "    ";
-                        WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                              maxResourceIDBufferSize);
-                        out << ";\n";
+                        emitResetCall(call);
                     }
                 }
             }
@@ -762,10 +886,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their regen calls
                 for (CallCapture &call : framebufferRegenCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
 
@@ -777,10 +898,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their restore calls
                 for (CallCapture &call : framebufferRestoreCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
             break;
@@ -804,10 +922,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their regen calls
                 for (CallCapture &call : renderbufferRegenCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
 
@@ -819,10 +934,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their restore calls
                 for (CallCapture &call : renderbufferRestoreCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
             break;
@@ -879,10 +991,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their regen calls
                 for (CallCapture &call : shaderProgramRegenCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
 
@@ -891,10 +1000,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their restore calls
                 for (CallCapture &call : shaderProgramRestoreCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
 
@@ -919,10 +1025,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their regen calls
                 for (CallCapture &call : textureRegenCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
 
@@ -934,28 +1037,59 @@ void MaybeResetResources(egl::Display *display,
             {
                 // We need to unbind PIXEL_UNPACK_BUFFER before restoring textures
                 // The correct binding will be restored in context state reset
-                gl::Context *context = display->getContext(contextID);
                 if (context->getState().getTargetBuffer(gl::BufferBinding::PixelUnpack))
                 {
                     out << "    // Clearing PIXEL_UNPACK_BUFFER binding for texture restore\n";
-                    out << "    ";
-                    WriteCppReplayForCall(CaptureBindBuffer(context->getState(), true,
-                                                            gl::BufferBinding::PixelUnpack, {0}),
-                                          replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    CallCapture clearPixelUnpack = CaptureBindBuffer(
+                        context->getState(), true, gl::BufferBinding::PixelUnpack, {0});
+                    emitResetCall(clearPixelUnpack);
                 }
             }
 
+            auto &paramResetCalls = resourceTracker->getTextureParameterResetCalls();
             for (GLuint id : texturesToRestore)
             {
-                // Emit their restore calls
+                // Emit the restore calls of the updated texture
                 for (CallCapture &call : textureRestoreCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
+                }
+
+                // If this texture also has dirty parameter resets, emit them here
+                auto texIter = paramResetCalls.find(id);
+                if (texIter != paramResetCalls.end() && HasDirtyTextureParams(texIter->second))
+                {
+                    ResetDirtyTextureParams(texIter->second, replayWriter, out, header, binaryData,
+                                            maxResourceIDBufferSize, stateResetHelper);
+                }
+            }
+
+            // Emit texture parameter restore calls (for parameter-only updates)
+            if (!paramResetCalls.empty())
+            {
+                for (auto &texIter : paramResetCalls)
+                {
+                    GLuint id = texIter.first;
+                    // Skip if already handled when restoring the texture
+                    if (texturesToRestore.count(id) != 0)
+                    {
+                        continue;
+                    }
+
+                    // Skip if this texture has no dirty parameters
+                    if (!HasDirtyTextureParams(texIter.second))
+                    {
+                        continue;
+                    }
+
+                    // Make sure the corresponding texture target is bound before the reset
+                    BindTextureForDirtyParamsReset(texIter.second, id, context, replayWriter, out,
+                                                   header, binaryData, maxResourceIDBufferSize,
+                                                   stateResetHelper);
+
+                    // Emit dirty parameter resets
+                    ResetDirtyTextureParams(texIter.second, replayWriter, out, header, binaryData,
+                                            maxResourceIDBufferSize, stateResetHelper);
                 }
             }
             break;
@@ -980,10 +1114,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their regen calls
                 for (CallCapture &call : vertexArrayRegenCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
 
@@ -994,10 +1125,7 @@ void MaybeResetResources(egl::Display *display,
                 // Emit their restore calls
                 for (CallCapture &call : vertexArrayRestoreCalls[id])
                 {
-                    out << "    ";
-                    WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                          maxResourceIDBufferSize);
-                    out << ";\n";
+                    emitResetCall(call);
                 }
             }
             break;
@@ -1110,6 +1238,37 @@ void MaybeResetFenceSyncObjects(std::stringstream &out,
     }
 }
 
+// Emit external-texture EGLImage rebinds for any bindings this context changed
+// during capture. Per-context placement ensures each glEGLImageTargetTexture2DOES
+// runs with the originating context current, so the rebind scopes correctly
+void MaybeResetEGLImageBindings(gl::ContextID contextID,
+                                std::stringstream &resetStream,
+                                ResourceTracker *resourceTracker,
+                                bool *anyResourceReset)
+{
+    auto imageBinding = resourceTracker->getExternalImageBindingsToRestore().find(contextID);
+    if (imageBinding != resourceTracker->getExternalImageBindingsToRestore().end() &&
+        !imageBinding->second.empty())
+    {
+        const std::map<GLuint, egl::ImageID> &textureIDToImageTable =
+            resourceTracker->getTextureIDToImageTable();
+        for (GLuint textureID : imageBinding->second)
+        {
+            auto imageBindingMap = textureIDToImageTable.find(textureID);
+            if (imageBindingMap != textureIDToImageTable.end())
+            {
+                resetStream << "    glBindTexture(GL_TEXTURE_EXTERNAL_OES, "
+                               "gTextureMap["
+                            << textureID << "]);\n";
+                resetStream << "    glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, "
+                               "gEGLImageMap2["
+                            << imageBindingMap->second.value << "]);\n";
+                *anyResourceReset = true;
+            }
+        }
+    }
+}
+
 void Capture(std::vector<CallCapture> *setupCalls, CallCapture &&call)
 {
     setupCalls->emplace_back(std::move(call));
@@ -1135,6 +1294,40 @@ void CaptureUpdateCurrentProgram(const CallCapture &call,
     paramBuffer.addValueParam("program", ParamType::TGLuint, programID.value);
 
     callsOut->emplace_back("UpdateCurrentProgramPerContext", std::move(paramBuffer));
+}
+
+// Reset unpack alignment early (before resource regeneration) so that textures are unpacked with
+// the correct alignment during reset replay.
+void EarlyResetUnpackAlignment(ReplayWriter &replayWriter,
+                               std::stringstream &out,
+                               std::stringstream &header,
+                               FrameCaptureBinaryData *binaryData,
+                               const StateResetHelper &stateResetHelper,
+                               size_t *maxResourceIDBufferSize)
+{
+    const CallResetMap &resetCalls = stateResetHelper.getResetCalls();
+    auto pixelStoreiIter           = resetCalls.find(angle::EntryPoint::GLPixelStorei);
+    if (pixelStoreiIter != resetCalls.end())
+    {
+        for (const auto &call : pixelStoreiIter->second)
+        {
+            out << "    ";
+            WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
+                                  maxResourceIDBufferSize);
+            out << ";\n";
+        }
+    }
+}
+
+// Share group contexts are stored in a hash map where order is OS-dependent, so return them
+// ordered by ID to keep the trace output deterministic
+std::vector<gl::Context *> GetOrderedShareGroupContexts(const egl::ShareGroup *shareGroup)
+{
+    std::vector<gl::Context *> contexts;
+    shareGroup->getContexts().forEach([&](gl::Context *context) { contexts.push_back(context); });
+    std::sort(contexts.begin(), contexts.end(),
+              [](const gl::Context *a, const gl::Context *b) { return a->id() < b->id(); });
+    return contexts;
 }
 
 bool ProgramNeedsReset(const gl::Context *context,
@@ -1186,10 +1379,11 @@ void MaybeResetDefaultUniforms(std::stringstream &out,
         if (ProgramNeedsReset(context, resourceTracker, programID))
         {
             // Skip programs marked for reset as they will update their own uniforms
-            return;
+            continue;
         }
 
         // Bind the program to update its uniforms
+        StateResetHelper &stateResetHelper = context->getFrameCapture()->getStateResetHelper();
         std::vector<CallCapture> bindCalls;
         Capture(&bindCalls, CaptureUseProgram(context->getState(), true, programID));
         CaptureUpdateCurrentProgram((&bindCalls)->back(), 0, &bindCalls);
@@ -1199,6 +1393,7 @@ void MaybeResetDefaultUniforms(std::stringstream &out,
             WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
                                   maxResourceIDBufferSize);
             out << ";\n";
+            TrackResetCallStateChanges(call, stateResetHelper);
         }
 
         DefaultUniformCallsPerLocationMap &defaultUniformResetCalls =
@@ -1226,16 +1421,12 @@ void MaybeResetDefaultUniforms(std::stringstream &out,
             }
             alreadyReset.insert(baseLocation);
 
-            ASSERT(defaultUniformResetCalls.find(baseLocation) != defaultUniformResetCalls.end());
-            std::vector<CallCapture> &callsPerLocation = defaultUniformResetCalls[baseLocation];
-
-            for (CallCapture &call : callsPerLocation)
-            {
-                out << "    ";
-                WriteCppReplayForCall(call, replayWriter, out, header, binaryData,
-                                      maxResourceIDBufferSize);
-                out << ";\n";
-            }
+            auto callIter = defaultUniformResetCalls.find(baseLocation);
+            ASSERT(callIter != defaultUniformResetCalls.end());
+            out << "    ";
+            WriteCppReplayForCall(callIter->second, replayWriter, out, header, binaryData,
+                                  maxResourceIDBufferSize);
+            out << ";\n";
         }
     }
 }
@@ -1326,33 +1517,30 @@ void MaybeResetContextState(ReplayWriter &replayWriter,
     }
 
     // Restore texture bindings to initial state
-    size_t activeTexture                 = context->getState().getActiveSampler();
+    size_t activeTexture                 = stateResetHelper.getCurrentResetActiveTexture();
     const TextureResetMap &resetBindings = stateResetHelper.getResetTextureBindings();
     for (const auto &textureBinding : stateResetHelper.getDirtyTextureBindings())
     {
         TextureResetMap::const_iterator id = resetBindings.find(textureBinding);
-        if (id != resetBindings.end())
+        const auto &[unit, target]         = textureBinding;
+        gl::TextureID textureID = (id != resetBindings.end()) ? id->second : gl::TextureID{0};
+
+        // Set active texture unit if necessary
+        if (unit != activeTexture)
         {
-            const auto &[unit, target] = textureBinding;
-
-            // Set active texture unit if necessary
-            if (unit != activeTexture)
-            {
-                out << "    ";
-                WriteCppReplayForCall(CaptureActiveTexture(context->getState(), true,
-                                                           GL_TEXTURE0 + static_cast<GLenum>(unit)),
-                                      replayWriter, out, header, binaryData,
-                                      maxResourceIDBufferSize);
-                out << ";\n";
-                activeTexture = unit;
-            }
-
-            // Bind texture for this target
             out << "    ";
-            WriteCppReplayForCall(CaptureBindTexture(context->getState(), true, target, id->second),
+            WriteCppReplayForCall(CaptureActiveTexture(context->getState(), true,
+                                                       GL_TEXTURE0 + static_cast<GLenum>(unit)),
                                   replayWriter, out, header, binaryData, maxResourceIDBufferSize);
             out << ";\n";
+            activeTexture = unit;
         }
+
+        // Bind texture for this target
+        out << "    ";
+        WriteCppReplayForCall(CaptureBindTexture(context->getState(), true, target, textureID),
+                              replayWriter, out, header, binaryData, maxResourceIDBufferSize);
+        out << ";\n";
     }
 
     // Restore active texture unit to initial state if necessary
@@ -1892,7 +2080,6 @@ void CaptureUpdateUniformBlockIndexes(const gl::Program *program,
     {
         ParamBuffer params;
 
-        std::string name;
         params.addValueParam("program", ParamType::TShaderProgramID, program->id());
 
         const std::string fullName = uniformBlocks[index].nameWithArrayIndex();
@@ -2040,7 +2227,9 @@ void MaybeCaptureUpdateResourceIDs(const gl::Context *context,
 bool IsDefaultCurrentValue(const gl::VertexAttribCurrentValueData &currentValue)
 {
     if (currentValue.Type != gl::VertexAttribType::Float)
+    {
         return false;
+    }
 
     return currentValue.Values.FloatValues[0] == 0.0f &&
            currentValue.Values.FloatValues[1] == 0.0f &&
@@ -2080,7 +2269,6 @@ bool IsTextureUpdate(CallCapture &call)
         case EntryPoint::GLCopyTexture3DANGLE:
         case EntryPoint::GLCopyTextureCHROMIUM:
         case EntryPoint::GLTexImage2D:
-        case EntryPoint::GLTexImage2DExternalANGLE:
         case EntryPoint::GLTexImage2DRobustANGLE:
         case EntryPoint::GLTexImage3D:
         case EntryPoint::GLTexImage3DOES:
@@ -2093,6 +2281,29 @@ bool IsTextureUpdate(CallCapture &call)
         case EntryPoint::GLCopyImageSubData:
         case EntryPoint::GLCopyImageSubDataEXT:
         case EntryPoint::GLCopyImageSubDataOES:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsTextureStateUpdate(CallCapture &call)
+{
+    switch (call.entryPoint)
+    {
+        case EntryPoint::GLTexParameteri:
+        case EntryPoint::GLTexParameterf:
+        case EntryPoint::GLTexParameteriv:
+        case EntryPoint::GLTexParameterfv:
+        case EntryPoint::GLTexParameterIiv:
+        case EntryPoint::GLTexParameterIuiv:
+        case EntryPoint::GLTexParameterx:
+        case EntryPoint::GLTexParameterxv:
+        case EntryPoint::GLTexParameterivRobustANGLE:
+        case EntryPoint::GLTexParameterIivEXT:
+        case EntryPoint::GLTexParameterIuivEXT:
+        case EntryPoint::GLTexParameterIivOES:
+        case EntryPoint::GLTexParameterIuivOES:
             return true;
         default:
             return false;
@@ -2371,10 +2582,23 @@ void CaptureFramebufferAttachment(std::vector<CallCapture> *setupCalls,
         }
         else
         {
-            Capture(setupCalls,
-                    framebufferFuncs.framebufferTexture2D(
-                        replayState, true, GL_FRAMEBUFFER, attachment.getBinding(),
-                        index.getTargetOrFirstCubeFace(), {resourceID}, index.getLevelIndex()));
+            if (attachment.isRenderToTexture())
+            {
+                // Capture sample count of textures attached with
+                // glFramebufferTexture2DMultisampleEXT
+                Capture(setupCalls,
+                        CaptureFramebufferTexture2DMultisampleEXT(
+                            replayState, true, GL_FRAMEBUFFER, attachment.getBinding(),
+                            index.getTargetOrFirstCubeFace(), {resourceID}, index.getLevelIndex(),
+                            attachment.getRenderToTextureSamples()));
+            }
+            else
+            {
+                Capture(setupCalls,
+                        framebufferFuncs.framebufferTexture2D(
+                            replayState, true, GL_FRAMEBUFFER, attachment.getBinding(),
+                            index.getTargetOrFirstCubeFace(), {resourceID}, index.getLevelIndex()));
+            }
         }
 
         std::vector<gl::TextureID> textureIDs;
@@ -2399,10 +2623,187 @@ void CaptureFramebufferAttachment(std::vector<CallCapture> *setupCalls,
     }
 }
 
+bool GetActiveDefaultUniform(const gl::ProgramExecutable &executable,
+                             size_t uniformIndex,
+                             gl::UniformLocation *uniformLocOut,
+                             int *uniformCountOut,
+                             const gl::UniformTypeInfo **typeInfoOut)
+{
+    std::string uniformName          = executable.getUniformNameByIndex(uniformIndex);
+    const gl::LinkedUniform &uniform = executable.getUniformByIndex(uniformIndex);
+
+    int uniformCount = 1;
+    if (uniform.isArray())
+    {
+        uniformCount = uniform.getBasicTypeElementCount();
+        uniformName  = gl::StripLastArrayIndex(uniformName);
+    }
+
+    gl::UniformLocation uniformLoc      = executable.getUniformLocation(uniformName);
+    const gl::UniformTypeInfo &typeInfo = gl::GetUniformTypeInfo(uniform.getType());
+
+    // Skip unused uniforms and image uniforms (which cannot be set via glUniform*)
+    if (uniformLoc.value == -1 || typeInfo.isImageType)
+    {
+        return false;
+    }
+
+    *uniformLocOut   = uniformLoc;
+    *uniformCountOut = uniformCount;
+    *typeInfoOut     = &typeInfo;
+    return true;
+}
+
+CallCapture CaptureDefaultUniformCall(const gl::State &replayState,
+                                      const gl::Context *context,
+                                      const gl::ProgramExecutable &executable,
+                                      const gl::UniformTypeInfo &typeInfo,
+                                      gl::UniformLocation uniformLoc,
+                                      int uniformCount)
+{
+    int componentCount          = typeInfo.componentCount;
+    int uniformSize             = uniformCount * componentCount;
+    gl::UniformLocation readLoc = uniformLoc;
+
+    // Samplers should be populated with GL_INT, regardless of return type
+    if (typeInfo.isSampler)
+    {
+        std::vector<GLint> uniformBuffer(uniformSize);
+        for (int index = 0; index < uniformCount; index++, readLoc.value++)
+        {
+            executable.getUniformiv(context, readLoc,
+                                    uniformBuffer.data() + index * componentCount);
+        }
+
+        return CaptureUniform1iv(replayState, true, uniformLoc, uniformCount, uniformBuffer.data());
+    }
+
+    switch (typeInfo.componentType)
+    {
+        case GL_FLOAT:
+        {
+            std::vector<GLfloat> uniformBuffer(uniformSize);
+            for (int index = 0; index < uniformCount; index++, readLoc.value++)
+            {
+                executable.getUniformfv(context, readLoc,
+                                        uniformBuffer.data() + index * componentCount);
+            }
+            switch (typeInfo.type)
+            {
+                // Note: All matrix uniforms are populated without transpose
+                case GL_FLOAT_MAT4x3:
+                    return CaptureUniformMatrix4x3fv(replayState, true, uniformLoc, uniformCount,
+                                                     false, uniformBuffer.data());
+                case GL_FLOAT_MAT4x2:
+                    return CaptureUniformMatrix4x2fv(replayState, true, uniformLoc, uniformCount,
+                                                     false, uniformBuffer.data());
+                case GL_FLOAT_MAT4:
+                    return CaptureUniformMatrix4fv(replayState, true, uniformLoc, uniformCount,
+                                                   false, uniformBuffer.data());
+                case GL_FLOAT_MAT3x4:
+                    return CaptureUniformMatrix3x4fv(replayState, true, uniformLoc, uniformCount,
+                                                     false, uniformBuffer.data());
+                case GL_FLOAT_MAT3x2:
+                    return CaptureUniformMatrix3x2fv(replayState, true, uniformLoc, uniformCount,
+                                                     false, uniformBuffer.data());
+                case GL_FLOAT_MAT3:
+                    return CaptureUniformMatrix3fv(replayState, true, uniformLoc, uniformCount,
+                                                   false, uniformBuffer.data());
+                case GL_FLOAT_MAT2x4:
+                    return CaptureUniformMatrix2x4fv(replayState, true, uniformLoc, uniformCount,
+                                                     false, uniformBuffer.data());
+                case GL_FLOAT_MAT2x3:
+                    return CaptureUniformMatrix2x3fv(replayState, true, uniformLoc, uniformCount,
+                                                     false, uniformBuffer.data());
+                case GL_FLOAT_MAT2:
+                    return CaptureUniformMatrix2fv(replayState, true, uniformLoc, uniformCount,
+                                                   false, uniformBuffer.data());
+                case GL_FLOAT_VEC4:
+                    return CaptureUniform4fv(replayState, true, uniformLoc, uniformCount,
+                                             uniformBuffer.data());
+                case GL_FLOAT_VEC3:
+                    return CaptureUniform3fv(replayState, true, uniformLoc, uniformCount,
+                                             uniformBuffer.data());
+                case GL_FLOAT_VEC2:
+                    return CaptureUniform2fv(replayState, true, uniformLoc, uniformCount,
+                                             uniformBuffer.data());
+                case GL_FLOAT:
+                    return CaptureUniform1fv(replayState, true, uniformLoc, uniformCount,
+                                             uniformBuffer.data());
+                default:
+                    UNIMPLEMENTED();
+                    break;
+            }
+            break;
+        }
+        case GL_INT:
+        {
+            std::vector<GLint> uniformBuffer(uniformSize);
+            for (int index = 0; index < uniformCount; index++, readLoc.value++)
+            {
+                executable.getUniformiv(context, readLoc,
+                                        uniformBuffer.data() + index * componentCount);
+            }
+            switch (componentCount)
+            {
+                case 4:
+                    return CaptureUniform4iv(replayState, true, uniformLoc, uniformCount,
+                                             uniformBuffer.data());
+                case 3:
+                    return CaptureUniform3iv(replayState, true, uniformLoc, uniformCount,
+                                             uniformBuffer.data());
+                case 2:
+                    return CaptureUniform2iv(replayState, true, uniformLoc, uniformCount,
+                                             uniformBuffer.data());
+                case 1:
+                    return CaptureUniform1iv(replayState, true, uniformLoc, uniformCount,
+                                             uniformBuffer.data());
+                default:
+                    UNIMPLEMENTED();
+                    break;
+            }
+            break;
+        }
+        case GL_BOOL:
+        case GL_UNSIGNED_INT:
+        {
+            std::vector<GLuint> uniformBuffer(uniformSize);
+            for (int index = 0; index < uniformCount; index++, readLoc.value++)
+            {
+                executable.getUniformuiv(context, readLoc,
+                                         uniformBuffer.data() + index * componentCount);
+            }
+            switch (componentCount)
+            {
+                case 4:
+                    return CaptureUniform4uiv(replayState, true, uniformLoc, uniformCount,
+                                              uniformBuffer.data());
+                case 3:
+                    return CaptureUniform3uiv(replayState, true, uniformLoc, uniformCount,
+                                              uniformBuffer.data());
+                case 2:
+                    return CaptureUniform2uiv(replayState, true, uniformLoc, uniformCount,
+                                              uniformBuffer.data());
+                case 1:
+                    return CaptureUniform1uiv(replayState, true, uniformLoc, uniformCount,
+                                              uniformBuffer.data());
+                default:
+                    UNIMPLEMENTED();
+                    break;
+            }
+            break;
+        }
+        default:
+            UNIMPLEMENTED();
+            break;
+    }
+
+    return CallCapture(EntryPoint::Invalid, ParamBuffer());
+}
+
 void CaptureUpdateUniformValues(const gl::State &replayState,
                                 const gl::Context *context,
                                 gl::Program *program,
-                                ResourceTracker *resourceTracker,
                                 std::vector<CallCapture> *callsOut)
 {
     if (!program->isLinked())
@@ -2419,284 +2820,54 @@ void CaptureUpdateUniformValues(const gl::State &replayState,
     }
 
     const gl::ProgramExecutable &executable = program->getExecutable();
-
-    for (GLuint uniformIndex = 0;
-         uniformIndex < static_cast<GLuint>(executable.getUniforms().size()); uniformIndex++)
+    for (size_t uniformIndex = 0; uniformIndex < executable.getUniforms().size(); uniformIndex++)
     {
-        std::string uniformName          = executable.getUniformNameByIndex(uniformIndex);
-        const gl::LinkedUniform &uniform = executable.getUniformByIndex(uniformIndex);
-
-        int uniformCount = 1;
-        if (uniform.isArray())
-        {
-            uniformCount = uniform.getBasicTypeElementCount();
-            uniformName  = gl::StripLastArrayIndex(uniformName);
-        }
-
-        gl::UniformLocation uniformLoc      = executable.getUniformLocation(uniformName);
-        const gl::UniformTypeInfo &typeInfo = gl::GetUniformTypeInfo(uniform.getType());
-        int componentCount                  = typeInfo.componentCount;
-        int uniformSize                     = uniformCount * componentCount;
-
-        // For arrayed uniforms, we'll need to increment a read location
-        gl::UniformLocation readLoc = uniformLoc;
-
-        // If the uniform is unused, just continue
-        if (readLoc.value == -1)
+        gl::UniformLocation uniformLoc;
+        int uniformCount                    = 0;
+        const gl::UniformTypeInfo *typeInfo = nullptr;
+        if (!GetActiveDefaultUniform(executable, uniformIndex, &uniformLoc, &uniformCount,
+                                     &typeInfo))
         {
             continue;
         }
 
-        // Image uniforms are special and cannot be set this way
-        if (typeInfo.isImageType)
+        Capture(callsOut, CaptureDefaultUniformCall(replayState, context, executable, *typeInfo,
+                                                    uniformLoc, uniformCount));
+    }
+}
+
+void CaptureDefaultUniformResetCalls(const gl::State &replayState,
+                                     const gl::Context *context,
+                                     gl::Program *program,
+                                     ResourceTracker *resourceTracker)
+{
+    ASSERT(program->isLinked());
+
+    DefaultUniformCallsPerLocationMap &resetCalls =
+        resourceTracker->getDefaultUniformResetCalls(program->id());
+    const gl::ProgramExecutable &executable = program->getExecutable();
+
+    for (size_t uniformIndex = 0; uniformIndex < executable.getUniforms().size(); uniformIndex++)
+    {
+        gl::UniformLocation uniformLoc;
+        int uniformCount                    = 0;
+        const gl::UniformTypeInfo *typeInfo = nullptr;
+        if (!GetActiveDefaultUniform(executable, uniformIndex, &uniformLoc, &uniformCount,
+                                     &typeInfo))
         {
             continue;
         }
 
-        DefaultUniformCallsPerLocationMap &resetCalls =
-            resourceTracker->getDefaultUniformResetCalls(program->id());
-
-        // Create two lists of calls for uniforms, one for Setup, one for Reset
-        CallVector defaultUniformCalls({callsOut, &resetCalls[uniformLoc]});
-
-        // Samplers should be populated with GL_INT, regardless of return type
-        if (typeInfo.isSampler)
+        for (int index = 0; index < uniformCount; index++)
         {
-            std::vector<GLint> uniformBuffer(uniformSize);
-            for (int index = 0; index < uniformCount; index++, readLoc.value++)
-            {
-                executable.getUniformiv(context, readLoc,
-                                        uniformBuffer.data() + index * componentCount);
-                resourceTracker->setDefaultUniformBaseLocation(program->id(), readLoc, uniformLoc);
-            }
-
-            for (std::vector<CallCapture> *calls : defaultUniformCalls)
-            {
-                Capture(calls, CaptureUniform1iv(replayState, true, uniformLoc, uniformCount,
-                                                 uniformBuffer.data()));
-            }
-
-            continue;
+            gl::UniformLocation elemLoc = {uniformLoc.value + index};
+            resourceTracker->setDefaultUniformBaseLocation(program->id(), elemLoc, uniformLoc);
         }
 
-        switch (typeInfo.componentType)
-        {
-            case GL_FLOAT:
-            {
-                std::vector<GLfloat> uniformBuffer(uniformSize);
-                for (int index = 0; index < uniformCount; index++, readLoc.value++)
-                {
-                    executable.getUniformfv(context, readLoc,
-                                            uniformBuffer.data() + index * componentCount);
-                    resourceTracker->setDefaultUniformBaseLocation(program->id(), readLoc,
-                                                                   uniformLoc);
-                }
-                switch (typeInfo.type)
-                {
-                    // Note: All matrix uniforms are populated without transpose
-                    case GL_FLOAT_MAT4x3:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix4x3fv(replayState, true, uniformLoc,
-                                                                     uniformCount, false,
-                                                                     uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_MAT4x2:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix4x2fv(replayState, true, uniformLoc,
-                                                                     uniformCount, false,
-                                                                     uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_MAT4:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix4fv(replayState, true, uniformLoc,
-                                                                   uniformCount, false,
-                                                                   uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_MAT3x4:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix3x4fv(replayState, true, uniformLoc,
-                                                                     uniformCount, false,
-                                                                     uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_MAT3x2:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix3x2fv(replayState, true, uniformLoc,
-                                                                     uniformCount, false,
-                                                                     uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_MAT3:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix3fv(replayState, true, uniformLoc,
-                                                                   uniformCount, false,
-                                                                   uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_MAT2x4:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix2x4fv(replayState, true, uniformLoc,
-                                                                     uniformCount, false,
-                                                                     uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_MAT2x3:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix2x3fv(replayState, true, uniformLoc,
-                                                                     uniformCount, false,
-                                                                     uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_MAT2:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniformMatrix2fv(replayState, true, uniformLoc,
-                                                                   uniformCount, false,
-                                                                   uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_VEC4:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform4fv(replayState, true, uniformLoc,
-                                                             uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_VEC3:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform3fv(replayState, true, uniformLoc,
-                                                             uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT_VEC2:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform2fv(replayState, true, uniformLoc,
-                                                             uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case GL_FLOAT:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform1fv(replayState, true, uniformLoc,
-                                                             uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    default:
-                        UNIMPLEMENTED();
-                        break;
-                }
-                break;
-            }
-            case GL_INT:
-            {
-                std::vector<GLint> uniformBuffer(uniformSize);
-                for (int index = 0; index < uniformCount; index++, readLoc.value++)
-                {
-                    executable.getUniformiv(context, readLoc,
-                                            uniformBuffer.data() + index * componentCount);
-                    resourceTracker->setDefaultUniformBaseLocation(program->id(), readLoc,
-                                                                   uniformLoc);
-                }
-                switch (componentCount)
-                {
-                    case 4:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform4iv(replayState, true, uniformLoc,
-                                                             uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case 3:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform3iv(replayState, true, uniformLoc,
-                                                             uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case 2:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform2iv(replayState, true, uniformLoc,
-                                                             uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case 1:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform1iv(replayState, true, uniformLoc,
-                                                             uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    default:
-                        UNIMPLEMENTED();
-                        break;
-                }
-                break;
-            }
-            case GL_BOOL:
-            case GL_UNSIGNED_INT:
-            {
-                std::vector<GLuint> uniformBuffer(uniformSize);
-                for (int index = 0; index < uniformCount; index++, readLoc.value++)
-                {
-                    executable.getUniformuiv(context, readLoc,
-                                             uniformBuffer.data() + index * componentCount);
-                    resourceTracker->setDefaultUniformBaseLocation(program->id(), readLoc,
-                                                                   uniformLoc);
-                }
-                switch (componentCount)
-                {
-                    case 4:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform4uiv(replayState, true, uniformLoc,
-                                                              uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case 3:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform3uiv(replayState, true, uniformLoc,
-                                                              uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case 2:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform2uiv(replayState, true, uniformLoc,
-                                                              uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    case 1:
-                        for (std::vector<CallCapture> *calls : defaultUniformCalls)
-                        {
-                            Capture(calls, CaptureUniform1uiv(replayState, true, uniformLoc,
-                                                              uniformCount, uniformBuffer.data()));
-                        }
-                        break;
-                    default:
-                        UNIMPLEMENTED();
-                        break;
-                }
-                break;
-            }
-            default:
-                UNIMPLEMENTED();
-                break;
-        }
+        ASSERT(resetCalls.find(uniformLoc) == resetCalls.end());
+        resetCalls.emplace(uniformLoc,
+                           CaptureDefaultUniformCall(replayState, context, executable, *typeInfo,
+                                                     uniformLoc, uniformCount));
     }
 }
 
@@ -2832,6 +3003,10 @@ void CaptureTextureEnvironmentState(std::vector<CallCapture> *setupCalls,
                            gl::TextureEnvParameter::PointCoordReplace,
                            currentEnv.pointSpriteCoordReplace));
 
+    capIfNe(currentEnv.lodBias, defaultEnv.lodBias,
+            CaptureTexEnvf(*replayState, true, gl::TextureEnvTarget::TextureFilterControl,
+                           gl::TextureEnvParameter::LodBias, currentEnv.lodBias));
+
     // In case of non-default sampler units, the default unit must be set back here.
     capIfNe(currentUnit, defaultUnit, CaptureActiveTexture(*replayState, true, defaultUnit));
 }
@@ -2924,7 +3099,8 @@ void CaptureVertexArrayState(std::vector<CallCapture> *setupCalls,
             }
             else if (attrib.bindingIndex == attribIndex &&
                      VertexBindingMatchesAttribStride(attrib, binding) &&
-                     (!buffer || binding.getOffset() == reinterpret_cast<GLintptr>(attrib.pointer)))
+                     (!buffer ||
+                      binding.getOffset() == reinterpret_cast<uintptr_t>(attrib.pointer)))
             {
                 // Check if we can use strictly ES2 semantics, and track indexes that do.
                 vertexPointerBindings.set(attribIndex);
@@ -2979,13 +3155,19 @@ void CaptureVertexArrayState(std::vector<CallCapture> *setupCalls,
             {
                 // The last call's index is kept so the call's pointer and offset can be updated if
                 // its corresponding attribute is merged into another attribute later.
-                const size_t currentSetupCallLastIndex = setupCalls->size() - 1;
                 ParamCapture &clientArrayPointerParams =
                     setupCalls->back().params.getClientArrayPointerParameter();
-                clientVACallIndices.push_back(currentSetupCallLastIndex);
-                clientVertexArrayMask.set(clientArrayPointerParams.arrayClientPointerIndex);
-                clientVertexArrayData[clientArrayPointerParams.arrayClientPointerIndex] =
-                    clientArrayPointerParams.value.voidConstPointerVal;
+                const void *clientArrayPointer = clientArrayPointerParams.value.voidConstPointerVal;
+
+                // If the attribute pointer is set to 0 in the setup, it should not be merged.
+                if (clientArrayPointer != nullptr)
+                {
+                    const size_t currentSetupCallLastIndex = setupCalls->size() - 1;
+                    clientVACallIndices.push_back(currentSetupCallLastIndex);
+                    clientVertexArrayMask.set(clientArrayPointerParams.arrayClientPointerIndex);
+                    clientVertexArrayData[clientArrayPointerParams.arrayClientPointerIndex] =
+                        clientArrayPointer;
+                }
             }
         }
     }
@@ -3014,9 +3196,10 @@ void CaptureVertexArrayState(std::vector<CallCapture> *setupCalls,
 
         if (buffer)
         {
-            Capture(setupCalls, CaptureBindVertexBuffer(
-                                    *replayState, true, static_cast<GLuint>(bindingIndex),
-                                    buffer->id(), binding.getOffset(), binding.getStride()));
+            Capture(setupCalls,
+                    CaptureBindVertexBuffer(
+                        *replayState, true, static_cast<GLuint>(bindingIndex), buffer->id(),
+                        static_cast<GLintptr>(binding.getOffset()), binding.getStride()));
         }
 
         if (binding.getDivisor() != 0)
@@ -3240,12 +3423,36 @@ void CaptureCustomFenceSync(CallCapture &call, std::vector<CallCapture> &callsOu
     callsOut.emplace_back(std::move(call));
 }
 
-const egl::Image *GetImageFromParam(const gl::Context *context, const ParamCapture &param)
+void CaptureCustomClientWaitSync(CallCapture &call, std::vector<CallCapture> &callsOut)
 {
-    const egl::ImageID eglImageID = egl::PackParam<egl::ImageID>(param.value.EGLImageVal);
-    const egl::Image *eglImage    = context->getDisplay()->getImage(eglImageID);
-    ASSERT(eglImage != nullptr);
-    return eglImage;
+    ParamBuffer &&params = std::move(call.params);
+    GLenum returnValue   = params.getReturnValue().value.GLenumVal;
+    params.addValueParam("capturedReturnValue", ParamType::TGLenum, returnValue);
+    call.customFunctionName = "ClientWaitSync";
+    call.params             = std::move(params);
+    callsOut.emplace_back(std::move(call));
+}
+
+// Gets the size of the EGLImage that an eglCreateImage[KHR]() call returned.  Returns false if
+// there is no such image, i.e. if the call failed, or if another thread destroyed the image
+// already.  The image is looked up with the image map locked rather than referenced, since
+// releasing the last reference here would destroy the image while the capturing context's
+// ContextMutex is locked.
+bool GetCreatedImageSize(const gl::Context *context,
+                         const ParamCapture &returnValue,
+                         size_t *widthOut,
+                         size_t *heightOut)
+{
+    const egl::ImageID eglImageID = egl::PackParam<egl::ImageID>(returnValue.value.EGLImageVal);
+    const egl::ScopedImageMap eglImageMap = context->getDisplay()->getImagesForCapture();
+    const egl::Image *eglImage            = eglImageMap.find(eglImageID);
+    if (eglImage == nullptr)
+    {
+        return false;
+    }
+    *widthOut  = eglImage->getWidth();
+    *heightOut = eglImage->getHeight();
+    return true;
 }
 
 void CaptureCustomCreateEGLImage(const gl::Context *context,
@@ -3429,7 +3636,7 @@ void GenerateLinkedProgram(const gl::Context *context,
 
     Capture(setupCalls, CaptureLinkProgram(replayState, true, id));
     CaptureUpdateUniformLocations(program, setupCalls);
-    CaptureUpdateUniformValues(replayState, context, program, resourceTracker, setupCalls);
+    CaptureUpdateUniformValues(replayState, context, program, setupCalls);
     CaptureUpdateUniformBlockIndexes(program, setupCalls);
 
     // Capture uniform block bindings for each program
@@ -3501,8 +3708,10 @@ void CaptureBufferResetCalls(const gl::Context *context,
     Capture(&bufferRestoreCalls[bufferID],
             CaptureBindBuffer(replayState, true, gl::BufferBinding::Array, *id));
 
-    // Mutable buffers will be restored here using glBufferData.
-    // Immutable buffers need to be restored below, after maping.
+    // Mutable buffers will be restored here using glBufferData().
+    // Immutable buffers with the dynamic storage bit can be restored using glBufferSubData().
+    // The remaining immutable buffers need to be restored below, after mapping.
+    const bool isInitiallyMapped = resourceTracker->getStartingBuffersMappedInitial(bufferID);
     if (!buffer->isImmutable())
     {
         Capture(&bufferRestoreCalls[bufferID],
@@ -3510,8 +3719,16 @@ void CaptureBufferResetCalls(const gl::Context *context,
                                   static_cast<GLsizeiptr>(buffer->getSize()),
                                   buffer->getMapPointer(), buffer->getUsage()));
     }
+    else if (!isInitiallyMapped &&
+             (buffer->getStorageExtUsageFlags() & GL_DYNAMIC_STORAGE_BIT_EXT) != 0)
+    {
+        Capture(&bufferRestoreCalls[bufferID],
+                CaptureBufferSubData(replayState, true, gl::BufferBinding::Array, 0,
+                                     static_cast<GLsizeiptr>(buffer->getSize()),
+                                     buffer->getMapPointer()));
+    }
 
-    if (buffer->isMapped())
+    if (isInitiallyMapped)
     {
         // Track calls to remap a buffer that started as mapped
         BufferCalls &bufferMapCalls = resourceTracker->getBufferMapCalls();
@@ -3913,37 +4130,45 @@ void CaptureShareGroupMidExecutionSetup(
     gl::PixelUnpackState &currentUnpackState = replayState.getUnpackState();
     if (currentUnpackState.alignment != 1)
     {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_ALIGNMENT, 1));
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackAlignment, 1));
         replayState.getMutablePrivateStateForCapture()->setUnpackAlignment(1);
     }
 
-    const egl::ImageMap eglImageMap = context->getDisplay()->getImagesForCapture();
-    for (const auto &[eglImageID, eglImage] : eglImageMap)
     {
-        // Track this as a starting resource that may need to be restored.
-        TrackedResource &trackedImages =
-            resourceTracker->getTrackedResource(context->id(), ResourceIDType::Image);
-        trackedImages.getStartingResources().insert(eglImageID);
-
-        ResourceCalls &imageRegenCalls = trackedImages.getResourceRegenCalls();
-        CallVector imageGenCalls({setupCalls, &imageRegenCalls[eglImageID]});
-
-        auto eglImageAttribIter = resourceTracker->getImageToAttribTable().find(
-            reinterpret_cast<EGLImage>(static_cast<uintptr_t>(eglImageID)));
-        ASSERT(eglImageAttribIter != resourceTracker->getImageToAttribTable().end());
-        const egl::AttributeMap &attribs = eglImageAttribIter->second;
-
-        for (std::vector<CallCapture> *calls : imageGenCalls)
+        const egl::ScopedImageMap eglImageMap = context->getDisplay()->getImagesForCapture();
+        for (const auto &[eglImageID, eglImage] : eglImageMap)
         {
-            // Create the image on demand with the same attrib retrieved above
-            CallCapture eglCreateImageKHRCall = egl::CaptureCreateImageKHR(
-                nullptr, true, nullptr, context->id(), EGL_GL_TEXTURE_2D,
-                reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(0)), attribs,
+            // Track this as a starting resource that may need to be restored.
+            TrackedResource &trackedImages =
+                resourceTracker->getTrackedResource(context->id(), ResourceIDType::Image);
+            trackedImages.getStartingResources().insert(eglImageID);
+
+            ResourceCalls &imageRegenCalls = trackedImages.getResourceRegenCalls();
+            CallVector imageGenCalls({setupCalls, &imageRegenCalls[eglImageID]});
+
+            auto eglImageAttribIter = resourceTracker->getImageToAttribTable().find(
                 reinterpret_cast<EGLImage>(static_cast<uintptr_t>(eglImageID)));
 
-            // Convert the CaptureCreateImageKHR CallCapture to the customized CallCapture
-            CaptureCustomCreateEGLImage(context, "CreateEGLImageKHR", eglImage->getWidth(),
-                                        eglImage->getHeight(), eglCreateImageKHRCall, *calls);
+            // EGLCreateImage calls commonly specify no attribs so use an empty default
+            // if needed
+            static const angle::base::NoDestructor<egl::AttributeMap> kDefaultAttribs;
+            const egl::AttributeMap &attribs =
+                (eglImageAttribIter != resourceTracker->getImageToAttribTable().end())
+                    ? eglImageAttribIter->second
+                    : *kDefaultAttribs;
+
+            for (std::vector<CallCapture> *calls : imageGenCalls)
+            {
+                // Create the image on demand with the same attrib retrieved above
+                CallCapture eglCreateImageKHRCall = egl::CaptureCreateImageKHR(
+                    nullptr, true, nullptr, context->id(), EGL_GL_TEXTURE_2D,
+                    reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(0)), attribs,
+                    reinterpret_cast<EGLImage>(static_cast<uintptr_t>(eglImageID)));
+
+                // Convert the CaptureCreateImageKHR CallCapture to the customized CallCapture
+                CaptureCustomCreateEGLImage(context, "CreateEGLImageKHR", eglImage->getWidth(),
+                                            eglImage->getHeight(), eglCreateImageKHRCall, *calls);
+            }
         }
     }
 
@@ -4041,20 +4266,34 @@ void CaptureShareGroupMidExecutionSetup(
             gl::SamplerState::CreateDefaultForTarget(texture->getType());
         const gl::SamplerState &textureSamplerState = texture->getSamplerState();
 
-        auto capTexParam = [&replayState, texture, &texSetupCalls](GLenum pname, GLint param) {
-            for (std::vector<CallCapture> *calls : texSetupCalls)
+        auto capTexParam = [&replayState, texture, setupCalls, resourceTracker, id](
+                               GLenum pname, GLint param, GLint defaultParam) {
+            if (param != defaultParam)
             {
-                Capture(calls,
+                Capture(setupCalls,
                         CaptureTexParameteri(replayState, true, texture->getType(), pname, param));
             }
+
+            // Store the call for reset in case the parameter changes throughout the trace.
+            resourceTracker->getTextureParameterResetCalls()[id.value].insert_or_assign(
+                pname, TextureParamReset{CaptureTexParameteri(replayState, true, texture->getType(),
+                                                              pname, param),
+                                         false});
         };
 
-        auto capTexParamf = [&replayState, texture, &texSetupCalls](GLenum pname, GLfloat param) {
-            for (std::vector<CallCapture> *calls : texSetupCalls)
+        auto capTexParamf = [&replayState, texture, setupCalls, resourceTracker, id](
+                                GLenum pname, GLfloat param, GLfloat defaultParam) {
+            if (param != defaultParam)
             {
-                Capture(calls,
+                Capture(setupCalls,
                         CaptureTexParameterf(replayState, true, texture->getType(), pname, param));
             }
+
+            // Store the call for reset in case the parameter changes throughout the trace.
+            resourceTracker->getTextureParameterResetCalls()[id.value].insert_or_assign(
+                pname, TextureParamReset{CaptureTexParameterf(replayState, true, texture->getType(),
+                                                              pname, param),
+                                         false});
         };
 
         auto capTexParams = [&replayState, texture, &texSetupCalls](GLenum pname,
@@ -4066,81 +4305,40 @@ void CaptureShareGroupMidExecutionSetup(
             }
         };
 
-        if (textureSamplerState.getMinFilter() != defaultSamplerState.getMinFilter())
-        {
-            capTexParam(GL_TEXTURE_MIN_FILTER, textureSamplerState.getMinFilter());
-        }
+        capTexParam(GL_TEXTURE_MIN_FILTER, textureSamplerState.getMinFilter(),
+                    defaultSamplerState.getMinFilter());
 
-        if (textureSamplerState.getMagFilter() != defaultSamplerState.getMagFilter())
-        {
-            capTexParam(GL_TEXTURE_MAG_FILTER, textureSamplerState.getMagFilter());
-        }
+        capTexParam(GL_TEXTURE_MAG_FILTER, textureSamplerState.getMagFilter(),
+                    defaultSamplerState.getMagFilter());
 
-        if (textureSamplerState.getWrapR() != defaultSamplerState.getWrapR())
-        {
-            capTexParam(GL_TEXTURE_WRAP_R, textureSamplerState.getWrapR());
-        }
+        capTexParam(GL_TEXTURE_WRAP_R, textureSamplerState.getWrapR(),
+                    defaultSamplerState.getWrapR());
 
-        if (textureSamplerState.getWrapS() != defaultSamplerState.getWrapS())
-        {
-            capTexParam(GL_TEXTURE_WRAP_S, textureSamplerState.getWrapS());
-        }
+        capTexParam(GL_TEXTURE_WRAP_S, textureSamplerState.getWrapS(),
+                    defaultSamplerState.getWrapS());
 
-        if (textureSamplerState.getWrapT() != defaultSamplerState.getWrapT())
-        {
-            capTexParam(GL_TEXTURE_WRAP_T, textureSamplerState.getWrapT());
-        }
+        capTexParam(GL_TEXTURE_WRAP_T, textureSamplerState.getWrapT(),
+                    defaultSamplerState.getWrapT());
 
-        if (textureSamplerState.getMinLod() != defaultSamplerState.getMinLod())
-        {
-            capTexParamf(GL_TEXTURE_MIN_LOD, textureSamplerState.getMinLod());
-        }
+        capTexParamf(GL_TEXTURE_MIN_LOD, textureSamplerState.getMinLod(),
+                     defaultSamplerState.getMinLod());
 
-        if (textureSamplerState.getMaxLod() != defaultSamplerState.getMaxLod())
-        {
-            capTexParamf(GL_TEXTURE_MAX_LOD, textureSamplerState.getMaxLod());
-        }
+        capTexParamf(GL_TEXTURE_MAX_LOD, textureSamplerState.getMaxLod(),
+                     defaultSamplerState.getMaxLod());
 
-        if (textureSamplerState.getCompareMode() != defaultSamplerState.getCompareMode())
-        {
-            capTexParam(GL_TEXTURE_COMPARE_MODE, textureSamplerState.getCompareMode());
-        }
+        capTexParam(GL_TEXTURE_COMPARE_MODE, textureSamplerState.getCompareMode(),
+                    defaultSamplerState.getCompareMode());
 
-        if (textureSamplerState.getCompareFunc() != defaultSamplerState.getCompareFunc())
-        {
-            capTexParam(GL_TEXTURE_COMPARE_FUNC, textureSamplerState.getCompareFunc());
-        }
+        capTexParam(GL_TEXTURE_COMPARE_FUNC, textureSamplerState.getCompareFunc(),
+                    defaultSamplerState.getCompareFunc());
 
         // Texture parameters
-        if (texture->getSwizzleRed() != GL_RED)
-        {
-            capTexParam(GL_TEXTURE_SWIZZLE_R, texture->getSwizzleRed());
-        }
-
-        if (texture->getSwizzleGreen() != GL_GREEN)
-        {
-            capTexParam(GL_TEXTURE_SWIZZLE_G, texture->getSwizzleGreen());
-        }
-
-        if (texture->getSwizzleBlue() != GL_BLUE)
-        {
-            capTexParam(GL_TEXTURE_SWIZZLE_B, texture->getSwizzleBlue());
-        }
-
-        if (texture->getSwizzleAlpha() != GL_ALPHA)
-        {
-            capTexParam(GL_TEXTURE_SWIZZLE_A, texture->getSwizzleAlpha());
-        }
-
-        if (texture->getBaseLevel() != 0)
-        {
-            capTexParam(GL_TEXTURE_BASE_LEVEL, texture->getBaseLevel());
-        }
-
-        if (texture->getMaxLevel() != 1000)
-        {
-            capTexParam(GL_TEXTURE_MAX_LEVEL, texture->getMaxLevel());
-        }
+        capTexParam(GL_TEXTURE_SWIZZLE_R, texture->getSwizzleRed(), GL_RED);
+        capTexParam(GL_TEXTURE_SWIZZLE_G, texture->getSwizzleGreen(), GL_GREEN);
+        capTexParam(GL_TEXTURE_SWIZZLE_B, texture->getSwizzleBlue(), GL_BLUE);
+        capTexParam(GL_TEXTURE_SWIZZLE_A, texture->getSwizzleAlpha(), GL_ALPHA);
+        capTexParam(GL_TEXTURE_BASE_LEVEL, texture->getBaseLevel(), 0);
+        capTexParam(GL_TEXTURE_MAX_LEVEL, texture->getMaxLevel(), 1000);
 
         if (context->isGLES1() && texture->getCrop() != gl::Rectangle())
         {
@@ -4229,23 +4427,40 @@ void CaptureShareGroupMidExecutionSetup(
                 }
                 else
                 {
-                    // Original image was deleted and needs to be recreated first
+                    // Original image was deleted, just use a placeholder ID for now.
+                    // UpdateEGLImageData() will create the staging texture at bind
+                    // time
                     eglImageID = {maxAccessedResourceIDs[ResourceIDType::Image] + 1};
-                    for (std::vector<CallCapture> *calls : texSetupCalls)
-                    {
-                        egl::AttributeMap attribs = egl::AttributeMap::CreateFromIntArray(nullptr);
-                        CallCapture eglCreateImageKHRCall = egl::CaptureCreateImageKHR(
-                            nullptr, true, nullptr, context->id(), EGL_GL_TEXTURE_2D,
-                            reinterpret_cast<EGLClientBuffer>(static_cast<uintptr_t>(0)), attribs,
-                            reinterpret_cast<EGLImage>(static_cast<uintptr_t>(eglImageID.value)));
-                        CaptureCustomCreateEGLImage(context, "CreateEGLImageKHR", desc.size.width,
-                                                    desc.size.height, eglCreateImageKHRCall,
-                                                    *calls);
-                    }
                 }
-                // Pass the eglImage to the texture that is bound to GL_TEXTURE_EXTERNAL_OES target
+
+                // Output an UpdateEGLImageData() call immediately before the external bind call to
+                // prepare a texture with either a representation of the AHB or a default texture
+                // if AHB retrieval fails
                 for (std::vector<CallCapture> *calls : texSetupCalls)
                 {
+                    auto imageEntry = resourceTracker->getImageDataMap().find(eglImageID);
+
+                    ParamBuffer params;
+                    params.addValueParam("imageID", ParamType::TGLuint, eglImageID.value);
+                    params.addValueParam("width", ParamType::TGLsizei,
+                                         static_cast<GLsizei>(desc.size.width));
+                    params.addValueParam("height", ParamType::TGLsizei,
+                                         static_cast<GLsizei>(desc.size.height));
+
+                    ParamCapture pixelsParam("pixels", ParamType::TvoidConstPointer);
+                    if (imageEntry != resourceTracker->getImageDataMap().end())
+                    {
+                        pixelsParam.value.voidConstPointerVal = imageEntry->second.data();
+                        pixelsParam.data.push_back(imageEntry->second);
+                    }
+                    else
+                    {
+                        pixelsParam.value.voidConstPointerVal = nullptr;
+                    }
+                    params.addParam(std::move(pixelsParam));
+
+                    calls->emplace_back("UpdateEGLImageData", std::move(params));
+
                     Capture(calls, CaptureEGLImageTargetTexture2DOES(
                                        replayState, true, gl::TextureType::External, eglImageID));
                 }
@@ -4481,6 +4696,8 @@ void CaptureShareGroupMidExecutionSetup(
                                       tempShaderStartID, linkedSources);
             }
 
+            CaptureDefaultUniformResetCalls(replayState, context, program, resourceTracker);
+
             // Update the program in replayState
             if (!replayState.getProgram() || replayState.getProgram()->id() != program->id())
             {
@@ -4679,35 +4896,40 @@ void CaptureShareGroupMidExecutionSetup(
         CaptureCustomFenceSync(fenceSync, *setupCalls);
         CaptureFenceSyncResetCalls(context, replayState, resourceTracker, syncID, syncObject, sync);
         resourceTracker->getStartingFenceSyncs().insert(syncID);
+        frameCaptureShared->markGLSyncEmitted(syncID);
     }
 
     // Capture EGL Sync Objects
-    const egl::SyncMap &eglSyncMap = context->getDisplay()->getSyncsForCapture();
-    for (const auto &eglSyncIter : eglSyncMap)
     {
-        egl::SyncID eglSyncID    = {eglSyncIter.first};
-        const egl::Sync *eglSync = eglSyncIter.second.get();
-        EGLSync eglSyncObject    = gl::unsafe_int_to_pointer_cast<EGLSync>(eglSyncID.value);
-
-        if (!eglSync)
+        const egl::ScopedSyncMap eglSyncMap = context->getDisplay()->getSyncsForCapture();
+        for (const auto &eglSyncIter : eglSyncMap)
         {
-            continue;
+            egl::SyncID eglSyncID    = {eglSyncIter.first};
+            const egl::Sync *eglSync = eglSyncIter.second;
+            EGLSync eglSyncObject    = gl::unsafe_int_to_pointer_cast<EGLSync>(eglSyncID.value);
+
+            if (!eglSync)
+            {
+                continue;
+            }
+            CallCapture createEGLSync =
+                CaptureCreateSync(nullptr, true, context->getDisplay(), eglSync->getType(),
+                                  eglSync->getAttributeMap(), eglSyncObject);
+            CaptureCustomCreateEGLSync("CreateEGLSyncKHR", createEGLSync, *setupCalls);
+            CaptureEGLSyncResetCalls(context, replayState, resourceTracker, eglSyncID,
+                                     eglSyncObject, eglSync);
+            resourceTracker->getTrackedResource(context->id(), ResourceIDType::egl_Sync)
+                .getStartingResources()
+                .insert(eglSyncID.value);
+            frameCaptureShared->markEGLSyncEmitted(eglSyncID);
         }
-        CallCapture createEGLSync =
-            CaptureCreateSync(nullptr, true, context->getDisplay(), eglSync->getType(),
-                              eglSync->getAttributeMap(), eglSyncObject);
-        CaptureCustomCreateEGLSync("CreateEGLSyncKHR", createEGLSync, *setupCalls);
-        CaptureEGLSyncResetCalls(context, replayState, resourceTracker, eglSyncID, eglSyncObject,
-                                 eglSync);
-        resourceTracker->getTrackedResource(context->id(), ResourceIDType::egl_Sync)
-            .getStartingResources()
-            .insert(eglSyncID.value);
     }
 
     GLint contextUnpackAlignment = context->getState().getUnpackState().alignment;
     if (currentUnpackState.alignment != contextUnpackAlignment)
     {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_ALIGNMENT, contextUnpackAlignment));
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackAlignment,
+                               contextUnpackAlignment));
         replayState.getMutablePrivateStateForCapture()->setUnpackAlignment(contextUnpackAlignment);
     }
 }
@@ -4736,6 +4958,26 @@ bool IsZombieTextureBinding(const gl::State &state,
         return (boundSerial != currentSerial);
     }
     return false;
+}
+
+// GLES1 Modelview and Projection matrix stacks are initialized with an identity entry, so skip
+// the push before the first load to keep from adding a glPushMatrix call in each trace upgrade
+void CaptureGLES1Matrices(std::vector<CallCapture> *setupCalls,
+                          const gl::State &replayState,
+                          const gl::State &apiState,
+                          gl::MatrixType mode)
+{
+    Capture(setupCalls, CaptureMatrixMode(replayState, true, mode));
+    bool firstPush = true;
+    for (angle::Mat4 matrix : apiState.gles1().getMatrixStack(mode))
+    {
+        if (!firstPush)
+        {
+            Capture(setupCalls, CapturePushMatrix(replayState, true));
+        }
+        Capture(setupCalls, CaptureLoadMatrixf(replayState, true, matrix.elements().data()));
+        firstPush = false;
+    }
 }
 
 void CaptureMidExecutionSetup(const gl::Context *context,
@@ -4882,7 +5124,7 @@ void CaptureMidExecutionSetup(const gl::Context *context,
     gl::PixelUnpackState &currentUnpackState = replayState.getUnpackState();
     if (currentUnpackState.alignment != 1)
     {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_ALIGNMENT, 1));
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackAlignment, 1));
         replayState.getMutablePrivateStateForCapture()->setUnpackAlignment(1);
     }
 
@@ -5083,6 +5325,11 @@ void CaptureMidExecutionSetup(const gl::Context *context,
         ASSERT(apiState.getReadFramebuffer());
         gl::FramebufferID stateReadFramebuffer = apiState.getReadFramebuffer()->id();
         gl::FramebufferID stateDrawFramebuffer = apiState.getDrawFramebuffer()->id();
+
+        // For reset, always restore framebuffer bindings since they may change
+        std::vector<CallCapture> *resetBindFramebufferCalls =
+            &resetHelper.getResetCalls()[angle::EntryPoint::GLBindFramebuffer];
+
         if (stateDrawFramebuffer == stateReadFramebuffer)
         {
             if (currentDrawFramebuffer != stateDrawFramebuffer ||
@@ -5092,6 +5339,8 @@ void CaptureMidExecutionSetup(const gl::Context *context,
                                                  GL_FRAMEBUFFER, stateDrawFramebuffer);
                 currentDrawFramebuffer = currentReadFramebuffer = stateDrawFramebuffer;
             }
+            CaptureBindFramebufferForContext(context, resetBindFramebufferCalls, framebufferFuncs,
+                                             replayState, GL_FRAMEBUFFER, stateDrawFramebuffer);
         }
         else
         {
@@ -5101,6 +5350,9 @@ void CaptureMidExecutionSetup(const gl::Context *context,
                                                  GL_DRAW_FRAMEBUFFER, stateDrawFramebuffer);
                 currentDrawFramebuffer = stateDrawFramebuffer;
             }
+            CaptureBindFramebufferForContext(context, resetBindFramebufferCalls, framebufferFuncs,
+                                             replayState, GL_DRAW_FRAMEBUFFER,
+                                             stateDrawFramebuffer);
 
             if (currentReadFramebuffer != stateReadFramebuffer)
             {
@@ -5108,6 +5360,9 @@ void CaptureMidExecutionSetup(const gl::Context *context,
                                                  GL_READ_FRAMEBUFFER, stateReadFramebuffer);
                 currentReadFramebuffer = stateReadFramebuffer;
             }
+            CaptureBindFramebufferForContext(context, resetBindFramebufferCalls, framebufferFuncs,
+                                             replayState, GL_READ_FRAMEBUFFER,
+                                             stateReadFramebuffer);
         }
     }
 
@@ -5359,21 +5614,8 @@ void CaptureMidExecutionSetup(const gl::Context *context,
             capCap(GL_TEXTURE_2D, currentTextureState);
         }
 
-        cap(CaptureMatrixMode(replayState, true, gl::MatrixType::Projection));
-        for (angle::Mat4 projectionMatrix :
-             apiState.gles1().getMatrixStack(gl::MatrixType::Projection))
-        {
-            cap(CapturePushMatrix(replayState, true));
-            cap(CaptureLoadMatrixf(replayState, true, projectionMatrix.elements().data()));
-        }
-
-        cap(CaptureMatrixMode(replayState, true, gl::MatrixType::Modelview));
-        for (angle::Mat4 modelViewMatrix :
-             apiState.gles1().getMatrixStack(gl::MatrixType::Modelview))
-        {
-            cap(CapturePushMatrix(replayState, true));
-            cap(CaptureLoadMatrixf(replayState, true, modelViewMatrix.elements().data()));
-        }
+        CaptureGLES1Matrices(setupCalls, replayState, apiState, gl::MatrixType::Projection);
+        CaptureGLES1Matrices(setupCalls, replayState, apiState, gl::MatrixType::Modelview);
 
         gl::MatrixType currentMatrixMode = apiState.gles1().getMatrixMode();
         if (currentMatrixMode != gl::MatrixType::Modelview)
@@ -5604,85 +5846,88 @@ void CaptureMidExecutionSetup(const gl::Context *context,
     }
 
     // Blend state.
+    const gl::BlendStateExt &defaultBlend = replayState.getBlendStateExt();
+    const gl::BlendStateExt &currentBlend = apiState.getBlendStateExt();
 
     // First, check if every draw buffer blend state matches zero buffer.
     // If so, we can set them all the same using calls available before ES 3.2
     if (BlendStateEqualPerDrawBuffer(apiState))
     {
-        const gl::BlendState &defaultBlendState = replayState.getBlendState();
-        const gl::BlendState &currentBlendState = apiState.getBlendState();
-
-        if (currentBlendState.blend != defaultBlendState.blend)
+        if (currentBlend.getEnabledMask().test(0) != defaultBlend.getEnabledMask().test(0))
         {
-            capCap(GL_BLEND, currentBlendState.blend);
+            capCap(GL_BLEND, currentBlend.getEnabledMask().test(0));
         }
 
-        if (currentBlendState.sourceBlendRGB != defaultBlendState.sourceBlendRGB ||
-            currentBlendState.destBlendRGB != defaultBlendState.destBlendRGB ||
-            currentBlendState.sourceBlendAlpha != defaultBlendState.sourceBlendAlpha ||
-            currentBlendState.destBlendAlpha != defaultBlendState.destBlendAlpha)
+        if (currentBlend.getSrcColorIndexed(0) != defaultBlend.getSrcColorIndexed(0) ||
+            currentBlend.getDstColorIndexed(0) != defaultBlend.getDstColorIndexed(0) ||
+            currentBlend.getSrcAlphaIndexed(0) != defaultBlend.getSrcAlphaIndexed(0) ||
+            currentBlend.getDstAlphaIndexed(0) != defaultBlend.getDstAlphaIndexed(0))
         {
+            GLenum srcColor = ToGLenum(currentBlend.getSrcColorIndexed(0));
+            GLenum dstColor = ToGLenum(currentBlend.getDstColorIndexed(0));
+            GLenum srcAlpha = ToGLenum(currentBlend.getSrcAlphaIndexed(0));
+            GLenum dstAlpha = ToGLenum(currentBlend.getDstAlphaIndexed(0));
+
             if (context->isGLES1())
             {
                 // Even though their states are tracked independently, in GLES1 blendAlpha
                 // and blendRGB cannot be set separately and are always equal
-                cap(CaptureBlendFunc(replayState, true, currentBlendState.sourceBlendRGB,
-                                     currentBlendState.destBlendRGB));
+                cap(CaptureBlendFunc(replayState, true, srcColor, dstColor));
                 Capture(&resetCalls[angle::EntryPoint::GLBlendFunc],
-                        CaptureBlendFunc(replayState, true, currentBlendState.sourceBlendRGB,
-                                         currentBlendState.destBlendRGB));
+                        CaptureBlendFunc(replayState, true, srcColor, dstColor));
             }
             else
             {
                 // Always use BlendFuncSeparate for non-GLES1 as it covers all cases
-                cap(CaptureBlendFuncSeparate(replayState, true, currentBlendState.sourceBlendRGB,
-                                             currentBlendState.destBlendRGB,
-                                             currentBlendState.sourceBlendAlpha,
-                                             currentBlendState.destBlendAlpha));
+                cap(CaptureBlendFuncSeparate(replayState, true, srcColor, dstColor, srcAlpha,
+                                             dstAlpha));
                 Capture(&resetCalls[angle::EntryPoint::GLBlendFuncSeparate],
-                        CaptureBlendFuncSeparate(
-                            replayState, true, currentBlendState.sourceBlendRGB,
-                            currentBlendState.destBlendRGB, currentBlendState.sourceBlendAlpha,
-                            currentBlendState.destBlendAlpha));
+                        CaptureBlendFuncSeparate(replayState, true, srcColor, dstColor, srcAlpha,
+                                                 dstAlpha));
             }
         }
 
-        if (currentBlendState.blendEquationRGB != defaultBlendState.blendEquationRGB ||
-            currentBlendState.blendEquationAlpha != defaultBlendState.blendEquationAlpha)
+        if (currentBlend.getEquationColorIndexed(0) != defaultBlend.getEquationColorIndexed(0) ||
+            currentBlend.getEquationAlphaIndexed(0) != defaultBlend.getEquationAlphaIndexed(0))
         {
+            GLenum eqColor = ToGLenum(currentBlend.getEquationColorIndexed(0));
+            GLenum eqAlpha = ToGLenum(currentBlend.getEquationAlphaIndexed(0));
+
             // Similarly to BlendFunc, using BlendEquation in some cases complicates Reset.
-            cap(CaptureBlendEquationSeparate(replayState, true, currentBlendState.blendEquationRGB,
-                                             currentBlendState.blendEquationAlpha));
-            Capture(
-                &resetCalls[angle::EntryPoint::GLBlendEquationSeparate],
-                CaptureBlendEquationSeparate(replayState, true, currentBlendState.blendEquationRGB,
-                                             currentBlendState.blendEquationAlpha));
+            cap(CaptureBlendEquationSeparate(replayState, true, eqColor, eqAlpha));
+            Capture(&resetCalls[angle::EntryPoint::GLBlendEquationSeparate],
+                    CaptureBlendEquationSeparate(replayState, true, eqColor, eqAlpha));
         }
 
-        if (currentBlendState.colorMaskRed != defaultBlendState.colorMaskRed ||
-            currentBlendState.colorMaskGreen != defaultBlendState.colorMaskGreen ||
-            currentBlendState.colorMaskBlue != defaultBlendState.colorMaskBlue ||
-            currentBlendState.colorMaskAlpha != defaultBlendState.colorMaskAlpha)
+        bool defaultColorMaskRed, defaultColorMaskGreen, defaultColorMaskBlue,
+            defaultColorMaskAlpha;
+        defaultBlend.getColorMaskIndexed(0, &defaultColorMaskRed, &defaultColorMaskGreen,
+                                         &defaultColorMaskBlue, &defaultColorMaskAlpha);
+
+        bool currentColorMaskRed, currentColorMaskGreen, currentColorMaskBlue,
+            currentColorMaskAlpha;
+        currentBlend.getColorMaskIndexed(0, &currentColorMaskRed, &currentColorMaskGreen,
+                                         &currentColorMaskBlue, &currentColorMaskAlpha);
+
+        if (currentColorMaskRed != defaultColorMaskRed ||
+            currentColorMaskGreen != defaultColorMaskGreen ||
+            currentColorMaskBlue != defaultColorMaskBlue ||
+            currentColorMaskAlpha != defaultColorMaskAlpha)
         {
-            cap(CaptureColorMask(replayState, true,
-                                 gl::ConvertToGLBoolean(currentBlendState.colorMaskRed),
-                                 gl::ConvertToGLBoolean(currentBlendState.colorMaskGreen),
-                                 gl::ConvertToGLBoolean(currentBlendState.colorMaskBlue),
-                                 gl::ConvertToGLBoolean(currentBlendState.colorMaskAlpha)));
+            cap(CaptureColorMask(replayState, true, gl::ConvertToGLBoolean(currentColorMaskRed),
+                                 gl::ConvertToGLBoolean(currentColorMaskGreen),
+                                 gl::ConvertToGLBoolean(currentColorMaskBlue),
+                                 gl::ConvertToGLBoolean(currentColorMaskAlpha)));
             Capture(&resetCalls[angle::EntryPoint::GLColorMask],
-                    CaptureColorMask(replayState, true,
-                                     gl::ConvertToGLBoolean(currentBlendState.colorMaskRed),
-                                     gl::ConvertToGLBoolean(currentBlendState.colorMaskGreen),
-                                     gl::ConvertToGLBoolean(currentBlendState.colorMaskBlue),
-                                     gl::ConvertToGLBoolean(currentBlendState.colorMaskAlpha)));
+                    CaptureColorMask(replayState, true, gl::ConvertToGLBoolean(currentColorMaskRed),
+                                     gl::ConvertToGLBoolean(currentColorMaskGreen),
+                                     gl::ConvertToGLBoolean(currentColorMaskBlue),
+                                     gl::ConvertToGLBoolean(currentColorMaskAlpha)));
         }
     }
     else
     {
         // Otherwise, we must use EXT_draw_buffers_indexed features to set them independently
-        const gl::BlendStateExt &defaultBlend = replayState.getBlendStateExt();
-        const gl::BlendStateExt &currentBlend = apiState.getBlendStateExt();
-
         for (int idx = 0; idx < currentBlend.getDrawBufferCount(); idx++)
         {
             if (currentBlend.getEnabledMask().test(idx) != defaultBlend.getEnabledMask().test(idx))
@@ -5765,62 +6010,79 @@ void CaptureMidExecutionSetup(const gl::Context *context,
     gl::PixelPackState &currentPackState = replayState.getPackState();
     if (currentPackState.alignment != apiState.getPackAlignment())
     {
-        cap(CapturePixelStorei(replayState, true, GL_PACK_ALIGNMENT, apiState.getPackAlignment()));
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::PackAlignment,
+                               apiState.getPackAlignment()));
         currentPackState.alignment = apiState.getPackAlignment();
     }
 
     if (currentPackState.rowLength != apiState.getPackRowLength())
     {
-        cap(CapturePixelStorei(replayState, true, GL_PACK_ROW_LENGTH, apiState.getPackRowLength()));
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::PackRowLength,
+                               apiState.getPackRowLength()));
         currentPackState.rowLength = apiState.getPackRowLength();
     }
 
     if (currentPackState.skipRows != apiState.getPackSkipRows())
     {
-        cap(CapturePixelStorei(replayState, true, GL_PACK_SKIP_ROWS, apiState.getPackSkipRows()));
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::PackSkipRows,
+                               apiState.getPackSkipRows()));
         currentPackState.skipRows = apiState.getPackSkipRows();
     }
 
     if (currentPackState.skipPixels != apiState.getPackSkipPixels())
     {
-        cap(CapturePixelStorei(replayState, true, GL_PACK_SKIP_PIXELS,
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::PackSkipPixels,
                                apiState.getPackSkipPixels()));
         currentPackState.skipPixels = apiState.getPackSkipPixels();
     }
 
-    // We set unpack alignment above, no need to change it here
+    // Ensure the unpack alignment is always reset to its initial value during the replay reset
+    // to prevent data corruption for the next iterations.
+    GLint contextUnpackAlignment = apiState.getUnpackState().alignment;
+    Capture(&resetCalls[angle::EntryPoint::GLPixelStorei],
+            CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackAlignment,
+                               contextUnpackAlignment));
+
+    // We set unpack alignment above to 1 for texture capture, no need to change it here.
     ASSERT(currentUnpackState.alignment == 1);
+    if (currentUnpackState.alignment != contextUnpackAlignment)
+    {
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackAlignment,
+                               contextUnpackAlignment));
+        replayState.getMutablePrivateStateForCapture()->setUnpackAlignment(contextUnpackAlignment);
+    }
+
     if (currentUnpackState.rowLength != apiState.getUnpackRowLength())
     {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_ROW_LENGTH,
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackRowLength,
                                apiState.getUnpackRowLength()));
         currentUnpackState.rowLength = apiState.getUnpackRowLength();
     }
 
     if (currentUnpackState.skipRows != apiState.getUnpackSkipRows())
     {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_SKIP_ROWS,
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackSkipRows,
                                apiState.getUnpackSkipRows()));
         currentUnpackState.skipRows = apiState.getUnpackSkipRows();
     }
 
     if (currentUnpackState.skipPixels != apiState.getUnpackSkipPixels())
     {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_SKIP_PIXELS,
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackSkipPixels,
                                apiState.getUnpackSkipPixels()));
         currentUnpackState.skipPixels = apiState.getUnpackSkipPixels();
     }
 
     if (currentUnpackState.imageHeight != apiState.getUnpackImageHeight())
     {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_IMAGE_HEIGHT,
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackImageHeight,
                                apiState.getUnpackImageHeight()));
         currentUnpackState.imageHeight = apiState.getUnpackImageHeight();
     }
 
     if (currentUnpackState.skipImages != apiState.getUnpackSkipImages())
     {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_SKIP_IMAGES,
+        cap(CapturePixelStorei(replayState, true, gl::PackUnpackParameter::UnpackSkipImages,
                                apiState.getUnpackSkipImages()));
         currentUnpackState.skipImages = apiState.getUnpackSkipImages();
     }
@@ -5882,23 +6144,25 @@ void CaptureMidExecutionSetup(const gl::Context *context,
     // Clean up the replay state.
     replayState.reset(context);
 
-    GLint contextUnpackAlignment = context->getState().getUnpackState().alignment;
-    if (currentUnpackState.alignment != contextUnpackAlignment)
-    {
-        cap(CapturePixelStorei(replayState, true, GL_UNPACK_ALIGNMENT, contextUnpackAlignment));
-        replayState.getMutablePrivateStateForCapture()->setUnpackAlignment(contextUnpackAlignment);
-    }
-
     if (validationEnabled)
     {
         CaptureValidateSerializedState(context, setupCalls);
     }
 }
 
-bool SkipCall(EntryPoint entryPoint)
+bool SkipCall(const CallCapture &call)
 {
-    switch (entryPoint)
+    // Skip capture of fixture-injected calls to keep retraces clean
+    if (MaybeSkipCapture(call) || g_skipCapture)
     {
+        return true;
+    }
+
+    switch (call.entryPoint)
+    {
+        case EntryPoint::EGLDebugMessageControlKHR:
+        case EntryPoint::EGLLabelObjectKHR:
+        case EntryPoint::EGLQueryDebugKHR:
         case EntryPoint::GLDebugMessageCallback:
         case EntryPoint::GLDebugMessageCallbackKHR:
         case EntryPoint::GLDebugMessageControl:
@@ -5922,6 +6186,7 @@ bool SkipCall(EntryPoint entryPoint)
         case EntryPoint::GLPushDebugGroupKHR:
         case EntryPoint::GLPushGroupMarkerEXT:
             // Purposefully skip entry points from:
+            // - EGL_KHR_debug
             // - KHR_debug
             // - EXT_debug_label
             // - EXT_debug_marker
@@ -6042,7 +6307,8 @@ CoherentBuffer::CoherentBuffer(uintptr_t start,
     mProtectionRange.size = protectionEnd - mProtectionRange.start;
     mPageCount            = mProtectionRange.size / pageSize;
 
-    mProtectionStartPage = mProtectionRange.start / mPageSize;
+    // Untag page index while keeping pointer tags on mRange for memory accesses.
+    mProtectionStartPage = UntagAddress(mProtectionRange.start) / mPageSize;
     mProtectionEndPage   = mProtectionStartPage + mPageCount;
 
     mDirtyPages = std::vector<bool>(mPageCount);
@@ -6247,87 +6513,7 @@ void CoherentBuffer::removeProtection(PageSharingType sharingType)
 
 bool CoherentBufferTracker::canProtectDirectly(gl::Context *context)
 {
-    gl::BufferID bufferId;
-    if (!context->createBuffer(&bufferId))
-    {
-        ERR() << "Failed to allocate buffer ID.";
-    }
-
-    gl::BufferBinding targetPacked = gl::BufferBinding::Array;
-    context->bindBuffer(targetPacked, bufferId);
-
-    // Allocate 2 pages so we will always have a full aligned page to protect
-    GLsizei size = static_cast<GLsizei>(mPageSize * 2);
-
-    context->bufferStorage(targetPacked, size, nullptr,
-                           GL_DYNAMIC_STORAGE_BIT_EXT | GL_MAP_WRITE_BIT |
-                               GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT);
-
-    gl::Buffer *buffer = context->getBuffer(bufferId);
-
-    angle::Result result = buffer->mapRange(
-        context, 0, size, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT);
-    if (result != angle::Result::Continue)
-    {
-        ERR() << "Failed to mapRange of buffer.";
-    }
-
-    void *map = buffer->getMapPointer();
-    if (map == nullptr)
-    {
-        ERR() << "Failed to getMapPointer of buffer.";
-    }
-
-    // Test mprotect
-    auto start = reinterpret_cast<uintptr_t>(map);
-
-    // Only protect a whole page inside the allocated memory
-    uintptr_t protectionStart = rx::roundUpPow2(start, mPageSize);
-    uintptr_t protectionEnd   = protectionStart + mPageSize;
-
-    ASSERT(protectionStart < protectionEnd);
-
-    angle::PageFaultCallback callback = [](uintptr_t address) {
-        return angle::PageFaultHandlerRangeType::InRange;
-    };
-
-    std::unique_ptr<angle::PageFaultHandler> handler(CreatePageFaultHandler(callback));
-
-    if (!handler->enable())
-    {
-        GLboolean unmapResult;
-        if (buffer->unmap(context, &unmapResult) != angle::Result::Continue)
-        {
-            ERR() << "Could not unmap buffer.";
-        }
-        context->bindBuffer(targetPacked, {0});
-
-        // Page fault handler could not be enabled, memory can't be protected directly.
-        return false;
-    }
-
-    size_t protectionSize = protectionEnd - protectionStart;
-
-    ASSERT(protectionSize == mPageSize);
-
-    bool canProtect = angle::ProtectMemory(protectionStart, protectionSize);
-    if (canProtect)
-    {
-        angle::UnprotectMemory(protectionStart, protectionSize);
-    }
-
-    // Clean up
-    handler->disable();
-
-    GLboolean unmapResult;
-    if (buffer->unmap(context, &unmapResult) != angle::Result::Continue)
-    {
-        ERR() << "Could not unmap buffer.";
-    }
-    context->bindBuffer(targetPacked, {0});
-    context->deleteBuffer(buffer->id());
-
-    return canProtect;
+    return context->canProtectCoherentMemoryDirectly();
 }
 
 PageFaultHandlerRangeType CoherentBufferTracker::handleWrite(uintptr_t address)
@@ -6356,27 +6542,7 @@ HashMap<std::shared_ptr<CoherentBuffer>, size_t> CoherentBufferTracker::getBuffe
 {
     HashMap<std::shared_ptr<CoherentBuffer>, size_t> foundPages;
 
-#if defined(ANGLE_PLATFORM_ANDROID)
-    size_t page;
-    if (mShadowMemoryEnabled)
-    {
-        // Starting with Android 11 heap pointers get a tag which is stripped by the POSIX mprotect
-        // callback. We need to add this tag manually to the untagged pointer in order to determine
-        // the corresponding page.
-        // See: https://source.android.com/docs/security/test/tagged-pointers
-        // TODO(http://anglebug.com/42265874): Determine when heap pointer tagging is not enabled.
-        constexpr unsigned long long POINTER_TAG = 0xb400000000000000;
-        unsigned long long taggedAddress         = address | POINTER_TAG;
-        page                                     = static_cast<size_t>(taggedAddress / mPageSize);
-    }
-    else
-    {
-        // VMA allocated memory pointers are not tagged.
-        page = address / mPageSize;
-    }
-#else
-    size_t page = address / mPageSize;
-#endif
+    size_t page = UntagAddress(address) / mPageSize;
 
     for (const auto &pair : mBuffers)
     {
@@ -6754,6 +6920,28 @@ void FrameCaptureShared::trackTextureUpdate(const gl::Context *context, const Ca
         .setModifiedResource(id);
 }
 
+void FrameCaptureShared::trackTextureStateUpdate(const gl::Context *context,
+                                                 const CallCapture &call)
+{
+    // Parameter calls have TextureType as the first argument.
+    gl::TextureType textureType =
+        call.params.getParam("targetPacked", ParamType::TTextureType, 0).value.TextureTypeVal;
+    gl::Texture *texture = context->getState().getTargetTexture(textureType);
+    GLuint id            = texture->id().value;
+
+    GLenum pname     = call.params.getParam("pname", ParamType::TGLenum, 1).value.GLenumVal;
+    auto &paramCalls = mResourceTracker.getTextureParameterResetCalls();
+    auto texIter     = paramCalls.find(id);
+    if (texIter != paramCalls.end())
+    {
+        auto paramIter = texIter->second.find(pname);
+        if (paramIter != texIter->second.end())
+        {
+            paramIter->second.isDirty = true;
+        }
+    }
+}
+
 // Identify and mark texture-based framebuffer attachments as modified
 void FrameCaptureShared::trackFramebufferAttachmentUpdate(const gl::Context *context,
                                                           const CallCapture &call)
@@ -7121,6 +7309,28 @@ void FrameCaptureShared::captureCustomMapBufferFromContext(const gl::Context *co
     CaptureCustomMapBuffer(entryPointName, call, callsOut, buffer->id());
 }
 
+// Drop wait/destroy calls on sync IDs for which the creation was never seen by capture, as when
+// AR apps import sync objects from the camera process. If the sync object is not recognized,
+// skip the Sync call and add a trace comment instead
+bool FilterImportedSyncs(bool captureActive,
+                         GLuint syncID,
+                         bool emitted,
+                         const char *api,
+                         const CallCapture &inCall,
+                         std::vector<CallCapture> &outCalls)
+{
+    if (!captureActive || syncID == 0 || emitted)
+    {
+        return false;
+    }
+    std::stringstream msg;
+    msg << "Dropping " << GetEntryPointName(inCall.entryPoint) << " on possibly external " << api
+        << " sync ID " << syncID;
+    AddComment(&outCalls, msg.str());
+    WARN() << msg.str();
+    return true;
+}
+
 void FrameCaptureShared::maybeOverrideEntryPoint(const gl::Context *context,
                                                  CallCapture &inCall,
                                                  std::vector<CallCapture> &outCalls)
@@ -7185,17 +7395,18 @@ void FrameCaptureShared::maybeOverrideEntryPoint(const gl::Context *context,
             break;
         }
         case EntryPoint::EGLCreateImage:
-        {
-            const egl::Image *eglImage = GetImageFromParam(context, inCall.params.getReturnValue());
-            CaptureCustomCreateEGLImage(context, "CreateEGLImage", eglImage->getWidth(),
-                                        eglImage->getHeight(), inCall, outCalls);
-            break;
-        }
         case EntryPoint::EGLCreateImageKHR:
         {
-            const egl::Image *eglImage = GetImageFromParam(context, inCall.params.getReturnValue());
-            CaptureCustomCreateEGLImage(context, "CreateEGLImageKHR", eglImage->getWidth(),
-                                        eglImage->getHeight(), inCall, outCalls);
+            // If there is no image, e.g. because the call failed, there is nothing to replay.
+            size_t width  = 0;
+            size_t height = 0;
+            if (GetCreatedImageSize(context, inCall.params.getReturnValue(), &width, &height))
+            {
+                const char *name = inCall.entryPoint == EntryPoint::EGLCreateImage
+                                       ? "CreateEGLImage"
+                                       : "CreateEGLImageKHR";
+                CaptureCustomCreateEGLImage(context, name, width, height, inCall, outCalls);
+            }
             break;
         }
         case EntryPoint::EGLDestroyImage:
@@ -7226,6 +7437,45 @@ void FrameCaptureShared::maybeOverrideEntryPoint(const gl::Context *context,
         case EntryPoint::EGLCreateNativeClientBufferANDROID:
         {
             CaptureCustomCreateNativeClientbuffer(inCall, outCalls);
+            break;
+        }
+        case EntryPoint::GLWaitSync:
+        case EntryPoint::GLDeleteSync:
+        {
+            gl::SyncID syncID =
+                inCall.params.getParam("syncPacked", ParamType::TSyncID, 0).value.SyncIDVal;
+            if (!FilterImportedSyncs(isCaptureActive(), syncID.value, isGLSyncEmitted(syncID), "GL",
+                                     inCall, outCalls))
+            {
+                outCalls.emplace_back(std::move(inCall));
+            }
+            break;
+        }
+        case EntryPoint::GLClientWaitSync:
+        {
+            gl::SyncID syncID =
+                inCall.params.getParam("syncPacked", ParamType::TSyncID, 0).value.SyncIDVal;
+            if (!FilterImportedSyncs(isCaptureActive(), syncID.value, isGLSyncEmitted(syncID), "GL",
+                                     inCall, outCalls))
+            {
+                CaptureCustomClientWaitSync(inCall, outCalls);
+            }
+            break;
+        }
+        case EntryPoint::EGLWaitSync:
+        case EntryPoint::EGLWaitSyncKHR:
+        case EntryPoint::EGLClientWaitSync:
+        case EntryPoint::EGLClientWaitSyncKHR:
+        case EntryPoint::EGLDestroySync:
+        case EntryPoint::EGLDestroySyncKHR:
+        {
+            egl::SyncID syncID =
+                inCall.params.getParam("syncPacked", ParamType::Tegl_SyncID, 1).value.egl_SyncIDVal;
+            if (!FilterImportedSyncs(isCaptureActive(), syncID.value, isEGLSyncEmitted(syncID),
+                                     "EGL", inCall, outCalls))
+            {
+                outCalls.emplace_back(std::move(inCall));
+            }
             break;
         }
         default:
@@ -7267,6 +7517,18 @@ void FrameCaptureShared::maybeSetSyncPoint(CallCapture &inCall)
         case EntryPoint::GLDeleteShader:
         case EntryPoint::GLDeleteProgram:
         case EntryPoint::GLLinkProgram:
+        case EntryPoint::GLWaitSync:
+        case EntryPoint::GLClientWaitSync:
+        case EntryPoint::GLDeleteSync:
+        case EntryPoint::EGLCreateSync:
+        case EntryPoint::EGLCreateSyncKHR:
+        case EntryPoint::EGLWaitSync:
+        case EntryPoint::EGLWaitSyncKHR:
+        case EntryPoint::EGLClientWaitSync:
+        case EntryPoint::EGLClientWaitSyncKHR:
+        case EntryPoint::EGLDestroySync:
+        case EntryPoint::EGLDestroySyncKHR:
+        case EntryPoint::GLEGLImageTargetTexture2DOES:
         {
             inCall.isSyncPoint = true;
             break;
@@ -7450,6 +7712,11 @@ void FrameCaptureShared::maybeCapturePreCallUpdates(
         case EntryPoint::GLBindFramebuffer:
         case EntryPoint::GLBindFramebufferOES:
             maybeGenResourceOnBind<gl::FramebufferID>(context, call);
+            if (isCaptureActive())
+            {
+                context->getFrameCapture()->getStateResetHelper().setEntryPointDirty(
+                    EntryPoint::GLBindFramebuffer);
+            }
             break;
 
         case EntryPoint::GLGenRenderbuffers:
@@ -7989,8 +8256,27 @@ void FrameCaptureShared::maybeCapturePreCallUpdates(
                     .value.TextureTypeVal;
             egl::ImageID imageID =
                 call.params.getParam("imagePacked", ParamType::TImageID, 1).value.ImageIDVal;
-            mResourceTracker.getTextureIDToImageTable().insert(std::pair<GLuint, egl::ImageID>(
-                context->getState().getTargetTexture(target)->getId(), imageID));
+            GLuint textureID            = context->getState().getTargetTexture(target)->getId();
+            auto &textureIDToImageTable = mResourceTracker.getTextureIDToImageTable();
+            auto existingBinding        = textureIDToImageTable.find(textureID);
+            if (isCaptureActive() && existingBinding != textureIDToImageTable.end() &&
+                existingBinding->second != imageID)
+            {
+                const ResourceSet &startingTextures =
+                    mResourceTracker.getTrackedResource(context->id(), ResourceIDType::Texture)
+                        .getStartingResources();
+                const ResourceSet &startingImages =
+                    mResourceTracker.getTrackedResource(context->id(), ResourceIDType::Image)
+                        .getStartingResources();
+                // Only restore bindings between a starting texture and starting image
+                if (startingTextures.count(textureID) > 0 &&
+                    startingImages.count(existingBinding->second.value) > 0)
+                {
+                    mResourceTracker.getExternalImageBindingsToRestore()[context->id()].insert(
+                        textureID);
+                }
+            }
+            textureIDToImageTable.insert(std::pair<GLuint, egl::ImageID>(textureID, imageID));
             break;
         }
 
@@ -8039,6 +8325,8 @@ void FrameCaptureShared::maybeCapturePreCallUpdates(
                 }
             }
 
+            mResourceTracker.getImageDataMap().erase(eglImageID);
+
             FrameCaptureShared *frameCaptureShared =
                 context->getShareGroup()->getFrameCaptureShared();
             if (frameCaptureShared->isCaptureActive())
@@ -8057,6 +8345,18 @@ void FrameCaptureShared::maybeCapturePreCallUpdates(
             if (frameCaptureShared->isCaptureActive())
             {
                 handleGennedResource(context, eglSyncID);
+                markEGLSyncEmitted(eglSyncID);
+            }
+            break;
+        }
+        case EntryPoint::GLFenceSync:
+        {
+            gl::SyncID syncID = call.params.getReturnValue().value.SyncIDVal;
+            FrameCaptureShared *frameCaptureShared =
+                context->getShareGroup()->getFrameCaptureShared();
+            if (frameCaptureShared->isCaptureActive())
+            {
+                markGLSyncEmitted(syncID);
             }
             break;
         }
@@ -8091,6 +8391,13 @@ void FrameCaptureShared::maybeCapturePreCallUpdates(
     {
         // If this call modified texture contents, track it for possible reset
         trackTextureUpdate(context, call);
+    }
+
+    if (IsTextureStateUpdate(call))
+    {
+        // If this call modified texture parameters, track them for possible reset, even if the
+        // texture content remains the same.
+        trackTextureStateUpdate(context, call);
     }
 
     if (IsFramebufferUpdate(call))
@@ -8264,7 +8571,7 @@ void FrameCaptureShared::updateResourceCountsFromCallCapture(const CallCapture &
 
 void FrameCaptureShared::captureCall(gl::Context *context, CallCapture &&inCall, bool isCallValid)
 {
-    if (SkipCall(inCall.entryPoint))
+    if (SkipCall(inCall))
     {
         return;
     }
@@ -8378,6 +8685,66 @@ void FrameCaptureShared::maybeCapturePostCallUpdates(const gl::Context *context)
                 context->getProgramResolveLink(param.value.ShaderProgramIDVal);
             CaptureUpdateUniformLocations(program, &mFrameCalls);
             CaptureUpdateUniformBlockIndexes(program, &mFrameCalls);
+            break;
+        }
+        case EntryPoint::GLEGLImageTargetTexture2DOES:
+        {
+            gl::TextureType target =
+                lastCall.params.getParam("targetPacked", ParamType::TTextureType, 0)
+                    .value.TextureTypeVal;
+            egl::ImageID imageID =
+                lastCall.params.getParam("imagePacked", ParamType::TImageID, 1).value.ImageIDVal;
+
+            gl::Texture *texture = context->getState().getTargetTexture(target);
+            if (!texture || !texture->isEGLImageTarget())
+            {
+                break;
+            }
+
+            gl::TextureTarget texTarget = gl::NonCubeTextureTypeToTarget(target);
+            size_t width                = texture->getWidth(texTarget, 0);
+            size_t height               = texture->getHeight(texTarget, 0);
+
+            // Try to read back AHB contents. External textures are normally unreadable in
+            // GLES but the ANGLE Vulkan backend supports this. If unsupported, output
+            // UpdateEGLImageData(..., nullptr) which will then default to a fallback green
+            // placeholder texture.
+            bool imageDataCaptured = false;
+            if (context->getExtensions().getImageANGLE)
+            {
+                std::vector<uint8_t> imagePixels(width * height * 4);
+                gl::PixelPackState packState;
+                packState.alignment = 1;
+                if (texture->getTexImage(context, packState, nullptr, texTarget, 0, GL_RGBA,
+                                         GL_UNSIGNED_BYTE,
+                                         imagePixels.data()) == angle::Result::Continue)
+                {
+                    mResourceTracker.getImageDataMap()[imageID] = std::move(imagePixels);
+                    imageDataCaptured                           = true;
+                }
+            }
+
+            ParamBuffer params;
+            params.addValueParam("imageID", ParamType::TGLuint, imageID.value);
+            params.addValueParam("width", ParamType::TGLsizei, static_cast<GLsizei>(width));
+            params.addValueParam("height", ParamType::TGLsizei, static_cast<GLsizei>(height));
+
+            ParamCapture pixelsParam("pixels", ParamType::TvoidConstPointer);
+            if (imageDataCaptured)
+            {
+                auto &storedImagePixels               = mResourceTracker.getImageDataMap()[imageID];
+                pixelsParam.value.voidConstPointerVal = storedImagePixels.data();
+                pixelsParam.data.push_back(storedImagePixels);
+            }
+            else
+            {
+                pixelsParam.value.voidConstPointerVal = nullptr;
+            }
+            params.addParam(std::move(pixelsParam));
+
+            // Insert UpdateEGLImageData so the EGLImage and data are valid for the
+            // glEGLImageTargetTexture2DOES() bind call
+            mFrameCalls.emplace(mFrameCalls.end() - 1, "UpdateEGLImageData", std::move(params));
             break;
         }
         case EntryPoint::GLUseProgram:
@@ -8743,9 +9110,9 @@ void FrameCaptureShared::runMidExecutionCapture(gl::Context *mainContext)
 
     const gl::State &contextState = mainContext->getState();
     gl::State mainContextReplayState(
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, contextState.getClientVersion(),
-        false, true, true, true, false, EGL_CONTEXT_PRIORITY_MEDIUM_IMG,
-        contextState.hasRobustAccess(), contextState.hasProtectedContent(), false, false);
+        nullptr, nullptr, nullptr, nullptr, nullptr, contextState.getClientVersion(), false, true,
+        true, true, false, EGL_CONTEXT_PRIORITY_MEDIUM_IMG, contextState.hasRobustAccess(),
+        contextState.hasProtectedContent(), false, false);
     mainContextReplayState.initializeForCapture(mainContext);
 
     CaptureShareGroupMidExecutionSetup(mainContext, &mShareGroupSetupCalls, &mResourceTracker,
@@ -8757,14 +9124,14 @@ void FrameCaptureShared::runMidExecutionCapture(gl::Context *mainContext)
     egl::Surface *draw    = mainContext->getCurrentDrawSurface();
     egl::Surface *read    = mainContext->getCurrentReadSurface();
 
-    for (auto shareContext : shareGroup->getContexts())
+    for (gl::Context *shareContext : GetOrderedShareGroupContexts(shareGroup))
     {
-        FrameCapture *frameCapture = shareContext.second->getFrameCapture();
+        FrameCapture *frameCapture = shareContext->getFrameCapture();
         ASSERT(frameCapture->getSetupCalls().empty());
 
-        if (shareContext.second->id() == mainContext->id())
+        if (shareContext->id() == mainContext->id())
         {
-            CaptureMidExecutionSetup(shareContext.second, &frameCapture->getSetupCalls(),
+            CaptureMidExecutionSetup(shareContext, &frameCapture->getSetupCalls(),
                                      frameCapture->getStateResetHelper(), &mShareGroupSetupCalls,
                                      &mResourceIDToSetupCalls, &mResourceTracker,
                                      mainContextReplayState, mValidateSerializedState);
@@ -8786,21 +9153,32 @@ void FrameCaptureShared::runMidExecutionCapture(gl::Context *mainContext)
         }
         else
         {
-            const gl::State &shareContextState = shareContext.second->getState();
-            gl::State auxContextReplayState(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            const gl::State &shareContextState = shareContext->getState();
+            gl::State auxContextReplayState(nullptr, nullptr, nullptr, nullptr, nullptr,
                                             shareContextState.getClientVersion(), false, true, true,
                                             true, false, EGL_CONTEXT_PRIORITY_MEDIUM_IMG,
                                             shareContextState.hasRobustAccess(),
                                             shareContextState.hasProtectedContent(), false, false);
-            auxContextReplayState.initializeForCapture(shareContext.second);
+            auxContextReplayState.initializeForCapture(shareContext);
 
-            egl::Error error = shareContext.second->makeCurrent(display, draw, read);
-            if (error.isError())
+            // If shareContext is already current on another thread, it already has its own default
+            // framebuffer, surface bindings (if any), and backend make-current state initialized.
+            // Calling makeCurrent()/unMakeCurrent() here would access its unlocked surfaces
+            // (violating Surface -> ContextMutex lock order) and tear down the other thread's
+            // active surface and backend state.
+            const bool needMakeCurrent = !shareContext->isCurrentOnAnyThread();
+            if (needMakeCurrent)
             {
-                INFO() << "MEC unable to make secondary context current";
+                ASSERT(shareContext->getCurrentDrawSurface() == nullptr &&
+                       shareContext->getCurrentReadSurface() == nullptr);
+                egl::Error error = shareContext->makeCurrent(display, draw, read);
+                if (error.isError())
+                {
+                    INFO() << "MEC unable to make secondary context current";
+                }
             }
 
-            CaptureMidExecutionSetup(shareContext.second, &frameCapture->getSetupCalls(),
+            CaptureMidExecutionSetup(shareContext, &frameCapture->getSetupCalls(),
                                      frameCapture->getStateResetHelper(), &mShareGroupSetupCalls,
                                      &mResourceIDToSetupCalls, &mResourceTracker,
                                      auxContextReplayState, mValidateSerializedState);
@@ -8808,12 +9186,27 @@ void FrameCaptureShared::runMidExecutionCapture(gl::Context *mainContext)
             scanSetupCalls(frameCapture->getSetupCalls());
 
             WriteAuxiliaryContextCppSetupReplay(
-                mReplayWriter, mCompression, mOutDirectory, shareContext.second, mCaptureLabel, 1,
+                mReplayWriter, mCompression, mOutDirectory, shareContext, mCaptureLabel, 1,
                 frameCapture->getSetupCalls(), &mBinaryData, mSerializeStateEnabled, *this,
                 &mResourceIDBufferSize);
+
+            if (needMakeCurrent)
+            {
+                // Release the previously-bound window surface so the side context does not keep a
+                // reference. Otherwise surface's isCurrentOnAnyThread() stays true and the app's
+                // other thread gets EGL_BAD_ACCESS "Surface can only be current on one thread" when
+                // trying to get the surface on capture start, leading to lost context/bad
+                // glBindFramebuffer calls
+                egl::Error unmakeError = shareContext->unMakeCurrent();
+                if (unmakeError.isError())
+                {
+                    INFO() << "MEC unMakeCurrent failed on secondary context "
+                           << shareContext->id().value;
+                }
+            }
         }
         // Track that this context was created before MEC started
-        mActiveContexts.insert(shareContext.first);
+        mActiveContexts.insert(shareContext->id().value);
     }
 
     egl::Error error = mainContext->makeCurrent(display, draw, read);
@@ -8825,6 +9218,9 @@ void FrameCaptureShared::runMidExecutionCapture(gl::Context *mainContext)
 
 void FrameCaptureShared::onEndFrame(gl::Context *context)
 {
+    // Grab the frame-capture mutex to avoid GL/EGL capture races
+    std::lock_guard<angle::SimpleMutex> lock(mFrameCaptureMutex);
+
     if (!enabled() || mFrameIndex > mCaptureEndFrame)
     {
         setCaptureInactive();
@@ -8981,9 +9377,11 @@ void FrameCaptureShared::onMakeCurrent(const gl::Context *context,
         return;
     }
 
-    // Track the width, height and color space of the draw surface as provided to makeCurrent
+    // Track the width, height, type and color space of the draw surface as provided to
+    // makeCurrent.
     SurfaceParams &params = mDrawSurfaceParams[context->id()];
     params.extents        = gl::Extents(surfaceWidth, surfaceHeight, 1);
+    params.type           = drawSurface->getType();
     params.colorSpace     = egl::FromEGLenum<egl::ColorSpace>(drawSurface->getGLColorspace());
 }
 
@@ -8998,8 +9396,6 @@ void FrameCaptureShared::initalizeTraceStorage()
 void StateResetHelper::setDefaultResetCalls(const gl::Context *context,
                                             angle::EntryPoint entryPoint)
 {
-    static const gl::BlendState kDefaultBlendState;
-
     // Populate default reset calls for entrypoints to support looping to beginning
     switch (entryPoint)
     {
@@ -9030,18 +9426,14 @@ void StateResetHelper::setDefaultResetCalls(const gl::Context *context,
             // non-GLES1 apps as it covers all cases
             if (context->isGLES1())
             {
-                Capture(
-                    &mResetCalls[angle::EntryPoint::GLBlendFunc],
-                    CaptureBlendFunc(context->getState(), true, kDefaultBlendState.sourceBlendRGB,
-                                     kDefaultBlendState.destBlendRGB));
+                Capture(&mResetCalls[angle::EntryPoint::GLBlendFunc],
+                        CaptureBlendFunc(context->getState(), true, GL_ONE, GL_ZERO));
             }
             else
             {
                 Capture(&mResetCalls[angle::EntryPoint::GLBlendFuncSeparate],
-                        CaptureBlendFuncSeparate(
-                            context->getState(), true, kDefaultBlendState.sourceBlendRGB,
-                            kDefaultBlendState.destBlendRGB, kDefaultBlendState.sourceBlendAlpha,
-                            kDefaultBlendState.destBlendAlpha));
+                        CaptureBlendFuncSeparate(context->getState(), true, GL_ONE, GL_ZERO, GL_ONE,
+                                                 GL_ZERO));
             }
             break;
         }
@@ -9052,26 +9444,30 @@ void StateResetHelper::setDefaultResetCalls(const gl::Context *context,
         }
         case angle::EntryPoint::GLBlendEquationSeparate:
         {
-            Capture(&mResetCalls[angle::EntryPoint::GLBlendEquationSeparate],
-                    CaptureBlendEquationSeparate(context->getState(), true,
-                                                 kDefaultBlendState.blendEquationRGB,
-                                                 kDefaultBlendState.blendEquationAlpha));
+            Capture(
+                &mResetCalls[angle::EntryPoint::GLBlendEquationSeparate],
+                CaptureBlendEquationSeparate(context->getState(), true, GL_FUNC_ADD, GL_FUNC_ADD));
             break;
         }
         case angle::EntryPoint::GLColorMask:
         {
-            Capture(&mResetCalls[angle::EntryPoint::GLColorMask],
-                    CaptureColorMask(context->getState(), true,
-                                     gl::ConvertToGLBoolean(kDefaultBlendState.colorMaskRed),
-                                     gl::ConvertToGLBoolean(kDefaultBlendState.colorMaskGreen),
-                                     gl::ConvertToGLBoolean(kDefaultBlendState.colorMaskBlue),
-                                     gl::ConvertToGLBoolean(kDefaultBlendState.colorMaskAlpha)));
+            Capture(
+                &mResetCalls[angle::EntryPoint::GLColorMask],
+                CaptureColorMask(context->getState(), true, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE));
             break;
         }
         case angle::EntryPoint::GLBlendColor:
         {
             Capture(&mResetCalls[angle::EntryPoint::GLBlendColor],
                     CaptureBlendColor(context->getState(), true, 0, 0, 0, 0));
+            break;
+        }
+        case angle::EntryPoint::GLBindFramebuffer:
+        {
+            FramebufferCaptureFuncs framebufferFuncs(context->isGLES1());
+            Capture(
+                &mResetCalls[angle::EntryPoint::GLBindFramebuffer],
+                framebufferFuncs.bindFramebuffer(context->getState(), true, GL_FRAMEBUFFER, {0}));
             break;
         }
         default:
@@ -9263,7 +9659,7 @@ void FrameCaptureShared::writeJSON(const gl::Context *context)
     noSurface.extents.height = 9;
     noSurface.colorSpace     = egl::ColorSpace::sRGB;
 
-    const gl::ContextID contextId           = context->id();
+    const gl::ContextID contextId = context->id();
     const SurfaceParams &surfaceParams =
         mDrawSurfaceParams.find(contextId) != mDrawSurfaceParams.end()
             ? mDrawSurfaceParams.at(contextId)
@@ -9305,10 +9701,12 @@ void FrameCaptureShared::writeJSON(const gl::Context *context)
         json.addScalar("ConfigDepthBits", EGL_DONT_CARE);
         json.addScalar("ConfigStencilBits", EGL_DONT_CARE);
     }
+    json.addBool("IsRobustAccessEnabled", context->isRobustnessEnabled());
     json.addBool("IsBinaryDataCompressed", mCompression);
     json.addBool("AreClientArraysEnabled", glState.areClientArraysEnabled());
     json.addBool("IsBindGeneratesResourcesEnabled", glState.isBindGeneratesResourceEnabled());
     json.addBool("IsWebGLCompatibilityEnabled", glState.isWebGL());
+    json.addBool("IsHardenedContextEnabled", context->isHardenedContext());
     json.addBool("IsRobustResourceInitEnabled", glState.isRobustResourceInitEnabled());
     json.addBool("AreExtensionsEnabled", context->getExtensionsEnabled());
     json.endGroup();
@@ -9514,11 +9912,11 @@ void FrameCaptureShared::writeMainContextCppReplay(const gl::Context *context,
             }
 
             // Setup each of the auxiliary contexts.
-            egl::ShareGroup *shareGroup            = context->getShareGroup();
-            const egl::ContextMap &shareContextMap = shareGroup->getContexts();
-            for (auto shareContext : shareContextMap)
+            const std::vector<gl::Context *> shareContexts =
+                GetOrderedShareGroupContexts(context->getShareGroup());
+            for (gl::Context *shareContext : shareContexts)
             {
-                if (shareContext.first == context->id().value)
+                if (shareContext->id() == context->id())
                 {
                     if (usesMidExecutionCapture())
                     {
@@ -9539,16 +9937,15 @@ void FrameCaptureShared::writeMainContextCppReplay(const gl::Context *context,
                 {
                     // Only call SetupReplayContext for secondary contexts that were current before
                     // MEC started
-                    if (mActiveContexts.find(shareContext.first) != mActiveContexts.end())
+                    if (mActiveContexts.find(shareContext->id().value) != mActiveContexts.end())
                     {
                         // TODO(http://anglebug.com/42264418): Support capture/replay of
                         // eglCreateContext() so this block can be moved into SetupReplayContextXX()
                         // by injecting them into the beginning of the setup call stream.
-                        out << "    CreateContext(" << shareContext.first << ");\n";
+                        out << "    CreateContext(" << shareContext->id().value << ");\n";
 
                         out << "    "
-                            << FmtSetupFunction(kNoPartId, shareContext.second->id(),
-                                                FuncUsage::Call)
+                            << FmtSetupFunction(kNoPartId, shareContext->id(), FuncUsage::Call)
                             << ";\n";
                     }
                 }
@@ -9557,7 +9954,7 @@ void FrameCaptureShared::writeMainContextCppReplay(const gl::Context *context,
 
             // If there are other contexts that were initialized, we need to make the main context
             // current again.
-            if (shareContextMap.size() > 1)
+            if (shareContexts.size() > 1)
             {
                 out << "\n";
                 out << "    eglMakeCurrent(NULL, NULL, NULL, gContextMap2[" << context->id()
@@ -9598,6 +9995,17 @@ void FrameCaptureShared::writeMainContextCppReplay(const gl::Context *context,
         // Track whether we changed contexts during Reset
         bool contextChanged = false;
 
+        stateResetHelper.setCurrentResetActiveTexture(context->getState().getActiveSampler());
+        for (const gl::ContextID &contextID : contextIDs)
+        {
+            egl::ScopedContextRef shareContextRef = context->getDisplay()->getContextRef(contextID);
+            if (gl::Context *shareContext = shareContextRef.get())
+            {
+                shareContext->getFrameCapture()->getStateResetHelper().setCurrentResetActiveTexture(
+                    shareContext->getState().getActiveSampler());
+            }
+        }
+
         // First emit shared object reset, including opaque and context state
         {
             std::stringstream protoStream;
@@ -9608,6 +10016,11 @@ void FrameCaptureShared::writeMainContextCppReplay(const gl::Context *context,
                         << FmtResetFunction(kNoPartId, kSharedContextId, FuncUsage::Prototype);
             bodyStream << protoStream.str() << "\n";
             bodyStream << "{\n";
+
+            // Unpack alignment should be reset before the resources to prevent data corruption for
+            // the next replay iteration.
+            EarlyResetUnpackAlignment(mReplayWriter, bodyStream, headerStream, &mBinaryData,
+                                      stateResetHelper, &mResourceIDBufferSize);
 
             for (ResourceIDType resourceType : AllEnums<ResourceIDType>())
             {
@@ -9664,6 +10077,9 @@ void FrameCaptureShared::writeMainContextCppReplay(const gl::Context *context,
                                         mReplayWriter, resetStream, headerStream, &mResourceTracker,
                                         &mBinaryData, anyResourceReset, &mResourceIDBufferSize);
                 }
+
+                MaybeResetEGLImageBindings(contextID, resetStream, &mResourceTracker,
+                                           &anyResourceReset);
 
                 // Only call eglMakeCurrent if anything was actually reset in the function and the
                 // context differs from current
@@ -9935,6 +10351,15 @@ namespace egl
 {
 angle::ParamCapture CaptureAttributeMap(const egl::AttributeMap &attribMap)
 {
+    // It is common for EGL entrypoints to take NULL attribute lists, for instance
+    // eglCreateImage()
+    if (attribMap.getType() == AttributeMapType::Invalid || attribMap.isEmpty())
+    {
+        angle::ParamCapture paramCapture("attrib_list", angle::ParamType::TEGLintPointer);
+        paramCapture.value.EGLintPointerVal = nullptr;
+        return paramCapture;
+    }
+
     switch (attribMap.getType())
     {
         case AttributeMapType::Attrib:

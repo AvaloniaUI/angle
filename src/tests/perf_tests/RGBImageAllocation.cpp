@@ -7,10 +7,6 @@
 //   GL_RGB8 image allocation and loading using GL_UNSIGNED_BYTE.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "ANGLEPerfTest.h"
 
 #include <iostream>
@@ -111,7 +107,7 @@ void RGBImageAllocationBenchmark::drawBenchmark()
 {
     // Copy the next color data.
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, mTextureSize, mTextureSize, GL_RGB, GL_UNSIGNED_BYTE,
-                    mColors.data() + mOffset);
+                    &mColors[mOffset]);
     glFinish();
     ASSERT_GL_NO_ERROR();
 }

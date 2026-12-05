@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <memory>
+#include <tuple>
 
 #include "common/FastVector.h"
 #include "common/MemoryBuffer.h"
@@ -44,6 +45,33 @@ using TextureRef     = std::shared_ptr<Texture>;
 using TextureWeakRef = std::weak_ptr<Texture>;
 using BufferRef      = std::shared_ptr<Buffer>;
 using BufferWeakRef  = std::weak_ptr<Buffer>;
+
+class BufferSlice
+{
+  public:
+    BufferSlice()                               = default;
+    BufferSlice(const BufferSlice &)            = default;
+    BufferSlice(BufferSlice &&)                 = default;
+    BufferSlice &operator=(const BufferSlice &) = default;
+    BufferSlice &operator=(BufferSlice &&)      = default;
+
+    inline explicit BufferSlice(const BufferRef &buffer);
+
+    bool empty() const { return mSize == 0; }
+    const BufferRef &buffer() const { return mBuffer; }
+    size_t size() const { return mSize; }
+    size_t offset() const { return mOffset; }
+
+    inline BufferSlice subslice(size_t offset, size_t count) const;
+    inline BufferSlice subslice(size_t offset) const;
+
+  private:
+    inline BufferSlice(const BufferRef &buffer, size_t offset, size_t size);
+
+    BufferRef mBuffer;
+    size_t mSize   = 0;
+    size_t mOffset = 0;
+};
 
 class Resource : angle::NonCopyable
 {
@@ -284,14 +312,12 @@ class Texture final : public Resource,
     // Get reading copy. Used for reading non-readable texture or reading stencil value from
     // packed depth & stencil texture.
     // NOTE: this only copies 1 depth slice of the 3D texture.
-    // The texels will be copied to region(0, 0, 0, areaToCopy.size) of the returned texture.
     // The returned pointer will be retained by the original texture object.
     // Calling getReadableCopy() will overwrite previously returned texture.
     TextureRef getReadableCopy(ContextMtl *context,
                                mtl::BlitCommandEncoder *encoder,
                                const uint32_t levelToCopy,
-                               const uint32_t sliceToCopy,
-                               const MTLRegion &areaToCopy);
+                               const uint32_t sliceToCopy);
 
     void releaseReadableCopy();
 
@@ -303,6 +329,9 @@ class Texture final : public Resource,
     TextureRef parentTexture();
     MipmapNativeLevel parentRelativeLevel();
     uint32_t parentRelativeSlice();
+    std::tuple<TextureRef, MipmapNativeLevel, uint32_t> getRootParentAndRelativeLevelSlice(
+        MipmapNativeLevel level,
+        uint32_t slice);
 
     // Change the wrapped metal object. Special case for swapchain image
     void set(id<MTLTexture> metalTexture);
@@ -525,6 +554,27 @@ inline angle::Span<uint8_t> Buffer::mapWithOpt(ContextMtl *context,
                                                size_t length)
 {
     return mapWithOpt(context, readonly, noSync, offset).first(length);
+}
+
+inline BufferSlice::BufferSlice(const BufferRef &buffer)
+    : mBuffer(buffer), mSize(buffer ? buffer->size() : 0), mOffset(0)
+{}
+
+inline BufferSlice::BufferSlice(const BufferRef &buffer, size_t offset, size_t size)
+    : mBuffer(buffer), mSize(size), mOffset(offset)
+{
+    RELEASE_ASSERT(buffer != nullptr && offset + size <= buffer->size());
+}
+
+inline BufferSlice BufferSlice::subslice(size_t offset, size_t count) const
+{
+    RELEASE_ASSERT(offset + count <= mSize);
+    return BufferSlice(mBuffer, mOffset + offset, count);
+}
+
+inline BufferSlice BufferSlice::subslice(size_t offset) const
+{
+    return subslice(offset, mSize - offset);
 }
 
 }  // namespace mtl

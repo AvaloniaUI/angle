@@ -4,15 +4,15 @@
 // found in the LICENSE file.
 //
 
+#include "common/unsafe_buffers.h"
 #include "compiler/translator/IntermNode.h"
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
 
 #include "compiler/translator/util.h"
 
+#include <array>
 #include <limits>
 
+#include "common/angleutils.h"
 #include "common/span.h"
 #include "common/utilities.h"
 #include "compiler/preprocessor/numeric_lex.h"
@@ -34,7 +34,7 @@ namespace sh
 namespace
 {
 // [primarySize-1][secondarySize-1] is the GL type with a basic type of float.
-constexpr GLenum kFloatGLType[4][4] = {
+static constexpr std::array<std::array<GLenum, 4>, 4> kFloatGLType = {{
     // float1xS only makes sense for S == 1
     {
         GL_FLOAT,
@@ -63,14 +63,15 @@ constexpr GLenum kFloatGLType[4][4] = {
         GL_FLOAT_MAT4x3,
         GL_FLOAT_MAT4,
     },
-};
+}};
 // [primarySize-1] is the GL type with a basic type of int.
-constexpr GLenum kIntGLType[4] = {GL_INT, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4};
+static constexpr std::array<GLenum, 4> kIntGLType = {GL_INT, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4};
 // [primarySize-1] is the GL type with a basic type of uint.
-constexpr GLenum kUIntGLType[4] = {GL_UNSIGNED_INT, GL_UNSIGNED_INT_VEC2, GL_UNSIGNED_INT_VEC3,
-                                   GL_UNSIGNED_INT_VEC4};
+static constexpr std::array<GLenum, 4> kUIntGLType = {GL_UNSIGNED_INT, GL_UNSIGNED_INT_VEC2,
+                                                      GL_UNSIGNED_INT_VEC3, GL_UNSIGNED_INT_VEC4};
 // [primarySize-1] is the GL type with a basic type of bool.
-constexpr GLenum kBoolGLType[4] = {GL_BOOL, GL_BOOL_VEC2, GL_BOOL_VEC3, GL_BOOL_VEC4};
+static constexpr std::array<GLenum, 4> kBoolGLType = {GL_BOOL, GL_BOOL_VEC2, GL_BOOL_VEC3,
+                                                      GL_BOOL_VEC4};
 
 bool IsInterpolationIn(TQualifier qualifier)
 {
@@ -413,8 +414,6 @@ GLenum GLVariableType(const TType &type)
             return GL_UNSIGNED_INT_IMAGE_BUFFER;
         case EbtAtomicCounter:
             return GL_UNSIGNED_INT_ATOMIC_COUNTER;
-        case EbtSamplerVideoWEBGL:
-            return GL_SAMPLER_VIDEO_IMAGE_WEBGL;
         case EbtPixelLocalANGLE:
         case EbtIPixelLocalANGLE:
         case EbtUPixelLocalANGLE:
@@ -470,13 +469,12 @@ ImmutableString ArrayString(const TType &type)
     const angle::Span<const unsigned int> &arraySizes = type.getArraySizes();
     constexpr const size_t kMaxDecimalDigitsPerSize = 10u;
     ImmutableStringBuilder arrayString(arraySizes.size() * (kMaxDecimalDigitsPerSize + 2u));
-    for (auto arraySizeIter = arraySizes.rbegin(); arraySizeIter != arraySizes.rend();
-         ++arraySizeIter)
+    for (unsigned int arraySize : angle::Reversed(arraySizes))
     {
         arrayString << "[";
-        if (*arraySizeIter > 0)
+        if (arraySize > 0)
         {
-            arrayString << *arraySizeIter;
+            arrayString << arraySize;
         }
         arrayString << "]";
     }
@@ -859,7 +857,6 @@ bool IsOutputHLSL(ShShaderOutput output)
 {
     switch (output)
     {
-        case SH_HLSL_3_0_OUTPUT:
         case SH_HLSL_4_1_OUTPUT:
             return true;
         default:
@@ -975,7 +972,7 @@ size_t FindFieldIndex(const TFieldList &fieldList, const char *fieldName)
 {
     for (size_t fieldIndex = 0; fieldIndex < fieldList.size(); ++fieldIndex)
     {
-        if (strcmp(fieldList[fieldIndex]->name().data(), fieldName) == 0)
+        if (ANGLE_UNSAFE_TODO(strcmp(fieldList[fieldIndex]->name().data(), fieldName)) == 0)
         {
             return fieldIndex;
         }
@@ -1017,6 +1014,27 @@ bool IsIndexOp(TOperator op)
         default:
             return false;
     }
+}
+
+int GetPerVertexMemberIndex(const ImmutableString &name)
+{
+    if (name == "gl_Position")
+    {
+        return 0;
+    }
+    if (name == "gl_PointSize")
+    {
+        return 1;
+    }
+    if (name == "gl_ClipDistance")
+    {
+        return 2;
+    }
+    if (name == "gl_CullDistance")
+    {
+        return 3;
+    }
+    return -1;
 }
 
 }  // namespace sh

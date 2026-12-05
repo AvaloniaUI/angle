@@ -227,15 +227,14 @@ cl_int ValidateMemoryProperties(cl_context context,
             case CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR:
             case CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_FD_KHR:
             {
-                // just validate the basics for dma_buf and posix fd for now
-                uint32_t fdDmaBuf = *reinterpret_cast<uint32_t *>(pMemoryHandle->value);
                 if (host_ptr != nullptr)
                 {
                     // CL_INVALID_HOST_PTR if properties includes a supported external memory handle
                     // and host_ptr is not NULL
                     return CL_INVALID_HOST_PTR;
                 }
-                if (fdDmaBuf < 0)
+                // Ensure cl_properties is signed or cast to a signed type before comparison
+                if (static_cast<std::intptr_t>(pMemoryHandle->value) < 0)
                 {
                     return CL_INVALID_PROPERTY;
                 }
@@ -243,7 +242,6 @@ cl_int ValidateMemoryProperties(cl_context context,
             }
             default:
             {
-                ASSERT(false);  // should not reach here
                 return CL_INVALID_PROPERTY;
             }
         }
@@ -726,6 +724,12 @@ cl_int ValidateGetDeviceIDs(cl_platform_id platform,
     if (!Device::IsValidType(device_type))
     {
         return CL_INVALID_DEVICE_TYPE;
+    }
+
+    // CL_DEVICE_NOT_FOUND if no OpenCL devices that matched device_type were found.
+    if (!platform->cast<cl::Platform>().hasDeviceType(device_type))
+    {
+        return CL_DEVICE_NOT_FOUND;
     }
 
     // CL_INVALID_VALUE if num_entries is equal to zero and devices is not NULL
@@ -1441,6 +1445,49 @@ cl_int ValidateGetProgramInfo(cl_program program,
         }
     }
 
+    // CL_INVALID_PROGRAM_EXECUTABLE if param_name is CL_PROGRAM_NUM_KERNELS,
+    // CL_PROGRAM_KERNEL_NAMES, CL_PROGRAM_SCOPE_GLOBAL_CTORS_PRESENT, or
+    // CL_PROGRAM_SCOPE_GLOBAL_DTORS_PRESENT and a successful program executable has not been built
+    // for at least one device in the list of devices associated with program.
+    if (param_name == ProgramInfo::NumKernels || param_name == ProgramInfo::KernelNames ||
+        param_name == ProgramInfo::ScopeGlobalCtorsPresent ||
+        param_name == ProgramInfo::ScopeGlobalDtorsPresent)
+    {
+        std::vector<cl_device_id> associatedDevices;
+        size_t associatedDeviceCount = 0;
+        bool isAnyDeviceProgramBuilt = false;
+        if (ANGLE_UNLIKELY(
+                IsError(prog.getInfo(ProgramInfo::Devices, 0, nullptr, &associatedDeviceCount))))
+        {
+            return CL_INVALID_PROGRAM;
+        }
+        associatedDevices.resize(associatedDeviceCount / sizeof(cl_device_id));
+        if (ANGLE_UNLIKELY(IsError(prog.getInfo(ProgramInfo::Devices, associatedDeviceCount,
+                                                associatedDevices.data(), nullptr))))
+        {
+            return CL_INVALID_PROGRAM;
+        }
+        for (const cl_device_id &device : associatedDevices)
+        {
+            cl_build_status status = CL_BUILD_NONE;
+            if (ANGLE_UNLIKELY(IsError(prog.getBuildInfo(
+                    device, ProgramBuildInfo::Status, sizeof(cl_build_status), &status, nullptr))))
+            {
+                return CL_INVALID_PROGRAM;
+            }
+
+            if (status == CL_BUILD_SUCCESS)
+            {
+                isAnyDeviceProgramBuilt = true;
+                break;
+            }
+        }
+        if (!isAnyDeviceProgramBuilt)
+        {
+            return CL_INVALID_PROGRAM_EXECUTABLE;
+        }
+    }
+
     return CL_SUCCESS;
 }
 
@@ -1614,11 +1661,15 @@ cl_int ValidateSetKernelArg(cl_kernel kernel,
                             size_t arg_size,
                             const void *arg_value)
 {
+    static_assert(sizeof(cl_mem) == sizeof(cl_sampler), "api object size check failed");
+    static_assert(sizeof(cl_mem) == sizeof(cl_command_queue), "api object size check failed");
+
     // CL_INVALID_KERNEL if kernel is not a valid kernel object.
     if (!Kernel::IsValid(kernel))
     {
         return CL_INVALID_KERNEL;
     }
+
     const Kernel &krnl = kernel->cast<Kernel>();
 
     // CL_INVALID_ARG_INDEX if arg_index is not a valid argument index.
@@ -1627,84 +1678,198 @@ cl_int ValidateSetKernelArg(cl_kernel kernel,
         return CL_INVALID_ARG_INDEX;
     }
 
-    if (arg_size == sizeof(cl_mem) && arg_value != nullptr)
-    {
-        const std::string &typeName = krnl.getInfo().args[arg_index].typeName;
+    const std::string &typeName = krnl.getInfo().args[arg_index].typeName;
 
-        // CL_INVALID_MEM_OBJECT for an argument declared to be a memory object
-        // when the specified arg_value is not a valid memory object.
-        if (typeName == "image1d_t")
+    // [1/6] Checking for special case for sampler type, on invalid sampler arguments possible error
+    // codes are CL_INVALID_SAMPLER and CL_INVALID_ARG_SIZE.
+    if (typeName == "sampler_t")
+    {
+
+        if (arg_size != sizeof(cl_sampler))
+        {
+            //  If the argument is of type sampler_t, the arg_size value must be equal to
+            //  sizeof(cl_sampler)
+            return CL_INVALID_ARG_SIZE;
+        }
+
+        if ((arg_value == nullptr) ||
+            (!Sampler::IsValid(*static_cast<const cl_sampler *>(arg_value))))
+        {
+            // CL_INVALID_SAMPLER for an argument declared to be of type sampler_t when the
+            // specified arg_value is not a valid sampler object.
+            return CL_INVALID_SAMPLER;
+        }
+    }
+
+    // [2/6] Checking for special case for queue type
+    if (typeName == "queue_t")
+    {
+
+        if (arg_size != sizeof(cl_command_queue))
+        {
+            //  If the argument is of type queue_t, the arg_size value must be equal to
+            //  sizeof(cl_command_queue)
+            return CL_INVALID_ARG_SIZE;
+        }
+
+        const cl_command_queue queue = *static_cast<const cl_command_queue *>(arg_value);
+        if (!CommandQueue::IsValid(queue) || !queue->cast<CommandQueue>().isOnDevice())
+        {
+            // CL_INVALID_DEVICE_QUEUE for an argument declared to be of type queue_t when the
+            // specified arg_value is not a valid device queue object. This error code is missing
+            // before version 2.0. For versions before, it will be CL_INVALID_ARG_VALUE if arg_value
+            // specified is not a valid value.
+            return krnl.getProgram().getContext().getPlatform().isVersionOrNewer(2u, 0u)
+                       ? CL_INVALID_DEVICE_QUEUE
+                       : CL_INVALID_ARG_VALUE;
+        }
+    }
+
+    // [3/6] Checking for memory objects (image/buffer) types
+    static constexpr std::pair<std::string_view, MemObjectType> imageTypes[] = {
+        {"image1d_t", MemObjectType::Image1D},
+        {"image2d_t", MemObjectType::Image2D},
+        {"image3d_t", MemObjectType::Image3D},
+        {"image1d_array_t", MemObjectType::Image1D_Array},
+        {"image2d_array_t", MemObjectType::Image2D_Array},
+        {"image1d_buffer_t", MemObjectType::Image1D_Buffer},
+    };
+
+    for (const auto &entry : imageTypes)
+    {
+        if (typeName == entry.first)
         {
             const cl_mem image = *static_cast<const cl_mem *>(arg_value);
-            if (!Image::IsValid(image) || image->cast<Image>().getType() != MemObjectType::Image1D)
+            if (!Image::IsValid(image) || image->cast<Image>().getType() != entry.second)
             {
+                // CL_INVALID_MEM_OBJECT for an argument declared to be a memory object
+                // when the specified arg_value is not a valid memory object.
                 return CL_INVALID_MEM_OBJECT;
             }
-        }
-        else if (typeName == "image2d_t")
-        {
-            const cl_mem image = *static_cast<const cl_mem *>(arg_value);
-            if (!Image::IsValid(image) || image->cast<Image>().getType() != MemObjectType::Image2D)
+
+            if ((image->cast<Image>().getFlags().intersects(CL_MEM_READ_ONLY)) &&
+                (krnl.getInfo().args[arg_index].accessQualifier == CL_KERNEL_ARG_ACCESS_WRITE_ONLY))
             {
-                return CL_INVALID_MEM_OBJECT;
+                // CL_INVALID_ARG_VALUE when an image is created with CL_MEM_READ_ONLY is passed to
+                // a write_only kernel argument
+                return CL_INVALID_ARG_VALUE;
+            }
+
+            if ((image->cast<Image>().getFlags().intersects(CL_MEM_WRITE_ONLY)) &&
+                (krnl.getInfo().args[arg_index].accessQualifier == CL_KERNEL_ARG_ACCESS_READ_ONLY))
+            {
+                // CL_INVALID_ARG_VALUE when an image is created with CL_MEM_WRITE_ONLY is passed to
+                // a read_only kernel argument
+                return CL_INVALID_ARG_VALUE;
+            }
+
+            if (arg_size != sizeof(cl_mem))
+            {
+                // if the argument is a memory object and arg_size != sizeof(cl_mem)
+                return CL_INVALID_ARG_SIZE;
+            }
+
+            break;
+        }
+    }
+
+    // [4/6] Now check when argument is declared with the local qualifier
+    if (krnl.getInfo().args[arg_index].addressQualifier == CL_KERNEL_ARG_ADDRESS_LOCAL)
+    {
+        // CL_INVALID_ARG_SIZE if arg_size is zero and the argument is declared with the
+        // local qualifier
+        if (arg_size == 0)
+        {
+            return CL_INVALID_ARG_SIZE;
+        }
+
+        // the arg_value entry must be NULL
+        if (arg_value != nullptr)
+        {
+            return CL_INVALID_ARG_VALUE;
+        }
+
+        // CL_MAX_SIZE_RESTRICTION_EXCEEDED if the size in bytes of the memory object (if the
+        // argument is a memory object) or arg_size (if the argument is declared with local
+        // qualifier) exceeds a language- specified maximum size restriction for this argument, such
+        // as the MaxByteOffset SPIR-V decoration. This error code is missing before version 2.2.
+        for (const auto &device : krnl.getProgram().getDevices())
+        {
+            cl_ulong maxLocalMemSize      = device->getImpl().getCaps().localMemSize;
+            cl_ulong compiledLocalMemSize = krnl.getImpl().getCompiledLocalMemSize(*device);
+
+            if (arg_size + compiledLocalMemSize > maxLocalMemSize)
+            {
+                if (krnl.getProgram().getContext().getPlatform().getVersion() >
+                    CL_MAKE_VERSION(2, 1, 0))
+                {
+                    return CL_MAX_SIZE_RESTRICTION_EXCEEDED;
+                }
+                else
+                {
+                    return CL_OUT_OF_RESOURCES;
+                }
             }
         }
-        else if (typeName == "image3d_t")
+    }
+    else
+    {
+        // [5/6] If arg is not local qualifier, checking for pointer type
+        if (typeName.ends_with('*'))
         {
-            const cl_mem image = *static_cast<const cl_mem *>(arg_value);
-            if (!Image::IsValid(image) || image->cast<Image>().getType() != MemObjectType::Image3D)
+            if (arg_size != sizeof(cl_mem *))
             {
-                return CL_INVALID_MEM_OBJECT;
+                // The arg_size must be exactly the size of the host-side memory object reference,
+                // which is the size of the cl_mem handle itself.
+                return CL_INVALID_ARG_SIZE;
             }
         }
-        else if (typeName == "image1d_array_t")
+    }
+
+    // [6/6] Finally check for non-memory objects, now only POD left.
+    static constexpr std::pair<std::string_view, size_t> baseTypeSizes[] = {
+        {"bool", sizeof(cl_bool)},   {"char", sizeof(cl_char)},     {"uchar", sizeof(cl_uchar)},
+        {"short", sizeof(cl_short)}, {"ushort", sizeof(cl_ushort)}, {"int", sizeof(cl_int)},
+        {"uint", sizeof(cl_uint)},   {"long", sizeof(cl_long)},     {"ulong", sizeof(cl_ulong)},
+        {"half", sizeof(cl_half)},   {"float", sizeof(cl_float)},   {"double", sizeof(cl_double)},
+    };
+
+    // Parse vector suffix (e.g., float4)
+    size_t vecWidth     = 1;
+    std::string base    = typeName;
+    size_t vecSuffixIdx = base.size();
+    while (vecSuffixIdx > 0 && std::isdigit(base[vecSuffixIdx - 1]))
+    {
+        --vecSuffixIdx;
+    }
+
+    if (vecSuffixIdx < base.size())
+    {
+        vecWidth = std::stoul(base.substr(vecSuffixIdx));
+        base.resize(vecSuffixIdx);
+    }
+
+    // Find the size of this basic data type
+    const auto it =
+        std::ranges::find_if(baseTypeSizes, [&](const auto &entry) { return entry.first == base; });
+
+    if (it != std::end(baseTypeSizes))
+    {
+        size_t baseSize = it->second;
+
+        // OpenCL vec3 is padded as vec4
+        if (vecWidth == 3)
         {
-            const cl_mem image = *static_cast<const cl_mem *>(arg_value);
-            if (!Image::IsValid(image) ||
-                image->cast<Image>().getType() != MemObjectType::Image1D_Array)
-            {
-                return CL_INVALID_MEM_OBJECT;
-            }
+            vecWidth = 4;
         }
-        else if (typeName == "image2d_array_t")
+
+        const size_t destStride = baseSize * vecWidth;
+
+        if (arg_size != destStride)
         {
-            const cl_mem image = *static_cast<const cl_mem *>(arg_value);
-            if (!Image::IsValid(image) ||
-                image->cast<Image>().getType() != MemObjectType::Image2D_Array)
-            {
-                return CL_INVALID_MEM_OBJECT;
-            }
-        }
-        else if (typeName == "image1d_buffer_t")
-        {
-            const cl_mem image = *static_cast<const cl_mem *>(arg_value);
-            if (!Image::IsValid(image) ||
-                image->cast<Image>().getType() != MemObjectType::Image1D_Buffer)
-            {
-                return CL_INVALID_MEM_OBJECT;
-            }
-        }
-        // CL_INVALID_SAMPLER for an argument declared to be of type sampler_t
-        // when the specified arg_value is not a valid sampler object.
-        else if (typeName == "sampler_t")
-        {
-            static_assert(sizeof(cl_mem) == sizeof(cl_sampler), "api object size check failed");
-            if (!Sampler::IsValid(*static_cast<const cl_sampler *>(arg_value)))
-            {
-                return CL_INVALID_SAMPLER;
-            }
-        }
-        // CL_INVALID_DEVICE_QUEUE for an argument declared to be of type queue_t
-        // when the specified arg_value is not a valid device queue object.
-        else if (typeName == "queue_t")
-        {
-            static_assert(sizeof(cl_mem) == sizeof(cl_command_queue),
-                          "api object size check failed");
-            const cl_command_queue queue = *static_cast<const cl_command_queue *>(arg_value);
-            if (!CommandQueue::IsValid(queue) || !queue->cast<CommandQueue>().isOnDevice())
-            {
-                return CL_INVALID_DEVICE_QUEUE;
-            }
+            // CL_INVALID_ARG_SIZE if arg_size does not match the size of the data type for
+            // an argument that is not a memory object
+            return CL_INVALID_ARG_SIZE;
         }
     }
 
@@ -2264,12 +2429,19 @@ cl_int ValidateEnqueueMapBuffer(cl_command_queue command_queue,
         ValidateEnqueueBuffer(queue, buffer, map_flags.intersects(CL_MAP_READ),
                               map_flags.intersects(CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)));
 
+    const Buffer &clBuffer = buffer->cast<Buffer>();
     // CL_INVALID_VALUE if region being mapped given by (offset, size) is out of bounds
     // or if size is 0 or if values specified in map_flags are not valid.
-    if (!buffer->cast<Buffer>().isRegionValid(offset, size) || size == 0u ||
+    if (!clBuffer.isRegionValid(offset, size) || size == 0u ||
         !ValidateMapFlags(map_flags, queue.getContext().getPlatform()))
     {
         return CL_INVALID_VALUE;
+    }
+
+    // CL_INVALID_OPERATION if mapping would lead to overlapping regions being mapped for writing.
+    if (clBuffer.isRegionMappedForWrite(cl::MemoryRegion(offset, size)))
+    {
+        return CL_INVALID_OPERATION;
     }
 
     return CL_SUCCESS;
@@ -2323,6 +2495,14 @@ cl_int ValidateEnqueueMapImage(cl_command_queue command_queue,
         return CL_INVALID_VALUE;
     }
 
+    // CL_INVALID_OPERATION if mapping would lead to overlapping regions being mapped for writing.
+    if (map_flags.intersects(CL_MAP_WRITE_INVALIDATE_REGION | CL_MAP_WRITE) &&
+        img.isRegionMappedForWrite(cl::MemoryRegion(cl::Offset(origin[0], origin[1], origin[2]),
+                                                    cl::Extents(region[0], region[1], region[2]))))
+    {
+        return CL_INVALID_OPERATION;
+    }
+
     return CL_SUCCESS;
 }
 
@@ -2352,6 +2532,13 @@ cl_int ValidateEnqueueUnmapMemObject(cl_command_queue command_queue,
     if (&queue.getContext() != &memory.getContext())
     {
         return CL_INVALID_CONTEXT;
+    }
+
+    // CL_INVALID_VALUE if mapped_ptr is not a valid pointer returned by
+    // clEnqueueMap{Buffer,Image} for memobj.
+    if (!memory.isPtrMapped(mapped_ptr))
+    {
+        return CL_INVALID_VALUE;
     }
 
     return CL_SUCCESS;
@@ -2523,6 +2710,22 @@ cl_int ValidateEnqueueNDRangeKernel(cl_command_queue command_queue,
         {
             return CL_INVALID_WORK_GROUP_SIZE;
         }
+    }
+
+    cl_ulong localMemSize    = 0;
+    cl_ulong maxLocalMemSize = device.getImpl().getCaps().localMemSize;
+    if (ANGLE_UNLIKELY(IsError(krnl.getWorkGroupInfo(
+            const_cast<cl_device_id>(device.getNative()), cl::KernelWorkGroupInfo::LocalMemSize,
+            sizeof(localMemSize), &localMemSize, nullptr))))
+    {
+        // The implementation shouldn't come this far if device query can report errors.
+        ASSERT(false);
+    }
+
+    if (localMemSize > maxLocalMemSize)
+    {
+        ERR() << "Kernel exceeds the maximum local mem size capability";
+        return CL_OUT_OF_RESOURCES;
     }
 
     return CL_SUCCESS;
@@ -3198,8 +3401,24 @@ cl_int ValidateCreateImage(cl_context context,
         image_desc->image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY ? 1u : image_desc->image_height;
     const size_t sliceSize = imageHeight * rowPitch;
 
+    const MemObjectType memObjectType = FromCLenum<MemObjectType>(image_desc->image_type);
+    // Per the spec, image_depth and image_array_size are "only used" for their respective
+    // image types; for other types the values are unspecified and may be uninitialized
+    // garbage. Initialize them through cl::ImageDescriptor which will set these values correctly.
+    const ImageDescriptor desc{
+        memObjectType,
+        image_desc->image_width,
+        image_desc->image_height,
+        image_desc->image_depth,
+        image_desc->image_array_size,
+        image_desc->image_row_pitch,
+        image_desc->image_slice_pitch,
+        image_desc->num_mip_levels,
+        image_desc->num_samples,
+    };
+
     // CL_INVALID_IMAGE_DESCRIPTOR if values specified in image_desc are not valid.
-    switch (FromCLenum<MemObjectType>(image_desc->image_type))
+    switch (memObjectType)
     {
         case MemObjectType::Image1D:
             if (image_desc->image_width == 0u)
@@ -3349,16 +3568,7 @@ cl_int ValidateCreateImage(cl_context context,
     // with mem_object
     if (image_desc->mem_object != nullptr && Image::IsValid(image_desc->mem_object))
     {
-        const ImageDescriptor imageDesc = {FromCLenum<MemObjectType>(image_desc->image_type),
-                                           image_desc->image_width,
-                                           image_desc->image_height,
-                                           image_desc->image_depth,
-                                           image_desc->image_array_size,
-                                           image_desc->image_row_pitch,
-                                           image_desc->image_slice_pitch,
-                                           image_desc->num_mip_levels,
-                                           image_desc->num_samples};
-        if (imageDesc != Image::Cast(image_desc->mem_object)->getDescriptor())
+        if (desc != Image::Cast(image_desc->mem_object)->getDescriptor())
         {
             return CL_INVALID_IMAGE_DESCRIPTOR;
         }
@@ -3370,6 +3580,47 @@ cl_int ValidateCreateImage(cl_context context,
     if ((host_ptr != nullptr) != flags.intersects(CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR))
     {
         return CL_INVALID_HOST_PTR;
+    }
+
+    // CL_IMAGE_FORMAT_NOT_SUPPORTED
+    // if there are no devices in context that support image_format
+    cl_uint memObjectTypeFormatCount = 0;
+    if (IsError(ctx.getSupportedImageFormats(flags, memObjectType, 0, nullptr,
+                                             &memObjectTypeFormatCount)))
+    {
+        return CL_IMAGE_FORMAT_NOT_SUPPORTED;
+    }
+    std::vector<cl_image_format> supportedFormats;
+    supportedFormats.resize(memObjectTypeFormatCount);
+    if (ANGLE_UNLIKELY(IsError(ctx.getSupportedImageFormats(
+            flags, memObjectType, memObjectTypeFormatCount, supportedFormats.data(), nullptr))))
+    {
+        return CL_OUT_OF_RESOURCES;
+    }
+    cl_image_format formatOfInterest = *image_format;
+    if (std::find_if(
+            supportedFormats.begin(), supportedFormats.end(),
+            [&formatOfInterest](const auto &format) {
+                return formatOfInterest.image_channel_order == format.image_channel_order &&
+                       formatOfInterest.image_channel_data_type == format.image_channel_data_type;
+            }) == supportedFormats.end())
+    {
+        return CL_IMAGE_FORMAT_NOT_SUPPORTED;
+    }
+
+    // CL_MEM_OBJECT_ALLOCATION_FAILURE
+    //  - if there is a failure to allocate memory for the image object
+    angle::CheckedNumeric<size_t> imageSize(sliceSize);
+    imageSize *= desc.depth;
+    imageSize *= desc.arraySize;
+
+    for (const DevicePtr &device : ctx.getDevices())
+    {
+        // a given image cannot exceed the max mem alloc limit
+        if (!imageSize.IsValid() || imageSize.ValueOrDie() > device->getInfo().maxMemAllocSize)
+        {
+            return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        }
     }
 
     return CL_SUCCESS;
@@ -4290,6 +4541,18 @@ cl_int ValidateSetContextDestructorCallback(cl_context context,
                                                                           void *user_data),
                                             const void *user_data)
 {
+    if (!Context::IsValid(context))
+    {
+        // CL_INVALID_CONTEXT if context is not a valid context.
+        return CL_INVALID_CONTEXT;
+    }
+
+    if (pfn_notify == nullptr)
+    {
+        // CL_INVALID_VALUE if pfn_notify is NULL.
+        return CL_INVALID_VALUE;
+    }
+
     return CL_SUCCESS;
 }
 

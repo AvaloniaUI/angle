@@ -4,11 +4,8 @@
 // found in the LICENSE file.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "compiler/translator/Compiler.h"
+#include "common/unsafe_buffers.h"
 
 #include <sstream>
 
@@ -34,6 +31,9 @@
 #include "compiler/translator/tree_ops/DeferGlobalInitializers.h"
 #include "compiler/translator/tree_ops/EmulateGLFragColorBroadcast.h"
 #include "compiler/translator/tree_ops/EmulateMultiDrawShaderBuiltins.h"
+#include "compiler/translator/tree_ops/EnsureLoopForwardProgress.h"
+#include "compiler/translator/tree_ops/ExpandFragmentOutputsToVec4.h"
+#include "compiler/translator/tree_ops/FoldConstantSwitch.h"
 #include "compiler/translator/tree_ops/FoldExpressions.h"
 #include "compiler/translator/tree_ops/InitializeVariables.h"
 #include "compiler/translator/tree_ops/PruneEmptyCases.h"
@@ -47,14 +47,13 @@
 #include "compiler/translator/tree_ops/SeparateDeclarations.h"
 #include "compiler/translator/tree_ops/SimplifyLoopConditions.h"
 #include "compiler/translator/tree_ops/SplitSequenceOperator.h"
-#include "compiler/translator/tree_ops/glsl/RegenerateStructNames.h"
 #include "compiler/translator/tree_ops/glsl/RewriteRepeatedAssignToSwizzled.h"
 #include "compiler/translator/tree_ops/glsl/UseInterfaceBlockFields.h"
 #include "compiler/translator/tree_ops/glsl/apple/AddAndTrueToLoopCondition.h"
 #include "compiler/translator/tree_ops/glsl/apple/UnfoldShortCircuitAST.h"
-#include "compiler/translator/tree_ops/msl/EnsureLoopForwardProgress.h"
 #include "compiler/translator/tree_util/FindSymbolNode.h"
 #include "compiler/translator/tree_util/IntermNodePatternMatcher.h"
+#include "compiler/translator/tree_util/IntermNode_util.h"
 #include "compiler/translator/tree_util/ReplaceShadowingVariables.h"
 #include "compiler/translator/tree_util/ReplaceVariable.h"
 #include "compiler/translator/util.h"
@@ -299,6 +298,57 @@ struct UniformSortComparator
     }
 };
 
+// To make CollectVariable's recursive algorithms more efficient, turn the "(uniform, field_chain)"
+// tuples into a map of uniform to set of (nested) fields.
+SamplersStaticallyUsedWithTexelFetch PreprocessSamplersStaticallyUsedWithTexelFetch(
+    const TUnorderedSet<SamplerAccess> samplersStaticallyUsedWithTexelFetch)
+{
+    SamplersStaticallyUsedWithTexelFetch result;
+
+    for (const SamplerAccess &access : samplersStaticallyUsedWithTexelFetch)
+    {
+        SelectedFields *fields = &result[access.uniform];
+        for (uint32_t fieldIndex : access.fields)
+        {
+            auto [it, inserted] = fields->subfields.try_emplace(fieldIndex, nullptr);
+            if (inserted)
+            {
+                it->second = new SelectedFields();
+            }
+            fields = it->second;
+        }
+    }
+
+    return result;
+}
+
+// Removes the gl_PerVertex fields that are not in accessedFields from the collected varyings
+void FilterGLPerVertexFields(std::vector<ShaderVariable> *varyings,
+                             const PerVertexMemberSet &accessedFields)
+{
+    for (ShaderVariable &varying : *varyings)
+    {
+        if (varying.structOrBlockName == "gl_PerVertex" && !varying.fields.empty())
+        {
+            std::vector<ShaderVariable> filteredFields;
+            for (const ShaderVariable &field : varying.fields)
+            {
+                // Check if the specific field is used.
+                const int perVertexMemberIndex =
+                    GetPerVertexMemberIndex(ImmutableString(field.name));
+                const bool isUsed =
+                    perVertexMemberIndex >= 0 && accessedFields.test(perVertexMemberIndex);
+
+                if (isUsed)
+                {
+                    filteredFields.push_back(field);
+                }
+            }
+            varying.fields = std::move(filteredFields);
+        }
+    }
+}
+
 }  // anonymous namespace
 
 bool IsGLSL150OrNewer(ShShaderOutput output)
@@ -356,6 +406,8 @@ class [[nodiscard]] TScopedSymbolTableLevel
     TSymbolTable *mTable;
 };
 
+}  // namespace
+
 int GetMaxShaderVersionForSpec(ShShaderSpec spec)
 {
     switch (spec)
@@ -375,8 +427,6 @@ int GetMaxShaderVersionForSpec(ShShaderSpec spec)
             return 0;
     }
 }
-
-}  // namespace
 
 TShHandleBase::TShHandleBase()
 {
@@ -415,13 +465,11 @@ TCompiler::TCompiler(sh::GLenum type, ShShaderSpec spec, ShShaderOutput output)
 
 TCompiler::~TCompiler() {}
 
-bool TCompiler::shouldRunLoopAndIndexingValidation(const ShCompileOptions &compileOptions) const
+bool TCompiler::shouldRunLoopAndIndexingValidation() const
 {
-    // If compiling an ESSL 1.00 shader for WebGL, or if its been requested through the API,
-    // validate loop and indexing as well (to verify that the shader only uses minimal functionality
-    // of ESSL 1.00 as in Appendix A of the spec).
-    return (IsWebGLBasedSpec(mShaderSpec) && mShaderVersion == 100) ||
-           compileOptions.validateLoopIndexing;
+    // If compiling an ESSL 1.00 shader for WebGL, validate loop and indexing as well (to verify
+    // that the shader only uses minimal functionality of ESSL 1.00 as in Appendix A of the spec).
+    return IsWebGLBasedSpec(mShaderSpec) && mShaderVersion == 100;
 }
 
 bool TCompiler::Init(const ShBuiltInResources &resources)
@@ -490,11 +538,6 @@ TIntermBlock *TCompiler::compileTreeImpl(angle::Span<const char *const> shaderSt
 
     setShaderMetadata(parseContext);
 
-    if (!checkShaderVersion(&parseContext))
-    {
-        return nullptr;
-    }
-
     TIntermBlock *root = parseContext.getTreeRoot();
 #ifdef ANGLE_IR
     if (compileOptions.useIR)
@@ -502,9 +545,21 @@ TIntermBlock *TCompiler::compileTreeImpl(angle::Span<const char *const> shaderSt
         ASSERT(root == nullptr);
         ir::IR ir = parseContext.getIR();
 
-        // Create an AST out of the IR while the rest of the translator is still AST based.
+        // Create an AST out of the IR while the rest of the translator is still AST based, or
+        // emit target source code directly for IR codegen backends (e.g. WGSL).
         ir::Output output = ir::GenerateAST(std::move(ir), this, compileOptions);
-        root              = output.root;
+        if (output.root != nullptr)
+        {
+            ASSERT(output.outputSource.empty());
+            root = output.root;
+        }
+        else
+        {
+            // Direct source code emission (e.g. WGSL). Since there are no compilation errors in
+            // IR, output is always generated.
+            ASSERT(!output.outputSource.empty());
+            getInfoSink().obj << output.outputSource;
+        }
 
         // Vertex shader inputs and compute shader built-ins are gathered as "inputs" in IR, but are
         // exposed as an "attributes" list.
@@ -534,16 +589,7 @@ TIntermBlock *TCompiler::compileTreeImpl(angle::Span<const char *const> shaderSt
         mVariablesCollected = true;
     }
 #endif
-    ASSERT(root != nullptr);
-
-    if (compileOptions.skipAllValidationAndTransforms)
-    {
-        if (!compileOptions.useIR)
-        {
-            collectVariables(root);
-        }
-        return root;
-    }
+    ASSERT(root != nullptr || getInfoSink().obj.size() != 0);
 
     const bool hasAnyClipCullDistance =
         parseContext.isExtensionEnabled(TExtension::ANGLE_clip_cull_distance) ||
@@ -553,6 +599,21 @@ TIntermBlock *TCompiler::compileTreeImpl(angle::Span<const char *const> shaderSt
     {
         mClipDistanceSize = static_cast<uint8_t>(parseContext.getClipDistanceArraySize());
         mCullDistanceSize = static_cast<uint8_t>(parseContext.getCullDistanceArraySize());
+        if (mShaderType == GL_FRAGMENT_SHADER)
+        {
+            // Fragment shaders have no gl_PerVertex input block. gl_ClipDistance and
+            // gl_CullDistance are themselves inputs, so the sizes tracked by parseContext are the
+            // input sizes.
+            mInputClipDistanceSize = mClipDistanceSize;
+            mInputCullDistanceSize = mCullDistanceSize;
+        }
+        else
+        {
+            mInputClipDistanceSize =
+                static_cast<uint8_t>(parseContext.getInputClipDistanceArraySize());
+            mInputCullDistanceSize =
+                static_cast<uint8_t>(parseContext.getInputCullDistanceArraySize());
+        }
         mMetadataFlags[MetadataFlags::HasClipDistance] = parseContext.isClipDistanceUsed();
     }
 
@@ -568,70 +629,7 @@ TIntermBlock *TCompiler::compileTreeImpl(angle::Span<const char *const> shaderSt
     return root;
 }
 
-bool TCompiler::checkShaderVersion(TParseContext *parseContext)
-{
-    if (GetMaxShaderVersionForSpec(mShaderSpec) < mShaderVersion)
-    {
-        mDiagnostics.globalError("unsupported shader version");
-        return false;
-    }
 
-    ASSERT(parseContext);
-    switch (mShaderType)
-    {
-        case GL_COMPUTE_SHADER:
-            if (mShaderVersion < 310)
-            {
-                mDiagnostics.globalError("Compute shader is not supported in this shader version.");
-                return false;
-            }
-            break;
-
-        case GL_GEOMETRY_SHADER_EXT:
-            if (mShaderVersion < 310)
-            {
-                mDiagnostics.globalError(
-                    "Geometry shader is not supported in this shader version.");
-                return false;
-            }
-            else if (mShaderVersion == 310)
-            {
-                if (!parseContext->checkCanUseOneOfExtensions(
-                        sh::TSourceLoc(),
-                        std::array<TExtension, 2u>{
-                            {TExtension::EXT_geometry_shader, TExtension::OES_geometry_shader}}))
-                {
-                    return false;
-                }
-            }
-            break;
-
-        case GL_TESS_CONTROL_SHADER_EXT:
-        case GL_TESS_EVALUATION_SHADER_EXT:
-            if (mShaderVersion < 310)
-            {
-                mDiagnostics.globalError(
-                    "Tessellation shaders are not supported in this shader version.");
-                return false;
-            }
-            else if (mShaderVersion == 310)
-            {
-                if (!parseContext->checkCanUseOneOfExtensions(
-                        sh::TSourceLoc(),
-                        std::array<TExtension, 2u>{{TExtension::EXT_tessellation_shader,
-                                                    TExtension::OES_tessellation_shader}}))
-                {
-                    return false;
-                }
-            }
-            break;
-
-        default:
-            break;
-    }
-
-    return true;
-}
 
 void TCompiler::setShaderMetadata(const TParseContext &parseContext)
 {
@@ -769,7 +767,8 @@ bool TCompiler::validateAST(TIntermNode *root)
         if (!valid)
         {
             OutputTree(root, mInfoSink.info);
-            fprintf(stderr, "AST validation error(s):\n%s\n", mInfoSink.info.c_str());
+            ANGLE_UNSAFE_TODO(
+                fprintf(stderr, "AST validation error(s):\n%s\n", mInfoSink.info.c_str()));
         }
 #endif
         // In debug, assert validation.  In release, validation errors will be returned back to the
@@ -848,8 +847,8 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
         }
     }
 
-    // Fold expressions that could not be folded before validation that was done as a part of
-    // parsing.
+    // Fold expressions that could not be folded before validation or otherwise that was done as a
+    // part of parsing.
     if (!FoldExpressions(this, root, &mDiagnostics))
     {
         return false;
@@ -979,14 +978,6 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
         }
     }
 
-    if (compileOptions.regenerateStructNames)
-    {
-        if (!RegenerateStructNames(this, root, &mSymbolTable))
-        {
-            return false;
-        }
-    }
-
     if (compileOptions.emulateGLDrawID &&
         IsExtensionEnabled(mExtensionBehavior, TExtension::ANGLE_multi_draw))
     {
@@ -1011,6 +1002,9 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
         mResources.MaxDrawBuffers > 1 &&
         IsExtensionEnabled(mExtensionBehavior, TExtension::EXT_draw_buffers))
     {
+        // In WebGL2, gl_FragData has only one element.  But in WebGL2, EXT_draw_buffers is not a
+        // supported extension.
+        ASSERT(mShaderSpec != SH_WEBGL2_SPEC);
         if (!EmulateGLFragColorBroadcast(this, root, mResources.MaxDrawBuffers,
                                          mResources.MaxDualSourceDrawBuffers, &mSymbolTable,
                                          mShaderVersion))
@@ -1027,7 +1021,10 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
     // Needs to run before SimplifyLoopConditions to be able to detect |for| loops correctly.
     if (compileOptions.ensureLoopForwardProgress)
     {
-        if (!EnsureLoopForwardProgress(this, root))
+        EnsureLoopForwardProgressMode mode = mOutputType == SH_MSL_METAL_OUTPUT
+                                                 ? EnsureLoopForwardProgressMode::Volatile
+                                                 : EnsureLoopForwardProgressMode::Counter;
+        if (!EnsureLoopForwardProgress(this, root, mode))
         {
             return false;
         }
@@ -1062,6 +1059,9 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
     }
     mValidateASTOptions.validateMultiDeclarations = true;
 
+    // Move declarations before functions to simplify transformations.
+    MoveDeclarationsBeforeFunctions(root);
+
     if (!SplitSequenceOperator(this, root, IntermNodePatternMatcher::kArrayLengthMethod,
                                &getSymbolTable()))
     {
@@ -1079,6 +1079,20 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
         return false;
     }
 
+    // Fold switch statements with constant expression.  Run after FoldExpressions because the
+    // switch selector may need folding.  This pass may leave dead code, so prune it again
+    // afterwards.
+    mValidateASTOptions.validateNoStatementsAfterBranch = false;
+    if (!FoldConstantSwitch(this, root, &mSymbolTable))
+    {
+        return false;
+    }
+    if (!PruneNoOps(this, root, &mSymbolTable))
+    {
+        return false;
+    }
+    mValidateASTOptions.validateNoStatementsAfterBranch = true;
+
     if (!RemoveUnreferencedVariables(this, root, &mSymbolTable))
     {
         return false;
@@ -1095,7 +1109,10 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
         return false;
     }
 
-    collectVariables(root);
+    const SamplersStaticallyUsedWithTexelFetch samplersStaticallyUsedWithTexelFetch =
+        PreprocessSamplersStaticallyUsedWithTexelFetch(
+            parseContext.getSamplersStaticallyUsedWithTexelFetch());
+    collectVariables(root, samplersStaticallyUsedWithTexelFetch);
 
     if (compileOptions.useUnusedStandardSharedBlocks)
     {
@@ -1115,7 +1132,7 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
 
     if (compileOptions.clampIndirectArrayBounds)
     {
-        if (!ClampIndirectIndices(this, root, &mSymbolTable))
+        if (!ClampIndirectIndices(this, root, &mSymbolTable, mExtensionBehavior))
         {
             return false;
         }
@@ -1182,11 +1199,9 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
         // init statements can declare arrays or nameless structs and have multiple
         // declarations.
 
-        if (!shouldRunLoopAndIndexingValidation(compileOptions))
+        if (!shouldRunLoopAndIndexingValidation())
         {
-            if (!SimplifyLoopConditions(this, root,
-                                        IntermNodePatternMatcher::kArrayDeclaration |
-                                            IntermNodePatternMatcher::kNamelessStructDeclaration,
+            if (!SimplifyLoopConditions(this, root, IntermNodePatternMatcher::kArrayDeclaration,
                                         &getSymbolTable()))
             {
                 return false;
@@ -1225,6 +1240,14 @@ bool TCompiler::checkAndSimplifyAST(TIntermBlock *root,
         }
     }
 
+    if (compileOptions.expandFragmentOutputsToVec4 && mShaderVersion >= 300)
+    {
+        if (!ExpandFragmentOutputsToVec4(this, root, &getSymbolTable()))
+        {
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -1258,6 +1281,12 @@ ShCompileOptions TCompiler::adjustOptions(const ShCompileOptions &compileOptions
     {
         compileOptions.clampFragDepth = false;
         compileOptions.retainInactiveFragmentOutputs = false;
+        compileOptions.expandFragmentOutputsToVec4   = false;
+    }
+
+    if (mShaderType != GL_VERTEX_SHADER && mShaderType != GL_FRAGMENT_SHADER)
+    {
+        compileOptions.validateResourceUseCount = false;
     }
 
 #if !defined(ANGLE_IR)
@@ -1280,6 +1309,13 @@ bool TCompiler::compile(angle::Span<const char *const> shaderStrings,
         return true;
     }
 
+    // Certain extensions are not allowed in WebGL2.
+    if (mShaderSpec == SH_WEBGL2_SPEC)
+    {
+        ASSERT(!mResources.EXT_frag_depth && !mResources.EXT_shader_texture_lod &&
+               !mResources.EXT_draw_buffers && !mResources.NV_draw_buffers);
+    }
+
     // Reset the extension behavior for each compilation unit.  Support for some extensions depends
     // on compile flags.  This is done before resetting the flags that don't apply to some shader
     // stages because extensions are either exposed to all or none of the stages.
@@ -1290,14 +1326,14 @@ bool TCompiler::compile(angle::Span<const char *const> shaderStrings,
     TScopedPoolAllocator scopedAlloc;
     TIntermBlock *root = compileTreeImpl(shaderStrings, compileOptions);
 
-    if (root)
+    if (root || getInfoSink().obj.size() != 0)
     {
-        if (compileOptions.intermediateTree)
+        if (compileOptions.intermediateTree && root)
         {
             OutputTree(root, mInfoSink.info);
         }
 
-        if (compileOptions.objectCode && !compileOptions.skipAllValidationAndTransforms)
+        if (compileOptions.objectCode && root)
         {
             PerformanceDiagnostics perfDiagnostics(&mDiagnostics);
             if (!translate(root, compileOptions, &perfDiagnostics))
@@ -1321,18 +1357,20 @@ bool TCompiler::compile(angle::Span<const char *const> shaderStrings,
             ASSERT(mShaderType == GL_VERTEX_SHADER);
             for (auto &uniform : mUniforms)
             {
-                if (lookForDrawID && uniform.name == "angle_DrawID" &&
-                    uniform.mappedName == "angle_DrawID")
+                if (lookForDrawID && uniform.name == "AngleInternal_DrawID" &&
+                    uniform.mappedName == "AngleInternal_DrawID")
                 {
                     uniform.name = "gl_DrawID";
                 }
-                else if (lookForBaseVertexBaseInstance && uniform.name == "angle_BaseVertex" &&
-                         uniform.mappedName == "angle_BaseVertex")
+                else if (lookForBaseVertexBaseInstance &&
+                         uniform.name == "AngleInternal_BaseVertex" &&
+                         uniform.mappedName == "AngleInternal_BaseVertex")
                 {
                     uniform.name = "gl_BaseVertex";
                 }
-                else if (lookForBaseVertexBaseInstance && uniform.name == "angle_BaseInstance" &&
-                         uniform.mappedName == "angle_BaseInstance")
+                else if (lookForBaseVertexBaseInstance &&
+                         uniform.name == "AngleInternal_BaseInstance" &&
+                         uniform.mappedName == "AngleInternal_BaseInstance")
                 {
                     uniform.name = "gl_BaseInstance";
                 }
@@ -1387,6 +1425,7 @@ void TCompiler::setResourceString()
         << ":EXT_draw_buffers:" << mResources.EXT_draw_buffers
         << ":MaxExpressionComplexity:" << mResources.MaxExpressionComplexity
         << ":MaxStatementDepth:" << mResources.MaxStatementDepth
+        << ":MaxControlFlowMergeBranches:" << mResources.MaxControlFlowMergeBranches
         << ":MaxCallStackDepth:" << mResources.MaxCallStackDepth
         << ":MaxFunctionParameters:" << mResources.MaxFunctionParameters
         << ":EXT_blend_func_extended:" << mResources.EXT_blend_func_extended
@@ -1505,16 +1544,25 @@ void TCompiler::setResourceString()
     mBuiltInResourcesString = strstream.str();
 }
 
-void TCompiler::collectVariables(TIntermBlock *root)
+void TCompiler::collectVariables(
+    TIntermBlock *root,
+    const SamplersStaticallyUsedWithTexelFetch &samplersStaticallyUsedWithTexelFetch)
 {
     // Variable collection is done from the IR already.
     ASSERT(!mCompileOptions.useIR);
     ASSERT(!mVariablesCollected);
+    PerVertexMembersAccessed perVertexMembersAccessed;
     CollectVariables(root, &mAttributes, &mOutputVariables, &mUniforms, &mInputVaryings,
                      &mOutputVaryings, &mSharedVariables, &mUniformBlocks, &mShaderStorageBlocks,
-                     mResources.UserVariableNamePrefix, mResources.HashFunction, &mSymbolTable,
-                     mShaderType, mExtensionBehavior,
-                     mCompileOptions.transformFloatUniformTo16Bits);
+                     &perVertexMembersAccessed, mResources.HashFunction, &mNameMap, &mSymbolTable,
+                     mShaderType, mExtensionBehavior, mCompileOptions.transformFloatUniformTo16Bits,
+                     samplersStaticallyUsedWithTexelFetch);
+
+    // The built-in gl_PerVertex block declares every member, but only the members the shader
+    // accesses are reported.
+    FilterGLPerVertexFields(&mInputVaryings, perVertexMembersAccessed.input);
+    FilterGLPerVertexFields(&mOutputVaryings, perVertexMembersAccessed.output);
+
     collectInterfaceBlocks();
     mVariablesCollected = true;
 }
@@ -1536,7 +1584,6 @@ void TCompiler::clearResults()
     mDiagnostics.resetErrorCount();
 
     mMetadataFlags.reset();
-    mSpecConstUsageBits.reset();
 
     mAttributes.clear();
     mOutputVariables.clear();
@@ -1552,8 +1599,10 @@ void TCompiler::clearResults()
 
     mNumViews = -1;
 
-    mClipDistanceSize = 0;
-    mCullDistanceSize = 0;
+    mClipDistanceSize      = 0;
+    mCullDistanceSize      = 0;
+    mInputClipDistanceSize = 0;
+    mInputCullDistanceSize = 0;
 
     mGeometryShaderInputPrimitiveType  = EptUndefined;
     mGeometryShaderOutputPrimitiveType = EptUndefined;
@@ -1838,16 +1887,16 @@ const ShBuiltInResources &TCompiler::getResources() const
 bool TCompiler::isVaryingDefined(const char *varyingName)
 {
     ASSERT(mVariablesCollected);
-    for (size_t ii = 0; ii < mInputVaryings.size(); ++ii)
+    for (const ShaderVariable &inputVarying : mInputVaryings)
     {
-        if (mInputVaryings[ii].name == varyingName)
+        if (inputVarying.name == varyingName)
         {
             return true;
         }
     }
-    for (size_t ii = 0; ii < mOutputVaryings.size(); ++ii)
+    for (const ShaderVariable &outputVarying : mOutputVaryings)
     {
-        if (mOutputVaryings[ii].name == varyingName)
+        if (outputVarying.name == varyingName)
         {
             return true;
         }

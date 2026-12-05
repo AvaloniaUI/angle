@@ -10,10 +10,6 @@
 #ifndef UTIL_CAPTURE_FRAME_CAPTURE_TEST_UTILS_H_
 #define UTIL_CAPTURE_FRAME_CAPTURE_TEST_UTILS_H_
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_libc_calls
-#endif
-
 #include <iostream>
 #include <map>
 #include <memory>
@@ -108,14 +104,13 @@ class TraceLibrary : angle::NonCopyable, angle::TraceCallbacks
         void *untypedFunc = mTraceLibrary->getSymbol(funcName);
         if (!untypedFunc)
         {
-            fprintf(stderr, "Error loading function: %s\n", funcName);
+            std::cerr << "Error loading function: " << funcName << "\n";
             ASSERT(untypedFunc);
         }
         auto typedFunc = reinterpret_cast<FuncT>(untypedFunc);
         return typedFunc(args...);
     }
 
-    FrameCaptureBinaryData *ConfigureBinaryDataLoader(const char *fileName) override;
     uint8_t *LoadBinaryData(const char *fileName) override;
 
     std::unique_ptr<Library> mTraceLibrary;

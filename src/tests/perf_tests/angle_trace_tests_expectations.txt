@@ -4,6 +4,15 @@
 
 // See deqp_support/README.md for format.
 
+// The trace disables GL_MULTISAMPLED_EXT, but EXT_multisample_compatibility is
+// not supported (no alphaToOne feature)
+42266123 SWIFTSHADER : puzzle_and_dragons = SKIP
+42266123 ANDROID PIXEL6 VULKAN : puzzle_and_dragons = SKIP
+42266123 SWIFTSHADER : raid_shadow_legends = SKIP
+42266123 SWIFTSHADER : return_to_monkey_island = SKIP
+42266123 SWIFTSHADER : run_goddess = SKIP
+42266123 SWIFTSHADER : seaside_escape = SKIP
+
 42266611 SWIFTSHADER : gangstar_vegas = SKIP
 42266679 SWIFTSHADER : street_fighter_iv_ce = SKIP
 42266627 WIN NATIVE : respawnables = SKIP
@@ -11,9 +20,6 @@
 42266627 PIXEL4ORXL NATIVE : respawnables = SKIP
 42266627 PIXEL6 NATIVE : respawnables = SKIP
 42266034 LINUX SWIFTSHADER : star_wars_kotor = SKIP
-
-// This trace is having issues with buffer IDs after Reset exposed by http://crrev/c/7712789
-289380798 VULKAN : final_fantasy = SKIP
 
 // This trace is missing clouds due to precision diffs between stages
 183647942 ANDROID ARM : minecraft = SKIP
@@ -49,6 +55,7 @@
 410630704 GALAXYS24EXYNOS : star_trek_fleet_command = SKIP
 410630704 GALAXYS24EXYNOS : supertuxkart = SKIP
 410630704 GALAXYS24EXYNOS : the_witcher_monster_slayer = SKIP
+510416852 GALAXYS24EXYNOS : trex_200 = SKIP
 410630704 GALAXYS24EXYNOS : warcraft_rumble = SKIP
 415852525 GALAXYS24EXYNOS : black_beacon = SKIP
 410630704 GALAXYS24EXYNOS : minecraft_vibrant_visuals = SKIP
@@ -64,7 +71,8 @@
 42264359 ANDROID PIXEL4ORXL NATIVE : cashman_casino = SKIP
 42264359 ANDROID PIXEL4ORXL NATIVE : lightning_link = SKIP
 450251026 ANDROID PIXEL6 VULKAN : black_beacon = SKIP
-42266403 ANDROID PIXEL6 NATIVE : final_fantasy = SKIP
+574290179 ANDROID PIXEL6 VULKAN : raid_rush = SKIP
+585308530 ANDROID PIXEL6 VULKAN : i_am_security = SKIP
 
 42265489 ANDROID QUALCOMM NATIVE : marvel_strike_force = SKIP
 378464990 QUALCOMM VULKAN : genshin_impact = SKIP
@@ -75,6 +83,8 @@
 449155595 ANDROID PIXEL10 NATIVE : sonic_the_hedgehog = SKIP
 449155595 ANDROID PIXEL10 NATIVE : warcraft_rumble = SKIP
 449155595 ANDROID PIXEL10 NATIVE : wordscapes = SKIP
+569869426 ANDROID PIXEL10 NATIVE : pokemon_go_ar = SKIP
+571502800 ANDROID PIXEL10 NATIVE : monster_hunter_now_ar = SKIP
 
 485152422 ANDROID PIXEL10 VULKAN : animal_crossing = SKIP
 485152422 ANDROID PIXEL10 VULKAN : antutu_refinery = SKIP
@@ -155,6 +165,7 @@
 444333530 LINUX INTEL VULKAN : odin_valhalla_rising = SKIP
 445419190 LINUX INTEL VULKAN : lineage_2m = SKIP
 448468885 LINUX INTEL VULKAN : raising_a_goblin = SKIP
+591574122 LINUX INTEL VULKAN : ensemble_stars_music = SKIP
 
 42265065 WIN INTEL : cod_mobile = SKIP
 42264813 WIN INTEL : sakura_school_simulator = SKIP
@@ -174,6 +185,12 @@
 459511105 WIN INTEL NATIVE : love_and_deepspace = SKIP
 42267118 WIN INTEL NATIVE : passmark_simple_multiview = SKIP
 42267118 WIN INTEL NATIVE : dr_parking_4 = SKIP
+549275838 WIN INTEL NATIVE : dr_driving = SKIP
+549275838 WIN INTEL NATIVE : minetest = SKIP
+549275838 WIN INTEL NATIVE : plague_inc = SKIP
+549275838 WIN INTEL NATIVE : sonic_the_hedgehog = SKIP
+549275838 WIN INTEL NATIVE : zombie_smasher = SKIP
+570723416 WIN INTEL NATIVE : garena_rov_abyssal_rift = SKIP
 40096690 WIN INTEL VULKAN : manhattan_10 = SKIP
 42266346 WIN INTEL VULKAN : black_desert_mobile = SKIP
 42266346 WIN INTEL VULKAN : the_gardens_between = SKIP
@@ -243,6 +260,11 @@
 349994211 IR NVIDIA VULKAN : war_planet_online = SKIP
 349994211 IR NVIDIA VULKAN : wuthering_waves = SKIP
 349994211 IR NVIDIA VULKAN : dr_parking_4 = SKIP
+349994211 IR NVIDIA VULKAN : one_piece_bounty_rush = SKIP
+349994211 IR NVIDIA VULKAN : monster_hunter_now_ar = SKIP
+349994211 IR NVIDIA VULKAN : viking_rise = SKIP
+349994211 IR NVIDIA VULKAN : truck_star = SKIP
+349994211 IR NVIDIA VULKAN : truckers_of_europe_3 = SKIP
 
 349994211 IR LINUX INTEL VULKAN : into_the_dead_2 = SKIP
 
@@ -256,6 +278,7 @@
 349994211 IR WIN INTEL VULKAN : raising_a_goblin = SKIP
 349994211 IR WIN INTEL VULKAN : simcity_buildit = SKIP
 349994211 IR WIN INTEL VULKAN : warcraft_rumble = SKIP
+349994211 IR WIN INTEL VULKAN : run_goddess = SKIP
 
 349994211 IR PIXEL6 VULKAN : command_and_conquer_rivals = SKIP
 349994211 IR PIXEL6 VULKAN : genshin_impact = SKIP
@@ -300,3 +323,66 @@
 349994211 IR PIXEL6 VULKAN : portal_knights = SKIP
 349994211 IR PIXEL6 VULKAN : raising_a_goblin = SKIP
 349994211 IR PIXEL6 VULKAN : war_planet_online = SKIP
+349994211 IR PIXEL6 VULKAN : monster_hunter_now_ar = SKIP
+349994211 IR PIXEL6 VULKAN : run_goddess = SKIP
+
+349994211 IR PIXEL10 VULKAN : ace_racer = SKIP
+349994211 IR PIXEL10 VULKAN : arena_breakout = SKIP
+349994211 IR PIXEL10 VULKAN : asphalt_9 = SKIP
+349994211 IR PIXEL10 VULKAN : aztec_ruins = SKIP
+349994211 IR PIXEL10 VULKAN : aztec_ruins_high = SKIP
+349994211 IR PIXEL10 VULKAN : balatro = SKIP
+349994211 IR PIXEL10 VULKAN : basemark_gpu = SKIP
+349994211 IR PIXEL10 VULKAN : bus_simulator_indonesia = SKIP
+349994211 IR PIXEL10 VULKAN : dc_dark_legion = SKIP
+349994211 IR PIXEL10 VULKAN : dice_dreams = SKIP
+349994211 IR PIXEL10 VULKAN : eve_echoes = SKIP
+349994211 IR PIXEL10 VULKAN : gangstar_vegas = SKIP
+349994211 IR PIXEL10 VULKAN : genshin_impact = SKIP
+349994211 IR PIXEL10 VULKAN : goddess_of_victory_nikke = SKIP
+349994211 IR PIXEL10 VULKAN : grand_mountain_adventure = SKIP
+349994211 IR PIXEL10 VULKAN : hole_io = SKIP
+349994211 IR PIXEL10 VULKAN : honkai_impact_3rd = SKIP
+349994211 IR PIXEL10 VULKAN : kingshot = SKIP
+349994211 IR PIXEL10 VULKAN : lands_of_jail = SKIP
+349994211 IR PIXEL10 VULKAN : lightning_link = SKIP
+349994211 IR PIXEL10 VULKAN : marvel_snap = SKIP
+349994211 IR PIXEL10 VULKAN : off_the_road = SKIP
+349994211 IR PIXEL10 VULKAN : onmyoji = SKIP
+349994211 IR PIXEL10 VULKAN : pokemon_go_combat = SKIP
+349994211 IR PIXEL10 VULKAN : raising_a_goblin = SKIP
+349994211 IR PIXEL10 VULKAN : simcity_buildit = SKIP
+349994211 IR PIXEL10 VULKAN : spider_fighter_3 = SKIP
+349994211 IR PIXEL10 VULKAN : stumble_guys = SKIP
+349994211 IR PIXEL10 VULKAN : survivor_io = SKIP
+349994211 IR PIXEL10 VULKAN : toca_life_world = SKIP
+349994211 IR PIXEL10 VULKAN : warcraft_rumble = SKIP
+349994211 IR PIXEL10 VULKAN : whiteout_survival = SKIP
+349994211 IR PIXEL10 VULKAN : call_of_dragons = SKIP
+349994211 IR PIXEL10 VULKAN : isekai_slow_life = SKIP
+349994211 IR PIXEL10 VULKAN : pokemon_go_ar = SKIP
+349994211 IR PIXEL10 VULKAN : viking_rise = SKIP
+349994211 IR PIXEL10 VULKAN : puzzles_and_chaos = SKIP
+349994211 IR PIXEL10 VULKAN : monster_hunter_now_ar = SKIP
+349994211 IR PIXEL10 VULKAN : idle_zombie_miner = SKIP
+349994211 IR PIXEL10 VULKAN : mementomori_afkrpg = SKIP
+349994211 IR PIXEL10 VULKAN : run_goddess = SKIP
+349994211 IR PIXEL10 VULKAN : truckers_of_europe_3 = SKIP
+349994211 IR PIXEL10 VULKAN : truck_star = SKIP
+
+539554093 WIN NVIDIA VULKAN : nier_reincarnation = SKIP
+577255331 WIN NVIDIA VULKAN : schoolboy_runaway = SKIP
+
+557268102 LINUX NVIDIA VULKAN : nier_reincarnation = SKIP
+572880853 LINUX NVIDIA VULKAN : doomsday_last_survivors = SKIP
+577255331 LINUX NVIDIA VULKAN : schoolboy_runaway = SKIP
+
+547997746 WIN QUALCOMM VULKAN : rush_royale = SKIP
+547997746 WIN QUALCOMM VULKAN : scary_teacher_3d = SKIP
+547997746 WIN QUALCOMM VULKAN : seaside_escape = SKIP
+547997746 WIN QUALCOMM VULKAN : shadowgun_legends = SKIP
+547997746 WIN QUALCOMM VULKAN : simcity_buildit = SKIP
+553149477 WIN QUALCOMM VULKAN : black_desert_mobile = SKIP
+573754432 WIN QUALCOMM VULKAN : isekai_slow_life = SKIP
+583987431 WIN QUALCOMM VULKAN : last_fortress_underground = SKIP
+585692886 WIN QUALCOMM VULKAN : i_am_security = SKIP

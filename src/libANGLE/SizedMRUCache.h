@@ -53,7 +53,7 @@ class SizedMRUCache final : angle::NonCopyable
         return true;
     }
 
-    bool getAt(size_t index, const Key **keyOut, const Value **valueOut)
+    bool getAt(size_t index, const Key **keyOut, const Value **valueOut) const
     {
         if (index < mStore.size())
         {
@@ -63,6 +63,7 @@ class SizedMRUCache final : angle::NonCopyable
             *valueOut = &it->second.value;
             return true;
         }
+        *keyOut   = nullptr;
         *valueOut = nullptr;
         return false;
     }
@@ -90,11 +91,13 @@ class SizedMRUCache final : angle::NonCopyable
 
     size_t size() const { return mCurrentSize; }
 
-    // Also discards the cache contents.
-    void resize(size_t maximumTotalSize)
+    // Also discards the cache contents. Returns previous cache size.
+    size_t resize(size_t maximumTotalSize)
     {
+        size_t initialSize = mCurrentSize;
         clear();
         mMaximumTotalSize = maximumTotalSize;
+        return initialSize;
     }
 
     // Reduce current memory usage.

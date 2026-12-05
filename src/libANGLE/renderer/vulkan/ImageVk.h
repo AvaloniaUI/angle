@@ -32,7 +32,7 @@ class ImageVk : public ImageImpl
   public:
     ImageVk(const egl::ImageState &state, const gl::Context *context);
     ~ImageVk() override;
-    void onDestroy(const egl::Display *display) override;
+    void onDestroy(const egl::ThreadSafeDisplay *display) override;
 
     egl::Error initialize(const egl::Display *display) override;
 
@@ -43,9 +43,6 @@ class ImageVk : public ImageImpl
     bool isFixedRatedCompression(const gl::Context *context) override;
 
     vk::ImageHelper *getImage() const { return mImage; }
-    gl::TextureType getImageTextureType() const;
-    gl::LevelIndex getImageLevel() const;
-    uint32_t getImageLayer() const;
 
   private:
     bool mOwnsImage;

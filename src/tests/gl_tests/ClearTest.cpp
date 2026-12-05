@@ -4,11 +4,9 @@
 // found in the LICENSE file.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
+#include <array>
 #include <variant>
+#include "common/unsafe_buffers.h"
 
 #include "test_utils/ANGLETest.h"
 
@@ -95,6 +93,12 @@ class ClearTestBase : public ANGLETest<>
 
 class ClearTest : public ClearTestBase
 {};
+
+class ClearTestNewDisplay : public ClearTestBase
+{
+  protected:
+    ClearTestNewDisplay() { forceNewDisplay(); }
+};
 
 class ClearTestES3 : public ClearTestBase
 {
@@ -1506,10 +1510,6 @@ TEST_P(ClearTest, DefaultFramebuffer)
 // This forces down path that uses draw to do clear
 TEST_P(ClearTest, EmptyScissor)
 {
-    // These configs have bug that fails this test.
-    // These configs are unmaintained so skipping.
-    ANGLE_SKIP_TEST_IF(IsIntel() && IsD3D9());
-    ANGLE_SKIP_TEST_IF(IsIntel() && IsMac() && IsOpenGL());
     glClearColor(0.25f, 0.5f, 0.5f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glEnable(GL_SCISSOR_TEST);
@@ -1660,6 +1660,74 @@ TEST_P(ClearTest, TextureUploadAndRGBA8Framebuffer)
     glClear(GL_COLOR_BUFFER_BIT);
 
     EXPECT_PIXEL_NEAR(0, 0, 128, 128, 128, 128, 1.0);
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test uploading to a texture then immediately clearing it
+TEST_P(ClearTest, TextureUploadThenClear)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
+
+    GLTexture texture;
+
+    constexpr uint32_t kSize = 16;
+    std::vector<GLColor> pixelData(kSize * kSize, GLColor::blue);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 pixelData.data());
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::red);
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test uploading to a texture then immediately clearing some components of it
+TEST_P(ClearTest, TextureUploadThenComponentClear)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
+
+    GLTexture texture;
+
+    constexpr uint32_t kSize = 16;
+    std::vector<GLColor> pixelData(kSize * kSize, GLColor::blue);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 pixelData.data());
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+
+    glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_TRUE);
+    glClearColor(1, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::magenta);
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test uploading to a texture then immediately clearing a scissored region of it
+TEST_P(ClearTest, TextureUploadThenScissoredClear)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
+
+    GLTexture texture;
+
+    constexpr uint32_t kSize = 16;
+    std::vector<GLColor> pixelData(kSize * kSize, GLColor::blue);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 pixelData.data());
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, kSize / 2, kSize);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    EXPECT_PIXEL_RECT_EQ(0, 0, kSize / 2, kSize, GLColor::red);
+    EXPECT_PIXEL_RECT_EQ(kSize / 2, 0, kSize - kSize / 2, kSize, GLColor::blue);
+    ASSERT_GL_NO_ERROR();
 }
 
 // Test to validate that we can go from an RGBA framebuffer attachment, to an RGB one and still
@@ -1668,9 +1736,6 @@ TEST_P(ClearTest, ChangeFramebufferAttachmentFromRGBAtoRGB)
 {
     // http://anglebug.com/40096508
     ANGLE_SKIP_TEST_IF(IsAndroid() && IsAdreno() && IsOpenGLES());
-
-    // http://anglebug.com/40644765
-    ANGLE_SKIP_TEST_IF(IsMac() && IsDesktopOpenGL() && IsIntel());
 
     ANGLE_GL_PROGRAM(program, angle::essl1_shaders::vs::Simple(),
                      angle::essl1_shaders::fs::UniformColor());
@@ -1988,26 +2053,30 @@ TEST_P(ClearTestES3, ClearMultipleAttachmentsFollowedBySpecificOne)
 
     glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
 
-    GLTexture textures[kAttachmentCount];
-    GLenum drawBuffers[kAttachmentCount];
-    GLColor clearValues[kAttachmentCount];
+    std::array<GLTexture, kAttachmentCount> textures;
+    std::array<GLenum, kAttachmentCount> drawBuffers;
+    std::array<GLColor, kAttachmentCount> clearValues;
 
     for (uint32_t i = 0; i < kAttachmentCount; ++i)
     {
         glBindTexture(GL_TEXTURE_2D, textures[i]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                      pixelData.data());
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, textures[i],
-                               0);
-        drawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D,
+                                   textures[i], 0);
+            drawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        }
 
-        clearValues[i].R = static_cast<GLubyte>(1 + i * 20);
-        clearValues[i].G = static_cast<GLubyte>(7 + i * 20);
-        clearValues[i].B = static_cast<GLubyte>(12 + i * 20);
-        clearValues[i].A = static_cast<GLubyte>(16 + i * 20);
+        {
+            clearValues[i].R = static_cast<GLubyte>(1 + i * 20);
+            clearValues[i].G = static_cast<GLubyte>(7 + i * 20);
+            clearValues[i].B = static_cast<GLubyte>(12 + i * 20);
+            clearValues[i].A = static_cast<GLubyte>(16 + i * 20);
+        }
     }
 
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     ASSERT_GL_NO_ERROR();
     EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::white);
@@ -2057,24 +2126,28 @@ TEST_P(ClearTestES3, ClearMultipleAttachmentsIndividually)
 
     glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
 
-    GLTexture textures[kAttachmentCount];
+    std::array<GLTexture, kAttachmentCount> textures;
     GLRenderbuffer depthStencil;
-    GLenum drawBuffers[kAttachmentCount];
-    GLColor clearValues[kAttachmentCount];
+    std::array<GLenum, kAttachmentCount> drawBuffers;
+    std::array<GLColor, kAttachmentCount> clearValues;
 
     for (uint32_t i = 0; i < kAttachmentCount; ++i)
     {
         glBindTexture(GL_TEXTURE_2D, textures[i]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                      pixelData.data());
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, textures[i],
-                               0);
-        drawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D,
+                                   textures[i], 0);
+            drawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        }
 
-        clearValues[i].R = static_cast<GLubyte>(1 + i * 20);
-        clearValues[i].G = static_cast<GLubyte>(7 + i * 20);
-        clearValues[i].B = static_cast<GLubyte>(12 + i * 20);
-        clearValues[i].A = static_cast<GLubyte>(16 + i * 20);
+        {
+            clearValues[i].R = static_cast<GLubyte>(1 + i * 20);
+            clearValues[i].G = static_cast<GLubyte>(7 + i * 20);
+            clearValues[i].B = static_cast<GLubyte>(12 + i * 20);
+            clearValues[i].A = static_cast<GLubyte>(16 + i * 20);
+        }
     }
 
     glBindRenderbuffer(GL_RENDERBUFFER, depthStencil);
@@ -2082,7 +2155,7 @@ TEST_P(ClearTestES3, ClearMultipleAttachmentsIndividually)
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
                               depthStencil);
 
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     ASSERT_GL_NO_ERROR();
     EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::white);
@@ -2112,7 +2185,7 @@ TEST_P(ClearTestES3, ClearMultipleAttachmentsIndividually)
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     for (uint32_t i = 1; i < kAttachmentCount; ++i)
         drawBuffers[i] = GL_NONE;
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     verifyDepth(kDepthClearValue, kSize);
     verifyStencil(kStencilClearValue, kSize);
@@ -2128,20 +2201,22 @@ TEST_P(ClearTestES3, MaskedScissoredClearMultipleAttachments)
 
     glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
 
-    GLTexture textures[kAttachmentCount];
-    GLenum drawBuffers[kAttachmentCount];
+    std::array<GLTexture, kAttachmentCount> textures;
+    std::array<GLenum, kAttachmentCount> drawBuffers;
 
     for (uint32_t i = 0; i < kAttachmentCount; ++i)
     {
         glBindTexture(GL_TEXTURE_2D, textures[i]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                      pixelData.data());
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, textures[i],
-                               0);
-        drawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D,
+                                   textures[i], 0);
+            drawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        }
     }
 
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     ASSERT_GL_NO_ERROR();
     EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::white);
@@ -2234,20 +2309,22 @@ TEST_P(ClearTestES3, MaskedIndexedClearMultipleAttachments)
 
     glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
 
-    GLTexture textures[kAttachmentCount];
-    GLenum drawBuffers[kAttachmentCount];
+    std::array<GLTexture, kAttachmentCount> textures;
+    std::array<GLenum, kAttachmentCount> drawBuffers;
 
     for (uint32_t i = 0; i < kAttachmentCount; ++i)
     {
         glBindTexture(GL_TEXTURE_2D, textures[i]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                      pixelData.data());
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, textures[i],
-                               0);
-        drawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D,
+                                   textures[i], 0);
+            drawBuffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        }
     }
 
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     ASSERT_GL_NO_ERROR();
     EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::white);
@@ -2294,17 +2371,17 @@ TEST_P(ClearTestES3, MaskedClearHeterogeneousAttachments)
     constexpr uint32_t kAttachmentCount                   = 3;
     constexpr float kDepthClearValue                      = 0.256f;
     constexpr int32_t kStencilClearValue                  = 0x1D;
-    constexpr GLenum kAttachmentFormats[kAttachmentCount] = {
+    constexpr std::array<GLenum, kAttachmentCount> kAttachmentFormats = {
         GL_RGBA8,
         GL_RGBA8I,
         GL_RGBA8UI,
     };
-    constexpr GLenum kDataFormats[kAttachmentCount] = {
+    constexpr std::array<GLenum, kAttachmentCount> kDataFormats = {
         GL_RGBA,
         GL_RGBA_INTEGER,
         GL_RGBA_INTEGER,
     };
-    constexpr GLenum kDataTypes[kAttachmentCount] = {
+    constexpr std::array<GLenum, kAttachmentCount> kDataTypes = {
         GL_UNSIGNED_BYTE,
         GL_BYTE,
         GL_UNSIGNED_BYTE,
@@ -2314,9 +2391,9 @@ TEST_P(ClearTestES3, MaskedClearHeterogeneousAttachments)
 
     glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
 
-    GLTexture textures[kAttachmentCount];
+    std::array<GLTexture, kAttachmentCount> textures;
     GLRenderbuffer depthStencil;
-    GLenum drawBuffers[kAttachmentCount];
+    std::array<GLenum, kAttachmentCount> drawBuffers;
 
     for (uint32_t i = 0; i < kAttachmentCount; ++i)
     {
@@ -2333,7 +2410,7 @@ TEST_P(ClearTestES3, MaskedClearHeterogeneousAttachments)
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
                               depthStencil);
 
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     ASSERT_GL_NO_ERROR();
     EXPECT_PIXEL_EQ(0, 0, 0, 0, 0, 0);
@@ -2392,7 +2469,7 @@ TEST_P(ClearTestES3, MaskedClearHeterogeneousAttachments)
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     for (uint32_t i = 1; i < kAttachmentCount; ++i)
         drawBuffers[i] = GL_NONE;
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     verifyDepth(kDepthClearValue, kSize);
     verifyStencil(kStencilClearValue, kSize);
@@ -2417,17 +2494,17 @@ TEST_P(ClearTestES3, ScissoredClearHeterogeneousAttachments)
     constexpr uint32_t kAttachmentCount                   = 3;
     constexpr float kDepthClearValue                      = 0.256f;
     constexpr int32_t kStencilClearValue                  = 0x1D;
-    constexpr GLenum kAttachmentFormats[kAttachmentCount] = {
+    constexpr std::array<GLenum, kAttachmentCount> kAttachmentFormats = {
         GL_RGBA8,
         GL_RGBA8I,
         GL_RGBA8UI,
     };
-    constexpr GLenum kDataFormats[kAttachmentCount] = {
+    constexpr std::array<GLenum, kAttachmentCount> kDataFormats = {
         GL_RGBA,
         GL_RGBA_INTEGER,
         GL_RGBA_INTEGER,
     };
-    constexpr GLenum kDataTypes[kAttachmentCount] = {
+    constexpr std::array<GLenum, kAttachmentCount> kDataTypes = {
         GL_UNSIGNED_BYTE,
         GL_BYTE,
         GL_UNSIGNED_BYTE,
@@ -2437,9 +2514,9 @@ TEST_P(ClearTestES3, ScissoredClearHeterogeneousAttachments)
 
     glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
 
-    GLTexture textures[kAttachmentCount];
+    std::array<GLTexture, kAttachmentCount> textures;
     GLRenderbuffer depthStencil;
-    GLenum drawBuffers[kAttachmentCount];
+    std::array<GLenum, kAttachmentCount> drawBuffers;
 
     for (uint32_t i = 0; i < kAttachmentCount; ++i)
     {
@@ -2456,7 +2533,7 @@ TEST_P(ClearTestES3, ScissoredClearHeterogeneousAttachments)
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
                               depthStencil);
 
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     ASSERT_GL_NO_ERROR();
     EXPECT_PIXEL_EQ(0, 0, 0, 0, 0, 0);
@@ -2531,7 +2608,7 @@ TEST_P(ClearTestES3, ScissoredClearHeterogeneousAttachments)
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     for (uint32_t i = 1; i < kAttachmentCount; ++i)
         drawBuffers[i] = GL_NONE;
-    glDrawBuffers(kAttachmentCount, drawBuffers);
+    glDrawBuffers(kAttachmentCount, drawBuffers.data());
 
     verifyDepth(kDepthClearValue, kHalfSize);
     verifyStencil(kStencilClearValue, kHalfSize);
@@ -2773,7 +2850,7 @@ TEST_P(ClearTestES3, RepeatedClear)
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mTextures[0], 0);
     ASSERT_GL_NO_ERROR();
 
-    ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
 
     // larger fbo bound -- clear to transparent black
     glUseProgram(program);
@@ -3293,9 +3370,6 @@ TEST_P(ClearTest, DrawThenInceptionScissorClears)
 // assert.
 TEST_P(ClearTestES3, ClearDisabledNonZeroAttachmentNoAssert)
 {
-    // http://anglebug.com/40644728
-    ANGLE_SKIP_TEST_IF(IsMac() && IsDesktopOpenGL());
-
     GLFramebuffer fb;
     glBindFramebuffer(GL_FRAMEBUFFER, fb);
 
@@ -3325,8 +3399,6 @@ TEST_P(ClearTestES3, ClearDisabledNonZeroAttachmentNoAssert)
 // stencil works.
 TEST_P(ClearTestES3, ClearMaxAttachments)
 {
-    // http://anglebug.com/40644728
-    ANGLE_SKIP_TEST_IF(IsMac() && IsDesktopOpenGL());
     // http://anglebug.com/42263935
     ANGLE_SKIP_TEST_IF(IsAMD() && IsD3D11());
 
@@ -3414,9 +3486,6 @@ TEST_P(ClearTestES3, ClearMaxAttachments)
 // stencil after a draw call works.
 TEST_P(ClearTestES3, ClearMaxAttachmentsAfterDraw)
 {
-    // http://anglebug.com/40644728
-    ANGLE_SKIP_TEST_IF(IsMac() && IsDesktopOpenGL());
-
     constexpr GLsizei kSize = 16;
 
     GLint maxDrawBuffers = 0;
@@ -3596,9 +3665,6 @@ TEST_P(ClearTestES3, ClearThenMixedMaskedClear)
 // Test that clearing stencil after a draw call works.
 TEST_P(ClearTestES3, ClearStencilAfterDraw)
 {
-    // http://anglebug.com/40644728
-    ANGLE_SKIP_TEST_IF(IsMac() && IsDesktopOpenGL());
-
     constexpr GLsizei kSize = 16;
 
     GLint maxDrawBuffers = 0;
@@ -3701,16 +3767,13 @@ TEST_P(ClearTestES3, ClearStencilAfterDraw)
 // Test that mid-render pass clearing of mixed used and unused color attachments works.
 TEST_P(ClearTestES3, MixedRenderPassClearMixedUsedUnusedAttachments)
 {
-    // http://anglebug.com/40644728
-    ANGLE_SKIP_TEST_IF(IsMac() && IsDesktopOpenGL());
-
     constexpr GLsizei kSize = 16;
 
     // Setup framebuffer.
     GLFramebuffer fb;
     glBindFramebuffer(GL_FRAMEBUFFER, fb);
 
-    GLRenderbuffer color[2];
+    std::array<GLRenderbuffer, 2> color;
 
     for (GLint colorIndex = 0; colorIndex < 2; ++colorIndex)
     {
@@ -4408,6 +4471,623 @@ TEST_P(ClearTestES3, RepeatedColorClearWithDrawInBetween)
     ASSERT_GL_NO_ERROR();
 }
 
+// Test that reclearing color to the same value works after draw, clear, and invalidate.
+TEST_P(ClearTestES3, DrawClearInvalidateClear)
+{
+    GLTexture texture;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, getWindowWidth(), getWindowHeight());
+
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    ANGLE_GL_PROGRAM(drawRed, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    drawQuad(drawRed, essl1_shaders::PositionAttrib(), 0.5f);
+
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    const GLenum discard = GL_COLOR_ATTACHMENT0;
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard);
+
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::blue);
+
+    ASSERT_GL_NO_ERROR();
+}
+
+// Tests that issuing an application clear with the same clear value right after
+// draw -> clear(V) -> invalidateFramebuffer does not get elided by the driver and leak old data.
+TEST_P(ClearTestES3, ClearAfterDrawClearAndInvalidate)
+{
+    const int width  = getWindowWidth();
+    const int height = getWindowHeight();
+
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    ASSERT_NE(0u, program);
+
+    constexpr GLColor kPrimeColor(0xBB, 0xBB, 0xBB, 0xBB);
+    const std::array<GLColor, 3> kTestColors = {
+        GLColor::transparentBlack,
+        GLColor::blue,
+        GLColor::white,
+    };
+
+    for (int iteration = 0; iteration < 2; ++iteration)
+    {
+        for (bool useClearBuffer : {false, true})
+        {
+            for (const GLColor &expectedColor : kTestColors)
+            {
+                GLTexture tex;
+                GLRenderbuffer rb;
+                GLFramebuffer fbo;
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+                if (iteration == 0)
+                {
+                    glBindTexture(GL_TEXTURE_2D, tex);
+                    std::vector<GLColor> initData(width * height, kPrimeColor);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, initData.data());
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex,
+                                           0);
+                }
+                else
+                {
+                    glBindRenderbuffer(GL_RENDERBUFFER, rb);
+                    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
+                                              rb);
+                    glClearColor(kPrimeColor.R / 255.0f, kPrimeColor.G / 255.0f,
+                                 kPrimeColor.B / 255.0f, kPrimeColor.A / 255.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    glFinish();
+                }
+                ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+                // Render to the attachment.
+                drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+                // Clear the attachment to expectedColor.
+                const angle::Vector4 clearVec = expectedColor.toNormalizedVector();
+                if (useClearBuffer)
+                {
+                    glClearBufferfv(GL_COLOR, 0, clearVec.data());
+                }
+                else
+                {
+                    glClearColor(clearVec[0], clearVec[1], clearVec[2], clearVec[3]);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+
+                // Invalidate the attachment.
+                std::array<GLenum, 1> attachments = {GL_COLOR_ATTACHMENT0};
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, attachments.data());
+
+                // Application clears again to the same expectedColor.
+                if (useClearBuffer)
+                {
+                    glClearBufferfv(GL_COLOR, 0, clearVec.data());
+                }
+                else
+                {
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+
+                GLColor pixel(100, 100, 100, 100);
+                glReadPixels(width / 2, height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel);
+
+                EXPECT_EQ(expectedColor, pixel)
+                    << "Iteration " << iteration << " useClearBuffer=" << useClearBuffer
+                    << " expected=" << expectedColor << " leaked primed data: " << pixel;
+                EXPECT_GL_NO_ERROR();
+            }
+        }
+    }
+
+    // Signed integer color attachment with glClearBufferiv.
+    for (GLint v : {0, 1})
+    {
+        constexpr const char kIntFS[] = R"(#version 300 es
+precision highp int;
+layout(location = 0) out ivec4 oColor;
+void main() { oColor = ivec4(5); })";
+        ANGLE_GL_PROGRAM(intProg, essl3_shaders::vs::Simple(), kIntFS);
+
+        GLTexture texInt;
+        glBindTexture(GL_TEXTURE_2D, texInt);
+        std::vector<GLint> initData(width * height * 4, 99);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32I, width, height, 0, GL_RGBA_INTEGER, GL_INT,
+                     initData.data());
+
+        GLFramebuffer fbo;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texInt, 0);
+        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+        drawQuad(intProg, essl3_shaders::PositionAttrib(), 0.5f);
+
+        const std::array<GLint, 4> clearVal = {v, v, v, v};
+        glClearBufferiv(GL_COLOR, 0, clearVal.data());
+
+        const GLenum discard = GL_COLOR_ATTACHMENT0;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard);
+
+        glClearBufferiv(GL_COLOR, 0, clearVal.data());
+
+        std::array<GLint, 4> pixel = {-1, -1, -1, -1};
+        glReadPixels(width / 2, height / 2, 1, 1, GL_RGBA_INTEGER, GL_INT, pixel.data());
+        EXPECT_EQ(clearVal, pixel);
+        EXPECT_GL_NO_ERROR();
+    }
+
+    // Unsigned integer color attachment with glClearBufferuiv.
+    for (GLuint v : {0u, 1u})
+    {
+        constexpr const char kUintFS[] = R"(#version 300 es
+precision highp int;
+layout(location = 0) out uvec4 oColor;
+void main() { oColor = uvec4(5u); })";
+        ANGLE_GL_PROGRAM(uintProg, essl3_shaders::vs::Simple(), kUintFS);
+
+        GLTexture texUint;
+        glBindTexture(GL_TEXTURE_2D, texUint);
+        std::vector<GLuint> initData(width * height * 4, 99u);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, width, height, 0, GL_RGBA_INTEGER,
+                     GL_UNSIGNED_INT, initData.data());
+
+        GLFramebuffer fbo;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texUint, 0);
+        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+        drawQuad(uintProg, essl3_shaders::PositionAttrib(), 0.5f);
+
+        const std::array<GLuint, 4> clearVal = {v, v, v, v};
+        glClearBufferuiv(GL_COLOR, 0, clearVal.data());
+
+        const GLenum discard = GL_COLOR_ATTACHMENT0;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard);
+
+        glClearBufferuiv(GL_COLOR, 0, clearVal.data());
+
+        std::array<GLuint, 4> pixel = {999u, 999u, 999u, 999u};
+        glReadPixels(width / 2, height / 2, 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, pixel.data());
+        EXPECT_EQ(clearVal, pixel);
+        EXPECT_GL_NO_ERROR();
+    }
+}
+
+// Tests that issuing an application depth clear with the same value right after
+// draw -> clear(depth) -> invalidateFramebuffer does not get elided by the driver.
+TEST_P(ClearTestES3, ClearDepthAfterDrawClearAndInvalidate)
+{
+    const int width  = getWindowWidth();
+    const int height = getWindowHeight();
+
+    ANGLE_GL_PROGRAM(red, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    ANGLE_GL_PROGRAM(green, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    ASSERT_NE(0u, red);
+    ASSERT_NE(0u, green);
+
+    for (int iteration = 0; iteration < 2; ++iteration)
+    {
+        for (bool useClearBuffer : {false, true})
+        {
+            for (float targetDepth : {1.0f, 0.0f})
+            {
+                GLTexture srcColorTex;
+                glBindTexture(GL_TEXTURE_2D, srcColorTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, nullptr);
+
+                GLTexture srcDepthTex;
+                GLRenderbuffer srcDepthRb;
+                GLFramebuffer srcFbo;
+                glBindFramebuffer(GL_FRAMEBUFFER, srcFbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                       srcColorTex, 0);
+
+                if (iteration == 0)
+                {
+                    glBindTexture(GL_TEXTURE_2D, srcDepthTex);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width, height, 0,
+                                 GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
+                                           srcDepthTex, 0);
+                }
+                else
+                {
+                    glBindRenderbuffer(GL_RENDERBUFFER, srcDepthRb);
+                    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
+                                              srcDepthRb);
+                }
+                ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+                // Prime depth with 0.25f.
+                glClearDepthf(0.25f);
+                glClear(GL_DEPTH_BUFFER_BIT);
+                glFinish();
+
+                glEnable(GL_DEPTH_TEST);
+                glDepthFunc(GL_ALWAYS);
+                drawQuad(red, essl1_shaders::PositionAttrib(), 0.0f);
+                glDisable(GL_DEPTH_TEST);
+
+                if (useClearBuffer)
+                {
+                    glClearBufferfv(GL_DEPTH, 0, &targetDepth);
+                }
+                else
+                {
+                    glClearDepthf(targetDepth);
+                    glClear(GL_DEPTH_BUFFER_BIT);
+                }
+
+                std::array<GLenum, 2> attachments = {GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT};
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments.data());
+
+                // Application clears depth again to the same targetDepth.
+                if (useClearBuffer)
+                {
+                    glClearBufferfv(GL_DEPTH, 0, &targetDepth);
+                }
+                else
+                {
+                    glClear(GL_DEPTH_BUFFER_BIT);
+                }
+                glFinish();
+
+                glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glEnable(GL_DEPTH_TEST);
+                glDepthFunc(targetDepth == 1.0f ? GL_LESS : GL_GREATER);
+                drawQuad(green, essl1_shaders::PositionAttrib(),
+                         targetDepth == 1.0f ? 0.8f : -0.8f);
+                glDisable(GL_DEPTH_TEST);
+
+                EXPECT_PIXEL_COLOR_EQ(width / 2, height / 2, GLColor::green)
+                    << "Iteration " << iteration << " useClearBuffer=" << useClearBuffer
+                    << " targetDepth=" << targetDepth;
+                EXPECT_GL_NO_ERROR();
+            }
+        }
+    }
+
+    // Packed depth/stencil with glClearBufferfi.
+    for (float targetDepth : {1.0f, 0.0f})
+    {
+        const GLint targetStencil = (targetDepth == 1.0f) ? 0 : 1;
+
+        GLTexture srcColorTex;
+        glBindTexture(GL_TEXTURE_2D, srcColorTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     nullptr);
+
+        GLRenderbuffer srcDepthStencilRb;
+        glBindRenderbuffer(GL_RENDERBUFFER, srcDepthStencilRb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+
+        GLFramebuffer srcFbo;
+        glBindFramebuffer(GL_FRAMEBUFFER, srcFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, srcColorTex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                                  srcDepthStencilRb);
+        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+        glClearBufferfi(GL_DEPTH_STENCIL, 0, 0.25f, 0x2);
+        glFinish();
+
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_ALWAYS);
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, 0x3, 0xFF);
+        glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
+        drawQuad(red, essl1_shaders::PositionAttrib(), 0.0f);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_DEPTH_TEST);
+
+        glClearBufferfi(GL_DEPTH_STENCIL, 0, targetDepth, targetStencil);
+
+        std::array<GLenum, 2> attachments = {GL_COLOR_ATTACHMENT0, GL_DEPTH_STENCIL_ATTACHMENT};
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments.data());
+
+        glClearBufferfi(GL_DEPTH_STENCIL, 0, targetDepth, targetStencil);
+        glFinish();
+
+        glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(targetDepth == 1.0f ? GL_LESS : GL_GREATER);
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_EQUAL, targetStencil, 0xFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        drawQuad(green, essl1_shaders::PositionAttrib(), targetDepth == 1.0f ? 0.8f : -0.8f);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_DEPTH_TEST);
+
+        EXPECT_PIXEL_COLOR_EQ(width / 2, height / 2, GLColor::green)
+            << "glClearBufferfi targetDepth=" << targetDepth << " targetStencil=" << targetStencil;
+        EXPECT_GL_NO_ERROR();
+    }
+}
+
+// Tests that issuing an application stencil clear with the same value right after
+// draw -> clear(stencil) -> invalidateFramebuffer does not get elided by the driver.
+TEST_P(ClearTestES3, ClearStencilAfterDrawClearAndInvalidate)
+{
+    const int width  = getWindowWidth();
+    const int height = getWindowHeight();
+
+    ANGLE_GL_PROGRAM(red, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    ANGLE_GL_PROGRAM(green, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    ASSERT_NE(0u, red);
+    ASSERT_NE(0u, green);
+
+    for (int iteration = 0; iteration < 2; ++iteration)
+    {
+        for (bool useClearBuffer : {false, true})
+        {
+            for (GLint targetStencil : {0, 1})
+            {
+                GLTexture srcColorTex;
+                glBindTexture(GL_TEXTURE_2D, srcColorTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, nullptr);
+
+                GLTexture srcStencilTex;
+                GLRenderbuffer srcStencilRb;
+                GLFramebuffer srcFbo;
+                glBindFramebuffer(GL_FRAMEBUFFER, srcFbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                       srcColorTex, 0);
+
+                if (iteration == 0)
+                {
+                    glBindTexture(GL_TEXTURE_2D, srcStencilTex);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0,
+                                 GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                                           GL_TEXTURE_2D, srcStencilTex, 0);
+                }
+                else
+                {
+                    glBindRenderbuffer(GL_RENDERBUFFER, srcStencilRb);
+                    glRenderbufferStorage(GL_RENDERBUFFER, GL_STENCIL_INDEX8, width, height);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                              GL_RENDERBUFFER, srcStencilRb);
+                }
+                ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+                // Prime stencil with 0x2.
+                glClearStencil(0x2);
+                glClear(GL_STENCIL_BUFFER_BIT);
+                glFinish();
+
+                glEnable(GL_STENCIL_TEST);
+                glStencilFunc(GL_ALWAYS, 0x3, 0xFF);
+                glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
+                drawQuad(red, essl1_shaders::PositionAttrib(), 0.5f);
+                glDisable(GL_STENCIL_TEST);
+
+                if (useClearBuffer)
+                {
+                    glClearBufferiv(GL_STENCIL, 0, &targetStencil);
+                }
+                else
+                {
+                    glClearStencil(targetStencil);
+                    glClear(GL_STENCIL_BUFFER_BIT);
+                }
+
+                std::array<GLenum, 2> attachments = {GL_COLOR_ATTACHMENT0, GL_STENCIL_ATTACHMENT};
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments.data());
+
+                // Application clears stencil again to the same targetStencil.
+                if (useClearBuffer)
+                {
+                    glClearBufferiv(GL_STENCIL, 0, &targetStencil);
+                }
+                else
+                {
+                    glClear(GL_STENCIL_BUFFER_BIT);
+                }
+                glFinish();
+
+                glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glEnable(GL_STENCIL_TEST);
+                glStencilFunc(GL_EQUAL, targetStencil, 0xFF);
+                glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                drawQuad(green, essl1_shaders::PositionAttrib(), 0.5f);
+                glDisable(GL_STENCIL_TEST);
+
+                EXPECT_PIXEL_COLOR_EQ(width / 2, height / 2, GLColor::green)
+                    << "Iteration " << iteration << " useClearBuffer=" << useClearBuffer
+                    << " targetStencil=" << targetStencil;
+                EXPECT_GL_NO_ERROR();
+            }
+        }
+    }
+}
+
+// Tests switching to a different FBO (with the same attachment bound) before issuing the
+// same-value clear: draw(fbo1) -> clear(fbo1, V) -> invalidate(fbo1) -> clear(fbo2, V).
+TEST_P(ClearTestES3, ClearOnDifferentFboAfterDrawClearAndInvalidate)
+{
+    const int width  = getWindowWidth();
+    const int height = getWindowHeight();
+
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    ASSERT_NE(0u, program);
+
+    constexpr GLColor kPrimeColor(0xBB, 0xBB, 0xBB, 0xBB);
+    const std::array<GLColor, 2> kTestColors = {GLColor::transparentBlack, GLColor::blue};
+
+    for (int iteration = 0; iteration < 2; ++iteration)
+    {
+        for (bool attachFbo2BeforeInvalidate : {true, false})
+        {
+            for (const GLColor &expectedColor : kTestColors)
+            {
+                GLTexture tex;
+                GLRenderbuffer rb;
+                GLFramebuffer fbo1;
+                GLFramebuffer fbo2;
+
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo1);
+                if (iteration == 0)
+                {
+                    glBindTexture(GL_TEXTURE_2D, tex);
+                    std::vector<GLColor> initData(width * height, kPrimeColor);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, initData.data());
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex,
+                                           0);
+                }
+                else
+                {
+                    glBindRenderbuffer(GL_RENDERBUFFER, rb);
+                    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
+                                              rb);
+                    glClearColor(kPrimeColor.R / 255.0f, kPrimeColor.G / 255.0f,
+                                 kPrimeColor.B / 255.0f, kPrimeColor.A / 255.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    glFinish();
+                }
+                ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+                if (attachFbo2BeforeInvalidate)
+                {
+                    glBindFramebuffer(GL_FRAMEBUFFER, fbo2);
+                    if (iteration == 0)
+                    {
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                               tex, 0);
+                    }
+                    else
+                    {
+                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                  GL_RENDERBUFFER, rb);
+                    }
+                    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+                }
+
+                // On fbo1: draw -> clear(V) -> invalidate.
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo1);
+                drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+                const angle::Vector4 clearVec = expectedColor.toNormalizedVector();
+                glClearColor(clearVec[0], clearVec[1], clearVec[2], clearVec[3]);
+                glClear(GL_COLOR_BUFFER_BIT);
+
+                std::array<GLenum, 1> attachments = {GL_COLOR_ATTACHMENT0};
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, attachments.data());
+
+                // Switch to fbo2 and clear the same attachment to the same value V.
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo2);
+                if (!attachFbo2BeforeInvalidate)
+                {
+                    if (iteration == 0)
+                    {
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                               tex, 0);
+                    }
+                    else
+                    {
+                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                  GL_RENDERBUFFER, rb);
+                    }
+                    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+                }
+
+                glClear(GL_COLOR_BUFFER_BIT);
+
+                GLColor pixel(100, 100, 100, 100);
+                glReadPixels(width / 2, height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel);
+
+                EXPECT_EQ(expectedColor, pixel)
+                    << "Iteration " << iteration
+                    << " attachFbo2BeforeInvalidate=" << attachFbo2BeforeInvalidate
+                    << " expected=" << expectedColor << " leaked primed data: " << pixel;
+                EXPECT_GL_NO_ERROR();
+            }
+        }
+    }
+}
+
+// Tests keeping the same FBO after draw -> clear(V) -> invalidate, but swapping COLOR_ATTACHMENT0
+// to a different texture or respecifying the texture via glTexImage2D before clearing to V.
+TEST_P(ClearTestES3, SwapOrRespecifyAttachmentAfterDrawClearAndInvalidate)
+{
+    const int width  = getWindowWidth();
+    const int height = getWindowHeight();
+
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    ASSERT_NE(0u, program);
+
+    constexpr GLColor kPrimeColor(0xBB, 0xBB, 0xBB, 0xBB);
+    std::vector<GLColor> initData(width * height, kPrimeColor);
+
+    for (bool swapToSecondTexture : {true, false})
+    {
+        GLTexture tex1;
+        GLTexture tex2;
+        glBindTexture(GL_TEXTURE_2D, tex1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     initData.data());
+        glBindTexture(GL_TEXTURE_2D, tex2);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     initData.data());
+
+        GLFramebuffer fbo;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex1, 0);
+        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+        drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+
+        const angle::Vector4 clearVec = GLColor::blue.toNormalizedVector();
+        glClearColor(clearVec[0], clearVec[1], clearVec[2], clearVec[3]);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        std::array<GLenum, 1> attachments = {GL_COLOR_ATTACHMENT0};
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, attachments.data());
+
+        if (swapToSecondTexture)
+        {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex2, 0);
+        }
+        else
+        {
+            glBindTexture(GL_TEXTURE_2D, tex1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                         initData.data());
+        }
+        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        GLColor pixel(100, 100, 100, 100);
+        glReadPixels(width / 2, height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel);
+
+        EXPECT_EQ(GLColor::blue, pixel)
+            << "swapToSecondTexture=" << swapToSecondTexture << " leaked primed data: " << pixel;
+        EXPECT_GL_NO_ERROR();
+    }
+}
+
 // Test that reclearing depth to the same value works if depth was written to in between with a draw
 // call.
 TEST_P(ClearTestES3, RepeatedDepthClearWithDrawInBetween)
@@ -4749,8 +5429,8 @@ TEST_P(ClearTestES31, Bind3DTextureAndClearUsingMultipleAttachments)
     glClearColor(1.0, 0.0, 0.0, 1.0);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    const GLenum usedAttachment[kAttachmentCount] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1,
-                                                     GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT1};
+    const std::array<GLenum, kAttachmentCount> usedAttachment = {
+        GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT1};
     for (uint32_t i = 0; i < kAttachmentCount; ++i)
     {
         glFramebufferTextureLayer(GL_FRAMEBUFFER, usedAttachment[i], texture3D, 0, i);
@@ -5437,6 +6117,37 @@ TEST_P(ClearTextureEXTTest, Clear3DLayers)
         glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, z);
         EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight, clearColors[z]);
     }
+}
+
+// Test that clearing a non-zero slice of a 3D texture and blending into it works.
+TEST_P(ClearTextureEXTTest, Clear3DLayerThenBlend)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_clear_texture"));
+    constexpr uint32_t kWidth  = 51;
+    constexpr uint32_t kHeight = 71;
+    constexpr uint32_t kDepth  = 7;
+    constexpr uint32_t kSlice  = 3;
+
+    GLTexture texture;
+    glBindTexture(GL_TEXTURE_3D, texture);
+    glTexStorage3D(GL_TEXTURE_3D, 1, GL_RGBA8, kWidth, kHeight, kDepth);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAX_LEVEL, 0);
+
+    glClearTexSubImageEXT(texture, 0, 0, 0, kSlice, kWidth, kHeight, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                          &GLColor::red);
+
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, kSlice);
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+
+    ANGLE_GL_PROGRAM(drawGreen, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    drawQuad(drawGreen, essl1_shaders::PositionAttrib(), 0.95f);
+
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight, GLColor::yellow);
+    ASSERT_GL_NO_ERROR();
 }
 
 // Test that clearing slices of a 3D texture with dimensions of zero does not change it.
@@ -6537,14 +7248,84 @@ TEST_P(ClearTextureEXTTestES31Renderable, ClearMultisample)
     testMS();
 }
 
+TEST_P(ClearTest, ClearThenSubImageUploadBeforeDraw)
+{
+    constexpr GLsizei kSize = 64;
+
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    glViewport(0, 0, kSize, kSize);
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // Upload green into a sub-region in the top half so that it partially overlaps with the
+    // subsequent draw in the top-right quadrant.
+    constexpr GLint kSubX        = kSize / 4;
+    constexpr GLint kSubY        = kSize / 2;
+    constexpr GLsizei kSubWidth  = kSize / 2;
+    constexpr GLsizei kSubHeight = kSize / 2;
+    std::vector<GLColor> greenSubRegion(kSubWidth * kSubHeight, GLColor::green);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, kSubX, kSubY, kSubWidth, kSubHeight, GL_RGBA,
+                    GL_UNSIGNED_BYTE, greenSubRegion.data());
+
+    ANGLE_GL_PROGRAM(drawBlue, essl1_shaders::vs::Simple(), essl1_shaders::fs::Blue());
+    glViewport(kSize / 2, kSize / 2, kSize / 2, kSize / 2);
+    drawQuad(drawBlue, essl1_shaders::PositionAttrib(), 0.5f);
+    ASSERT_GL_NO_ERROR();
+
+    // Bottom half and top-left strip outside both the sub-image and the draw remain red.
+    EXPECT_PIXEL_RECT_EQ(0, 0, kSize, kSubY, GLColor::red);
+    EXPECT_PIXEL_RECT_EQ(0, kSubY, kSubX, kSubHeight, GLColor::red);
+    // Non-overlapping left half of the sub-image upload remains green.
+    EXPECT_PIXEL_RECT_EQ(kSubX, kSubY, kSize / 2 - kSubX, kSubHeight, GLColor::green);
+    // Top-right quadrant (including the right half of the sub-image upload) is overwritten by blue.
+    EXPECT_PIXEL_RECT_EQ(kSize / 2, kSubY, kSize / 2, kSubHeight, GLColor::blue);
+}
+
+// Test a masked clear whose values match the backend's zero-initialized clear constants, as the
+// first draw-based clear on a new display.  http://crbug.com/583539379
+TEST_P(ClearTestNewDisplay, FirstMaskedClearToZero)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, mFBOs[0]);
+
+    GLTexture texture;
+
+    constexpr uint32_t kSize = 16;
+    std::vector<GLColor> pixelData(kSize * kSize, GLColor::blue);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 pixelData.data());
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    EXPECT_PIXEL_RECT_EQ(0, 0, kSize, kSize, GLColor::black);
+    ASSERT_GL_NO_ERROR();
+}
+
 ANGLE_INSTANTIATE_TEST_ES2_AND_ES3_AND(
     ClearTest,
     ES3_VULKAN().enable(Feature::ForceFallbackFormat),
     ES3_VULKAN().enable(Feature::PreferDrawClearOverVkCmdClearAttachments));
 
+ANGLE_INSTANTIATE_TEST_ES2_AND_ES3(ClearTestNewDisplay);
+
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(ClearTestES3);
 ANGLE_INSTANTIATE_TEST_ES3_AND(
     ClearTestES3,
+    ES3_OPENGL().enable(Feature::DoubleClear),
+    ES3_OPENGLES().enable(Feature::DoubleClear),
     ES3_VULKAN().enable(Feature::ForceFallbackFormat),
     ES3_VULKAN().enable(Feature::PreferDrawClearOverVkCmdClearAttachments),
     ES3_WEBGPU());

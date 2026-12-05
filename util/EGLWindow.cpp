@@ -4,23 +4,20 @@
 // found in the LICENSE file.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "util/EGLWindow.h"
+#include "common/unsafe_buffers.h"
 
 #include <cassert>
 #include <iostream>
+#include <string_view>
 #include <vector>
-
-#include <string.h>
 
 #include "common/hash_containers.h"
 #include "common/system_utils.h"
 #include "platform/Feature.h"
 #include "platform/PlatformMethods.h"
 #include "util/OSWindow.h"
+#include "util/capture/scoped_capture_exclude.h"
 
 namespace
 {
@@ -37,6 +34,8 @@ ConfigParameters::ConfigParameters()
       stencilBits(-1),
       // The default value of EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE is EGL_FALSE.
       webGLCompatibility(false),
+      // The default value of EGL_CONTEXT_HARDENED_ANGLE is EGL_FALSE
+      hardenedContext(false),
       // The default value of EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE is EGL_FALSE.
       robustResourceInit(false),
       componentType(EGL_COLOR_COMPONENT_TYPE_FIXED_EXT),
@@ -53,6 +52,8 @@ ConfigParameters::ConfigParameters()
       clientArraysEnabled(true),
       // The default value of EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT is EGL_FALSE.
       robustAccess(false),
+      // Tests that require EGL_PBUFFER_BIT should request it explicitly.
+      pbuffer(false),
       // EGL_RENDER_BUFFER requires EGL 1.4+ or extension support.
       mutableRenderBuffer(false),
       samples(-1),
@@ -72,7 +73,10 @@ void ConfigParameters::reset()
 
 // GLWindowBase implementation.
 GLWindowBase::GLWindowBase(GLint glesMajorVersion, EGLint glesMinorVersion)
-    : mClientMajorVersion(glesMajorVersion), mClientMinorVersion(glesMinorVersion)
+    : mClientMajorVersion(glesMajorVersion),
+      mClientMinorVersion(glesMinorVersion),
+      mRequestedClientMajorVersion(glesMajorVersion),
+      mRequestedClientMinorVersion(glesMinorVersion)
 {}
 
 GLWindowBase::~GLWindowBase() = default;
@@ -193,7 +197,7 @@ bool EGLWindow::initializeDisplay(OSWindow *osWindow,
         static_cast<const char *>(eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS));
     if (!extensionString)
     {
-        // fallback to an empty string for strstr
+        // fallback to an empty string
         extensionString = "";
     }
 
@@ -213,7 +217,7 @@ bool EGLWindow::initializeDisplay(OSWindow *osWindow,
 
     if (params.presentPath != EGL_DONT_CARE)
     {
-        if (strstr(extensionString, "EGL_ANGLE_experimental_present_path") == nullptr)
+        if (!angle::CheckExtensionExists(extensionString, "EGL_ANGLE_experimental_present_path"))
         {
             destroyGL();
             return false;
@@ -257,7 +261,7 @@ bool EGLWindow::initializeDisplay(OSWindow *osWindow,
     }
 
     const bool hasFeatureControlANGLE =
-        strstr(extensionString, "EGL_ANGLE_feature_control") != nullptr;
+        angle::CheckExtensionExists(extensionString, "EGL_ANGLE_feature_control");
 
     if (!hasFeatureControlANGLE &&
         (!enabledFeatureOverrides.empty() || !disabledFeatureOverrides.empty()))
@@ -285,12 +289,18 @@ bool EGLWindow::initializeDisplay(OSWindow *osWindow,
         displayAttributes.push_back(reinterpret_cast<EGLAttrib>(enabledFeatureOverrides.data()));
     }
 
+    displayAttributes.push_back(EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE);
+    displayAttributes.push_back(osWindow->getNativeDisplayPlatformType());
+
     displayAttributes.push_back(EGL_NONE);
 
     if (driverType == angle::GLESDriverType::SystemWGL)
+    {
         return false;
+    }
 
-    if (IsANGLE(driverType) && strstr(extensionString, "EGL_ANGLE_platform_angle"))
+    if (IsANGLE(driverType) &&
+        angle::CheckExtensionExists(extensionString, "EGL_ANGLE_platform_angle"))
     {
         mDisplay = eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE,
                                          reinterpret_cast<void *>(osWindow->getNativeDisplay()),
@@ -329,7 +339,7 @@ GLWindowResult EGLWindow::initializeSurface(OSWindow *osWindow,
     const char *displayExtensions = eglQueryString(mDisplay, EGL_EXTENSIONS);
 
     bool hasMutableRenderBuffer =
-        strstr(displayExtensions, "EGL_KHR_mutable_render_buffer") != nullptr;
+        angle::CheckExtensionExists(displayExtensions, "EGL_KHR_mutable_render_buffer");
     if (mConfigParams.mutableRenderBuffer && !hasMutableRenderBuffer)
     {
         fprintf(stderr, "Mising EGL_KHR_mutable_render_buffer.\n");
@@ -339,7 +349,8 @@ GLWindowResult EGLWindow::initializeSurface(OSWindow *osWindow,
 
     std::vector<EGLint> configAttributes = {
         EGL_SURFACE_TYPE,
-        EGL_WINDOW_BIT | (params.mutableRenderBuffer ? EGL_MUTABLE_RENDER_BUFFER_BIT_KHR : 0),
+        EGL_WINDOW_BIT | (params.pbuffer ? EGL_PBUFFER_BIT : 0) |
+            (params.mutableRenderBuffer ? EGL_MUTABLE_RENDER_BUFFER_BIT_KHR : 0),
         EGL_RED_SIZE,
         (mConfigParams.redBits >= 0) ? mConfigParams.redBits : EGL_DONT_CARE,
         EGL_GREEN_SIZE,
@@ -359,7 +370,8 @@ GLWindowResult EGLWindow::initializeSurface(OSWindow *osWindow,
     };
 
     // Add dynamic attributes
-    bool hasPixelFormatFloat = strstr(displayExtensions, "EGL_EXT_pixel_format_float") != nullptr;
+    bool hasPixelFormatFloat =
+        angle::CheckExtensionExists(displayExtensions, "EGL_EXT_pixel_format_float");
     if (!hasPixelFormatFloat && mConfigParams.componentType != EGL_COLOR_COMPONENT_TYPE_FIXED_EXT)
     {
         fprintf(stderr, "Mising EGL_EXT_pixel_format_float.\n");
@@ -391,21 +403,21 @@ GLWindowResult EGLWindow::initializeSurface(OSWindow *osWindow,
     eglGetConfigAttrib(mDisplay, mConfig, EGL_SAMPLES, &mConfigParams.samples);
 
     std::vector<EGLint> surfaceAttributes;
-    if (strstr(displayExtensions, "EGL_NV_post_sub_buffer") != nullptr)
+    if (angle::CheckExtensionExists(displayExtensions, "EGL_NV_post_sub_buffer"))
     {
         surfaceAttributes.push_back(EGL_POST_SUB_BUFFER_SUPPORTED_NV);
         surfaceAttributes.push_back(EGL_TRUE);
     }
 
     bool hasRobustResourceInit =
-        strstr(displayExtensions, "EGL_ANGLE_robust_resource_initialization") != nullptr;
+        angle::CheckExtensionExists(displayExtensions, "EGL_ANGLE_robust_resource_initialization");
     if (hasRobustResourceInit)
     {
         surfaceAttributes.push_back(EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE);
         surfaceAttributes.push_back(mConfigParams.robustResourceInit ? EGL_TRUE : EGL_FALSE);
     }
 
-    bool hasGLColorSpace = strstr(displayExtensions, "EGL_KHR_gl_colorspace") != nullptr;
+    bool hasGLColorSpace = angle::CheckExtensionExists(displayExtensions, "EGL_KHR_gl_colorspace");
     if (!hasGLColorSpace && mConfigParams.colorSpace != EGL_COLORSPACE_LINEAR)
     {
         fprintf(stderr, "Mising EGL_KHR_gl_colorspace.\n");
@@ -419,7 +431,7 @@ GLWindowResult EGLWindow::initializeSurface(OSWindow *osWindow,
     }
 
     bool hasCreateSurfaceSwapInterval =
-        strstr(displayExtensions, "EGL_ANGLE_create_surface_swap_interval") != nullptr;
+        angle::CheckExtensionExists(displayExtensions, "EGL_ANGLE_create_surface_swap_interval");
     if (hasCreateSurfaceSwapInterval && mConfigParams.swapInterval != kDefaultSwapInterval)
     {
         surfaceAttributes.push_back(EGL_SWAP_INTERVAL_ANGLE);
@@ -463,7 +475,8 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
     const char *displayExtensions = eglQueryString(mDisplay, EGL_EXTENSIONS);
 
     // EGL_KHR_create_context is required to request a ES3+ context.
-    bool hasKHRCreateContext = strstr(displayExtensions, "EGL_KHR_create_context") != nullptr;
+    bool hasKHRCreateContext =
+        angle::CheckExtensionExists(displayExtensions, "EGL_KHR_create_context");
     if (mClientMajorVersion > 2 && !(mEGLMajorVersion > 1 || mEGLMinorVersion >= 5) &&
         !hasKHRCreateContext)
     {
@@ -479,23 +492,25 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
         return EGL_NO_CONTEXT;
     }
 
-    bool hasWebGLCompatibility =
-        strstr(displayExtensions, "EGL_ANGLE_create_context_webgl_compatibility") != nullptr;
-    if (mConfigParams.webGLCompatibility && !hasWebGLCompatibility)
+    bool hasWebGLCompatibility = angle::CheckExtensionExists(
+        displayExtensions, "EGL_ANGLE_create_context_webgl_compatibility");
+    if ((mConfigParams.webGLCompatibility || mConfigParams.hardenedContext) &&
+        !hasWebGLCompatibility)
     {
         fprintf(stderr, "EGL_ANGLE_create_context_webgl_compatibility missing.\n");
         return EGL_NO_CONTEXT;
     }
 
-    bool hasCreateContextExtensionsEnabled =
-        strstr(displayExtensions, "EGL_ANGLE_create_context_extensions_enabled") != nullptr;
+    bool hasCreateContextExtensionsEnabled = angle::CheckExtensionExists(
+        displayExtensions, "EGL_ANGLE_create_context_extensions_enabled");
     if (!mConfigParams.extensionsEnabled && !hasCreateContextExtensionsEnabled)
     {
         fprintf(stderr, "EGL_ANGLE_create_context_extensions_enabled missing.\n");
         return EGL_NO_CONTEXT;
     }
 
-    bool hasRobustness = strstr(displayExtensions, "EGL_EXT_create_context_robustness") != nullptr;
+    bool hasRobustness =
+        angle::CheckExtensionExists(displayExtensions, "EGL_EXT_create_context_robustness");
     if ((mConfigParams.robustAccess ||
          mConfigParams.resetStrategy != EGL_NO_RESET_NOTIFICATION_EXT) &&
         !hasRobustness)
@@ -504,8 +519,8 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
         return EGL_NO_CONTEXT;
     }
 
-    bool hasBindGeneratesResource =
-        strstr(displayExtensions, "EGL_CHROMIUM_create_context_bind_generates_resource") != nullptr;
+    bool hasBindGeneratesResource = angle::CheckExtensionExists(
+        displayExtensions, "EGL_CHROMIUM_create_context_bind_generates_resource");
     if (!mConfigParams.bindGeneratesResource && !hasBindGeneratesResource)
     {
         // Non-default state requested without the extension present
@@ -514,7 +529,7 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
     }
 
     bool hasClientArraysExtension =
-        strstr(displayExtensions, "EGL_ANGLE_create_context_client_arrays") != nullptr;
+        angle::CheckExtensionExists(displayExtensions, "EGL_ANGLE_create_context_client_arrays");
     if (!mConfigParams.clientArraysEnabled && !hasClientArraysExtension)
     {
         // Non-default state requested without the extension present
@@ -523,7 +538,7 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
     }
 
     bool hasProgramCacheControlExtension =
-        strstr(displayExtensions, "EGL_ANGLE_program_cache_control ") != nullptr;
+        angle::CheckExtensionExists(displayExtensions, "EGL_ANGLE_program_cache_control");
     if (!mConfigParams.contextProgramCacheEnabled && !hasProgramCacheControlExtension)
     {
         // Non-default state requested without the extension present
@@ -532,7 +547,7 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
     }
 
     bool hasKHRCreateContextNoError =
-        strstr(displayExtensions, "EGL_KHR_create_context_no_error") != nullptr;
+        angle::CheckExtensionExists(displayExtensions, "EGL_KHR_create_context_no_error");
     if (mConfigParams.noError && !hasKHRCreateContextNoError)
     {
         fprintf(stderr, "EGL_KHR_create_context_no_error missing.\n");
@@ -540,7 +555,7 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
     }
 
     bool hasRobustResourceInit =
-        strstr(displayExtensions, "EGL_ANGLE_robust_resource_initialization") != nullptr;
+        angle::CheckExtensionExists(displayExtensions, "EGL_ANGLE_robust_resource_initialization");
     if (mConfigParams.robustResourceInit && !hasRobustResourceInit)
     {
         fprintf(stderr, "EGL_ANGLE_robust_resource_initialization missing.\n");
@@ -556,19 +571,19 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
 
     std::vector<EGLint> contextAttributes;
     for (EGLint *extraAttrib = extraAttributes;
-         extraAttrib != nullptr && extraAttrib[0] != EGL_NONE; extraAttrib += 2)
+         extraAttrib != nullptr && extraAttrib[0] != EGL_NONE; ANGLE_UNSAFE_TODO(extraAttrib += 2))
     {
         contextAttributes.push_back(extraAttrib[0]);
-        contextAttributes.push_back(extraAttrib[1]);
+        contextAttributes.push_back(ANGLE_UNSAFE_TODO(extraAttrib[1]));
     }
 
     if (hasKHRCreateContext)
     {
         contextAttributes.push_back(EGL_CONTEXT_MAJOR_VERSION_KHR);
-        contextAttributes.push_back(mClientMajorVersion);
+        contextAttributes.push_back(mRequestedClientMajorVersion);
 
         contextAttributes.push_back(EGL_CONTEXT_MINOR_VERSION_KHR);
-        contextAttributes.push_back(mClientMinorVersion);
+        contextAttributes.push_back(mRequestedClientMinorVersion);
 
         // Note that the Android loader currently doesn't handle this flag despite reporting 1.5.
         // Work around this by only using the debug bit when we request a debug context.
@@ -590,6 +605,9 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
         {
             contextAttributes.push_back(EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE);
             contextAttributes.push_back(mConfigParams.webGLCompatibility ? EGL_TRUE : EGL_FALSE);
+
+            contextAttributes.push_back(EGL_CONTEXT_HARDENED_ANGLE);
+            contextAttributes.push_back(mConfigParams.hardenedContext ? EGL_TRUE : EGL_FALSE);
         }
 
         if (hasCreateContextExtensionsEnabled)
@@ -626,8 +644,8 @@ EGLContext EGLWindow::createContext(EGLContext share, EGLint *extraAttributes)
                                                                                  : EGL_FALSE);
         }
 
-        bool hasBackwardsCompatibleContextExtension =
-            strstr(displayExtensions, "EGL_ANGLE_create_context_backwards_compatible") != nullptr;
+        bool hasBackwardsCompatibleContextExtension = angle::CheckExtensionExists(
+            displayExtensions, "EGL_ANGLE_create_context_backwards_compatible");
         if (hasBackwardsCompatibleContextExtension)
         {
             // Always request the exact context version that the config wants
@@ -747,21 +765,24 @@ EGLBoolean EGLWindow::FindEGLConfig(EGLDisplay dpy, const EGLint *attrib_list, E
     std::vector<EGLConfig> allConfigs(numConfigs);
     eglGetConfigs(dpy, allConfigs.data(), static_cast<EGLint>(allConfigs.size()), &numConfigs);
 
-    for (size_t i = 0; i < allConfigs.size(); i++)
+    for (EGLConfig curConfig : allConfigs)
     {
         bool matchFound = true;
-        for (const EGLint *curAttrib = attrib_list; curAttrib[0] != EGL_NONE; curAttrib += 2)
+        for (const EGLint *curAttrib = attrib_list; curAttrib[0] != EGL_NONE;
+             ANGLE_UNSAFE_TODO(curAttrib += 2))
         {
-            if (curAttrib[1] == EGL_DONT_CARE)
+            if (ANGLE_UNSAFE_TODO(curAttrib[1]) == EGL_DONT_CARE)
             {
                 continue;
             }
 
             EGLint actualValue = EGL_DONT_CARE;
-            eglGetConfigAttrib(dpy, allConfigs[i], curAttrib[0], &actualValue);
+            eglGetConfigAttrib(dpy, curConfig, curAttrib[0], &actualValue);
             if ((curAttrib[0] == EGL_SURFACE_TYPE &&
-                 (curAttrib[1] & actualValue) != curAttrib[1]) ||
-                (curAttrib[0] != EGL_SURFACE_TYPE && curAttrib[1] != actualValue))
+                 (ANGLE_UNSAFE_TODO(curAttrib[1]) & actualValue) !=
+                     ANGLE_UNSAFE_TODO(curAttrib[1])) ||
+                (curAttrib[0] != EGL_SURFACE_TYPE &&
+                 ANGLE_UNSAFE_TODO(curAttrib[1]) != actualValue))
             {
                 matchFound = false;
                 break;
@@ -770,7 +791,7 @@ EGLBoolean EGLWindow::FindEGLConfig(EGLDisplay dpy, const EGLint *attrib_list, E
 
         if (matchFound)
         {
-            *config = allConfigs[i];
+            *config = curConfig;
             return EGL_TRUE;
         }
     }
@@ -907,8 +928,7 @@ bool EGLWindow::makeCurrent(EGLSurface draw, EGLSurface read, EGLContext context
 
     if (isGLInitialized())
     {
-        if (eglMakeCurrent(mDisplay, draw, read, context) == EGL_FALSE ||
-            eglGetError() != EGL_SUCCESS)
+        if (eglMakeCurrent(mDisplay, draw, read, context) == EGL_FALSE || hasError())
         {
             fprintf(stderr, "Error during eglMakeCurrent.\n");
             return false;
@@ -919,12 +939,15 @@ bool EGLWindow::makeCurrent(EGLSurface draw, EGLSurface read, EGLContext context
 
 bool EGLWindow::makeCurrent(EGLContext context)
 {
-    return makeCurrent(mSurface, mSurface, context);
+    // EGL_NO_CONTEXT needs to be paired with EGL_NO_SURFACE or we get EGL_BAD_MATCH
+    // validation errors
+    EGLSurface surface = (context == EGL_NO_CONTEXT) ? EGL_NO_SURFACE : mSurface;
+    return makeCurrent(surface, surface, context);
 }
 
 bool EGLWindow::setSwapInterval(EGLint swapInterval)
 {
-    if (eglSwapInterval(mDisplay, swapInterval) == EGL_FALSE || eglGetError() != EGL_SUCCESS)
+    if (eglSwapInterval(mDisplay, swapInterval) == EGL_FALSE || hasError())
     {
         fprintf(stderr, "Error during eglSwapInterval.\n");
         return false;
@@ -935,6 +958,9 @@ bool EGLWindow::setSwapInterval(EGLint swapInterval)
 
 bool EGLWindow::hasError() const
 {
+    // This eglGetError() call is a harness-injected error check and not part of the trace,
+    // so prevent re-recording it during trace upgrades
+    angle::ScopedCaptureExclude skipRecording;
     return eglGetError() != EGL_SUCCESS;
 }
 
@@ -969,7 +995,8 @@ void EGLWindow::queryFeatures()
     const char *extensionString =
         static_cast<const char *>(eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS));
     const bool hasFeatureControlANGLE =
-        extensionString && strstr(extensionString, "EGL_ANGLE_feature_control") != nullptr;
+        extensionString &&
+        angle::CheckExtensionExists(extensionString, "EGL_ANGLE_feature_control");
 
     if (!hasFeatureControlANGLE)
     {
@@ -994,8 +1021,9 @@ void EGLWindow::queryFeatures()
 
         const angle::Feature feature = featureFromName[featureName];
 
-        const bool isEnabled  = strcmp(featureStatus, angle::kFeatureStatusEnabled) == 0;
-        const bool isDisabled = strcmp(featureStatus, angle::kFeatureStatusDisabled) == 0;
+        const std::string_view featureStatusView(featureStatus);
+        const bool isEnabled  = featureStatusView == angle::kFeatureStatusEnabled;
+        const bool isDisabled = featureStatusView == angle::kFeatureStatusDisabled;
         ASSERT(isEnabled || isDisabled);
 
         mFeatures[feature] = isEnabled ? ANGLEFeatureStatus::Enabled : ANGLEFeatureStatus::Disabled;

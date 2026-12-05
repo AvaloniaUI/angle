@@ -82,15 +82,6 @@ GL_APICALL void GL_APIENTRY glProvokingVertexANGLE(GLenum provokeMode);
 #define GL_RENDERABILITY_VALIDATION_ANGLE 0x9EA0
 #endif /* GL_ANGLE_renderability_validation */
 
-#ifndef GL_CHROMIUM_framebuffer_mixed_samples
-#define GL_CHROMIUM_frambuffer_mixed_samples 1
-#define GL_COVERAGE_MODULATION_CHROMIUM 0x9332
-typedef void (GL_APIENTRYP PFNGLCOVERAGEMODULATIONCHROMIUMPROC) (GLenum components);
-#ifdef GL_GLEXT_PROTOTYPES
-GL_APICALL void GL_APIENTRY glCoverageModulationCHROMIUM(GLenum components);
-#endif
-#endif /* GL_CHROMIUM_framebuffer_mixed_samples */
-
 #ifndef GL_CHROMIUM_bind_generates_resource
 #define GL_CHROMIUM_bind_generates_resource 1
 #define GL_BIND_GENERATES_RESOURCE_CHROMIUM 0x9244
@@ -378,16 +369,26 @@ GL_APICALL void GL_APIENTRY glGetFramebufferPixelLocalStorageParameteruivRobustA
 #define GL_SAMPLE_MASK_ANGLE 0x8E51
 #define GL_SAMPLE_MASK_VALUE_ANGLE 0x8E52
 #define GL_TEXTURE_2D_MULTISAMPLE_ANGLE 0x9100
+#define GL_TEXTURE_2D_MULTISAMPLE_ARRAY_ANGLE 0x9102
 #define GL_MAX_SAMPLE_MASK_WORDS_ANGLE 0x8E59
 #define GL_MAX_COLOR_TEXTURE_SAMPLES_ANGLE 0x910E
 #define GL_MAX_DEPTH_TEXTURE_SAMPLES_ANGLE 0x910F
 #define GL_MAX_INTEGER_SAMPLES_ANGLE 0x9110
 #define GL_TEXTURE_BINDING_2D_MULTISAMPLE_ANGLE 0x9104
+#define GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY_ANGLE 0x9105
+#define GL_SAMPLER_2D_MULTISAMPLE_ANGLE 0x9108
+#define GL_INT_SAMPLER_2D_MULTISAMPLE_ANGLE 0x9109
+#define GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ANGLE 0x910A
+#define GL_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE 0x910B
+#define GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE 0x910C
+#define GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY_ANGLE 0x910D
 typedef void(GL_APIENTRYP PFNGLTEXSTORAGE2DMULTISAMPLEANGLEPROC)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+typedef void(GL_APIENTRYP PFNGLTEXSTORAGE3DMULTISAMPLEANGLEPROC)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
 typedef void (GL_APIENTRYP PFNGLGETMULTISAMPLEFVANGLEPROC)(GLenum pname, GLuint index, GLfloat *val);
 typedef void (GL_APIENTRYP PFNGLSAMPLEMASKIANGLEPROC)(GLuint maskNumber, GLbitfield mask);
 #ifdef GL_GLEXT_PROTOTYPES
 GL_APICALL void GL_APIENTRY glTexStorage2DMultisampleANGLE(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+GL_APICALL void GL_APIENTRY glTexStorage3DMultisampleANGLE(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
 GL_APICALL void GL_APIENTRY glGetMultisamplefvANGLE(GLenum pname, GLuint index, GLfloat *val);
 GL_APICALL void GL_APIENTRY glSampleMaskiANGLE(GLuint maskNumber, GLbitfield mask);
 #endif
@@ -469,17 +470,6 @@ GL_APICALL void GL_APIENTRY glLoseContextCHROMIUM(GLenum current, GLenum other);
 typedef void (GL_APIENTRYP PFNGLLOSECONTEXTCHROMIUMPROC) (GLenum current, GLenum other);
 #endif  /* GL_CHROMIUM_lose_context */
 
-#ifndef GL_ANGLE_texture_external_update
-#define GL_ANGLE_texture_external_update 1
-#define GL_TEXTURE_NATIVE_ID_ANGLE 0x3481
-typedef void (GL_APIENTRYP PFNGLTEXIMAGE2DEXTERNALANGLEPROC) (GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type);
-typedef void (GL_APIENTRYP PFNGLINVALIDATETEXTUREANGLEPROC) (GLenum target);
-#ifdef GL_GLEXT_PROTOTYPES
-GL_APICALL void GL_APIENTRY glTexImage2DExternalANGLE (GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type);
-GL_APICALL void GL_APIENTRY glInvalidateTextureANGLE (GLenum target);
-#endif
-#endif /* GL_ANGLE_texture_external_update */
-
 #ifndef GL_ANGLE_get_image
 #define GL_ANGLE_get_image
 typedef void (GL_APIENTRYP PFNGLGETTEXIMAGEANGLEPROC) (GLenum target, GLint level, GLenum format, GLenum type, void *pixels);
@@ -491,12 +481,6 @@ GL_APICALL void GL_APIENTRY glGetCompressedTexImageANGLE (GLenum target, GLint l
 GL_APICALL void GL_APIENTRY glGetRenderbufferImageANGLE (GLenum target, GLenum format, GLenum type, void *pixels);
 #endif
 #endif /* GL_ANGLE_get_image */
-
-#ifndef GL_WEBGL_video_texture
-#define GL_WEBGL_video_texture 1
-#define GL_TEXTURE_VIDEO_IMAGE_WEBGL 0x9248
-#define GL_SAMPLER_VIDEO_IMAGE_WEBGL 0x9249
-#endif /* GL_WEBGL_video_texture */
 
 #ifndef GL_ANGLE_memory_object_flags
 #define GL_ANGLE_memory_object_flags 1
@@ -726,5 +710,21 @@ GL_APICALL void GL_APIENTRY glGetPointervANGLE (GLenum pname, void **params);
 #endif
 #endif /* GL_ANGLE_blob_cache */
 
+#ifndef GL_ANGLE_explicit_context
+#define GL_ANGLE_explicit_context
+typedef void *GLeglDisplayANGLE;
+typedef void *GLeglContextANGLE;
+#endif /* GL_ANGLE_explicit_context */
+
+#ifndef GL_ANGLE_trim_memory
+#define GL_ANGLE_trim_memory 1
+#define GL_MEMORY_TRIM_LOW_ANGLE         0x0960
+#define GL_MEMORY_TRIM_MEDIUM_ANGLE      0x0961
+#define GL_MEMORY_TRIM_HIGH_ANGLE        0x0962
+typedef void(GL_APIENTRYP PFNGLTRIMMEMORYANGLEPROC)(GLenum trimLevel);
+#ifdef GL_GLEXT_PROTOTYPES
+GL_APICALL void GL_APIENTRY glTrimMemoryANGLE(GLenum trimLevel);
+#endif
+#endif /* GL_ANGLE_trim_memory */
 
 #endif  // INCLUDE_GLES2_GL2EXT_ANGLE_H_

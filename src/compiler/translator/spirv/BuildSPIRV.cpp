@@ -6,11 +6,10 @@
 // BuildSPIRV: Helper for OutputSPIRV to build SPIR-V.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "compiler/translator/spirv/BuildSPIRV.h"
+#include "common/unsafe_buffers.h"
+
+#include <array>
 
 #include "common/spirv/spirv_instruction_builder_autogen.h"
 #include "compiler/translator/ValidateVaryingLocations.h"
@@ -630,7 +629,7 @@ void SpirvTypeSpec::onBlockFieldSelection(const TType &fieldType)
         // Apply row-major only to structs that contain matrices.
         isRowMajorQualifiedBlock =
             IsBlockFieldRowMajorQualified(fieldType, isRowMajorQualifiedBlock) &&
-            fieldType.isStructureContainingMatrices();
+            fieldType.isMatrixPackingApplicable();
 
         // Structs without bools aren't affected by |isOrHasBoolInInterfaceBlock|.
         if (isOrHasBoolInInterfaceBlock)
@@ -693,8 +692,6 @@ SPIRVBuilder::SPIRVBuilder(TCompiler *compiler,
         addCapability(spv::CapabilityTessellation);
     }
 
-    mExtInstImportIdStd = getNewId({});
-
     predefineCommonTypes();
 }
 
@@ -736,8 +733,6 @@ SpirvType SPIRVBuilder::getSpirvType(const TType &type, const SpirvTypeSpec &typ
         // External textures are treated as 2D textures in the vulkan back-end.
         case EbtSamplerExternalOES:
         case EbtSamplerExternal2DY2YEXT:
-        // WEBGL video textures too.
-        case EbtSamplerVideoWEBGL:
             spirvType.type = EbtSampler2D;
             break;
         // yuvCscStandardEXT is just a uint under the hood.
@@ -880,8 +875,10 @@ spirv::IdRef SPIRVBuilder::getFunctionTypeId(spirv::IdRef returnTypeId,
 
 SpirvDecorations SPIRVBuilder::getDecorations(const TType &type)
 {
-    const bool enablePrecision = !mCompileOptions.ignorePrecisionQualifiers;
     const TPrecision precision = type.getPrecision();
+    const bool isInteger       = type.getBasicType() == EbtInt || type.getBasicType() == EbtUInt;
+    const bool enablePrecision = !mCompileOptions.ignorePrecisionQualifiers &&
+                                 !(isInteger && mCompileOptions.avoidRelaxedPrecisionOnIntegers);
 
     SpirvDecorations decorations;
 
@@ -939,8 +936,7 @@ SpirvDecorations SPIRVBuilder::getArithmeticDecorations(const TType &type,
 
 spirv::IdRef SPIRVBuilder::getExtInstImportIdStd()
 {
-    ASSERT(mExtInstImportIdStd.valid());
-    return mExtInstImportIdStd;
+    return spirv::IdRef(vk::spirv::kIdGlslStdInstructionSet);
 }
 
 void SPIRVBuilder::predefineCommonTypes()
@@ -1010,6 +1006,12 @@ void SPIRVBuilder::predefineCommonTypes()
     spirv::WriteTypeInt(&mSpirvTypeAndConstantDecls, id, spirv::LiteralInteger(32),
                         spirv::LiteralInteger(1));
 
+    type.primarySize = 2;
+    id               = spirv::IdRef(kIdIVec2);
+    mTypeMap.insert({type, {id}});
+    spirv::WriteTypeVector(&mSpirvTypeAndConstantDecls, id, spirv::IdRef(kIdInt),
+                           spirv::LiteralInteger(type.primarySize));
+
     type.primarySize = 4;
     id               = spirv::IdRef(kIdIVec4);
     mTypeMap.insert({type, {id}});
@@ -1020,7 +1022,11 @@ void SPIRVBuilder::predefineCommonTypes()
     static_assert(kIdIntOne == kIdIntZero + 1);
     static_assert(kIdIntTwo == kIdIntZero + 2);
     static_assert(kIdIntThree == kIdIntZero + 3);
-    for (uint32_t value = 0; value < 4; ++value)
+    static_assert(kIdIntFour == kIdIntZero + 4);
+    static_assert(kIdIntFive == kIdIntZero + 5);
+    static_assert(kIdIntSix == kIdIntZero + 6);
+    static_assert(kIdIntSeven == kIdIntZero + 7);
+    for (uint32_t value = 0; value < 8; ++value)
     {
         id = spirv::IdRef(kIdIntZero + value);
         spirv::WriteConstant(&mSpirvTypeAndConstantDecls, spirv::IdRef(kIdInt), id,
@@ -1028,18 +1034,44 @@ void SPIRVBuilder::predefineCommonTypes()
         mIntConstants.insert({value, id});
     }
 
+    id             = spirv::IdRef(kIdFloatTwo);
+    uint32_t value = gl::bitCast<spirv::LiteralContextDependentNumber, float>(2.0f);
+    spirv::WriteConstant(&mSpirvTypeAndConstantDecls, spirv::IdRef(kIdFloat), id,
+                         spirv::LiteralContextDependentNumber(value));
+    mFloatConstants.insert({value, id});
+
+    ASSERT(kIdIVec4 > kIdVec4);
+    if (kIdIVec4 >= mNullConstants.size())
+    {
+        mNullConstants.resize(kIdIVec4 + 1);
+    }
+    ASSERT(!mNullConstants[kIdVec4].valid());
+    ASSERT(!mNullConstants[kIdIVec4].valid());
+    mNullConstants[kIdVec4] = spirv::IdRef(kIdVec4Zero);
+    spirv::WriteConstantNull(&mSpirvTypeAndConstantDecls, spirv::IdRef(kIdVec4),
+                             spirv::IdRef(kIdVec4Zero));
+    mNullConstants[kIdIVec4] = spirv::IdRef(kIdIVec4Zero);
+    spirv::WriteConstantNull(&mSpirvTypeAndConstantDecls, spirv::IdRef(kIdIVec4),
+                             spirv::IdRef(kIdIVec4Zero));
+
     // A few type pointers that are helpful for the SPIR-V transformer
     if (mShaderType != gl::ShaderType::Compute)
     {
-        struct
+        struct Infos
         {
             ReservedIds typeId;
             ReservedIds typePointerId;
             spv::StorageClass storageClass;
-        } infos[] = {
+        };
+        static constexpr std::array<Infos, 5> kInfos = {{
             {
                 kIdInt,
                 kIdIntInputTypePointer,
+                spv::StorageClassInput,
+            },
+            {
+                kIdVec4,
+                kIdVec4InputTypePointer,
                 spv::StorageClassInput,
             },
             {
@@ -1048,16 +1080,19 @@ void SPIRVBuilder::predefineCommonTypes()
                 spv::StorageClassOutput,
             },
             {
+                kIdVec3,
+                kIdVec3OutputTypePointer,
+                spv::StorageClassOutput,
+            },
+            {
                 kIdIVec4,
                 kIdIVec4FunctionTypePointer,
                 spv::StorageClassFunction,
             },
-        };
+        }};
 
-        for (size_t index = 0; index < ArraySize(infos); ++index)
+        for (const Infos &info : kInfos)
         {
-            const auto &info = infos[index];
-
             const spirv::IdRef typeId        = spirv::IdRef(info.typeId);
             const spirv::IdRef typePointerId = spirv::IdRef(info.typePointerId);
             SpirvIdAndStorageClass key{typeId, info.storageClass};
@@ -1361,7 +1396,6 @@ void SPIRVBuilder::getImageTypeParameters(TBasicType type,
             break;
         case EbtSamplerExternalOES:
         case EbtSamplerExternal2DY2YEXT:
-        case EbtSamplerVideoWEBGL:
             // These must have already been converted to EbtSampler2D.
             UNREACHABLE();
             break;
@@ -1790,6 +1824,55 @@ spirv::IdRef SPIRVBuilder::getCompositeConstant(spirv::IdRef typeId, const spirv
     return iter->second;
 }
 
+bool SPIRVBuilder::isCompositeConstantId(spirv::IdRef id) const
+{
+    // Linear scan is fine: this query is only invoked from the rvalue-with-
+    // runtime-index path in OutputSPIRV's accessChainLoad, which is itself
+    // rare relative to most SPIR-V emission, and the map is bounded by the
+    // number of distinct OpConstantComposite values in the shader.
+    for (const auto &entry : mCompositeConstants)
+    {
+        if (entry.second == id)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+spirv::IdRef SPIRVBuilder::extractCompositeConstantElement(spirv::IdRef id, uint32_t index) const
+{
+    for (const auto &entry : mCompositeConstants)
+    {
+        if (entry.second == id)
+        {
+            return entry.first.idList[index];
+        }
+    }
+
+    UNREACHABLE();
+    return spirv::IdRef{};
+}
+
+spirv::IdRef SPIRVBuilder::getOrDeclarePrivateConstantVar(spirv::IdRef typeId,
+                                                          spirv::IdRef constantId,
+                                                          const SpirvDecorations &decorations,
+                                                          const char *name)
+{
+    auto iter = mPrivateConstantVars.find(constantId);
+    if (iter != mPrivateConstantVars.end())
+    {
+        return iter->second;
+    }
+
+    spirv::IdRef initializer = constantId;
+    const spirv::IdRef varId =
+        declareVariable(typeId, spv::StorageClassPrivate, decorations, &initializer, name, nullptr);
+
+    mPrivateConstantVars.insert({constantId, varId});
+    return varId;
+}
+
 void SPIRVBuilder::startNewFunction(spirv::IdRef functionId, const TFunction *func)
 {
     ASSERT(mSpirvCurrentFunctionBlocks.empty());
@@ -1856,6 +1939,10 @@ spirv::IdRef SPIRVBuilder::declareVariable(spirv::IdRef typeId,
         else if (variableId == vk::spirv::kIdSampleID)
         {
             mOverviewFlags |= vk::spirv::kOverviewHasSampleIDMask;
+        }
+        else if (variableId == vk::spirv::kIdFragCoord)
+        {
+            mOverviewFlags |= vk::spirv::kOverviewHasFragCoordMask;
         }
     }
     else
@@ -2361,7 +2448,7 @@ void SPIRVBuilder::writeMemberDecorations(const SpirvType &type, spirv::IdRef ty
         }
 
         // Add matrix decorations if any.
-        if (fieldType.isMatrix())
+        if (fieldType.isMatrix() && type.typeSpec.blockStorage != EbsUnspecified)
         {
             // ColMajor or RowMajor
             const bool isRowMajor =

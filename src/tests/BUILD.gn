@@ -5,6 +5,9 @@
 import("//testing/test.gni")
 import("../../gni/angle.gni")
 import("angle_unittests.gni")
+if (angle_use_wayland) {
+  import("../../build_overrides/wayland.gni")
+}
 
 declare_args() {
   build_angle_gles1_conform_tests = checkout_angle_internal
@@ -41,6 +44,7 @@ if (is_android) {
       }
     }
   }
+
   android_library("native_test_java") {
     testonly = true
     sources = [
@@ -125,10 +129,12 @@ config("angle_common_test_utils_config") {
 
 template("angle_common_test_utils") {
   assert(defined(invoker.angle_util))
+
   angle_source_set(target_name) {
     testonly = true
     if (is_ios) {
-      # shared libraries are hidden inside ios_framework_bundle, but we include headers from them
+      # shared libraries are hidden inside ios_framework_bundle, but we include
+      # headers from them
       check_includes = false
     }
     public_configs = [
@@ -139,6 +145,7 @@ template("angle_common_test_utils") {
       "$angle_root:angle_common",
       "$angle_root:angle_gpu_info_util",
       "$angle_root/util:${invoker.angle_util}",
+      "$angle_root/util:angle_test_blob_cache",
       "//testing/gmock",
       "//testing/gtest",
       "//third_party/googletest:gmock",
@@ -195,8 +202,8 @@ angle_test("angle_system_info_test") {
 angle_test("angle_unittests") {
   sources = angle_unittests_sources + [ "angle_unittest_main.cpp" ]
 
-  # Compiler tests frequently require either TranslatorGLSL or TranslatorESSL.  Build them only if
-  # both are enabled.
+  # Compiler tests frequently require either TranslatorGLSL or TranslatorESSL.
+  # Build them only if both are enabled.
   if (angle_enable_essl && angle_enable_glsl) {
     sources += angle_unittests_compiler_tests_sources
 
@@ -227,6 +234,7 @@ angle_test("angle_unittests") {
     ":angle_test_expectations",
     "$angle_root:angle_static",
     "$angle_root:libfeature_support",
+    "$angle_root/util:angle_test_blob_cache",
     "$angle_root/util:angle_util_static",
   ]
 
@@ -235,18 +243,12 @@ angle_test("angle_unittests") {
   }
 
   if (angle_enable_vulkan) {
-    sources += [ "compiler_tests/Precise_test.cpp" ]
-    deps += [
-      "$angle_root/src/common/spirv:angle_spirv_base",
-      "$angle_root/src/common/spirv:angle_spirv_headers",
-      "$angle_root/src/common/spirv:angle_spirv_parser",
-      "${angle_spirv_headers_dir}:spv_headers",
-    ]
+    sources += angle_unittests_vulkan_sources
   }
 
   if (!is_android && !is_fuchsia && !is_ios) {
-    # SystemUtils.RunApp, the only unittest using a helper binary, is not supported on these
-    # platforms yet.
+    # SystemUtils.RunApp, the only unittest using a helper binary, is not
+    # supported on these platforms yet.
     data_deps = [ ":test_utils_unittest_helper" ]
   }
 
@@ -260,6 +262,22 @@ angle_test("angle_unittests") {
 
   if (angle_ir) {
     configs += [ "${angle_root}:angle_translator_ir" ]
+  }
+}
+
+if (angle_enable_vulkan) {
+  angle_source_set("angle_spirv_test_utils") {
+    testonly = true
+    sources = [
+      "test_utils/spirv_test_utils.cpp",
+      "test_utils/spirv_test_utils.h",
+    ]
+    include_dirs = [ "." ]
+    deps = [ "$angle_root:angle_common" ]
+    public_deps = [
+      "$angle_spirv_tools_dir:spvtools",
+      "//third_party/googletest:gtest",
+    ]
   }
 }
 
@@ -281,9 +299,13 @@ if (is_win || is_linux || is_chromeos || is_android || is_fuchsia || is_apple) {
     sources = angle_end2end_tests_sources + [ "angle_end2end_tests_main.cpp" ]
     if (angle_enable_cl) {
       sources += [ "capture_tests/CapturedTestCL.cpp" ]
+      configs += [ "$angle_root:opencl_no_pragma_messages" ]
     }
     libs = []
     defines = []
+    if (angle_use_partition_alloc) {
+      defines += [ "ANGLE_USE_PARTITION_ALLOC" ]
+    }
     configs += [ "${angle_root}:libANGLE_config" ]
 
     if (is_ios) {
@@ -313,6 +335,7 @@ if (is_win || is_linux || is_chromeos || is_android || is_fuchsia || is_apple) {
     }
     if (angle_use_wayland) {
       sources += [ "egl_tests/EGLWaylandTest.cpp" ]
+      public_deps += [ "$wayland_protocols_gn_dir:xdg_shell_protocol" ]
     }
 
     deps = [
@@ -320,6 +343,7 @@ if (is_win || is_linux || is_chromeos || is_android || is_fuchsia || is_apple) {
       "$angle_root:angle_gl_enum_utils",
       "$angle_root:angle_image_util",
       "$angle_root:translator",
+      "$angle_root/util:angle_test_blob_cache",
     ]
 
     if (angle_enable_cl) {
@@ -343,7 +367,10 @@ if (is_win || is_linux || is_chromeos || is_android || is_fuchsia || is_apple) {
         "test_utils/VulkanHelper.cpp",
         "test_utils/VulkanHelper.h",
       ]
-      deps += [ "$angle_root/src/common/vulkan" ]
+      deps += [
+        ":angle_spirv_test_utils",
+        "$angle_root/src/common/vulkan",
+      ]
     }
 
     if (angle_test_enable_system_egl) {
@@ -541,12 +568,23 @@ if (is_win || is_linux || is_chromeos || is_android || is_fuchsia || is_apple) {
       sources += angle_white_box_tests_win_sources
     }
 
+    if (angle_enable_gl) {
+      sources += angle_white_box_tests_gl_sources
+    }
+
     configs += [ "${angle_root}:libANGLE_config" ]
 
     deps = [
       ":angle_common_test_utils_static",
       "$angle_root:angle_static",
     ]
+    if (angle_use_wayland) {
+      deps += [
+        "$wayland_gn_dir:wayland_client",
+        "$wayland_gn_dir:wayland_egl",
+        "$wayland_protocols_gn_dir:xdg_shell_protocol",
+      ]
+    }
 
     deps += [ "${angle_root}:angle_gl_enum_utils" ]
 
@@ -586,11 +624,12 @@ template("angle_perftests_common") {
   angle_source_set(target_name) {
     testonly = true
     if (is_ios) {
-      # shared libraries are hidden inside ios_framework_bundle, but we include headers from them
+      # shared libraries are hidden inside ios_framework_bundle, but we include
+      # headers from them
       check_includes = false
     }
     sources = [
-      "../common/base/anglebase/trace_event/trace_event.h",
+      "../libANGLE/trace.h",
       "perf_tests/ANGLEComputeTestCL.cpp",
       "perf_tests/ANGLEComputeTestCL.h",
       "perf_tests/ANGLEPerfTest.cpp",
@@ -631,13 +670,14 @@ angle_perftests_common("angle_perftests_static") {
 if (is_win || is_linux || is_chromeos || is_android || is_apple) {
   import("angle_perftests.gni")
 
-  # This test suite is for perf tests that use ANGLE's internals in some direct way.
+  # This test suite is for perf tests that use ANGLE's internals in some direct
+  # way.
   angle_test("angle_white_box_perftests") {
     include_dirs = [ "." ]
     sources =
         angle_white_box_perf_tests_sources + [ "angle_perftests_main.cpp" ]
 
-    if (angle_enable_d3d11 || angle_enable_d3d9) {
+    if (angle_enable_d3d11) {
       sources += [ "perf_tests/IndexDataManagerTest.cpp" ]
     }
 
@@ -645,6 +685,14 @@ if (is_win || is_linux || is_chromeos || is_android || is_apple) {
       ":angle_perftests_static",
       "$angle_root:angle_static",
     ]
+
+    if (angle_use_wayland) {
+      deps += [
+        "$wayland_gn_dir:wayland_client",
+        "$wayland_gn_dir:wayland_egl",
+        "$wayland_protocols_gn_dir:xdg_shell_protocol",
+      ]
+    }
 
     data = [
       "$angle_root/scripts/process_angle_perf_results.py",
@@ -690,6 +738,11 @@ if (build_angle_perftests) {
       "$angle_spirv_tools_dir:spvtools_val",
     ]
 
+    if (angle_enable_vulkan) {
+      sources += angle_perf_tests_vulkan_sources
+      deps += [ "$angle_root/util:angle_test_blob_cache" ]
+    }
+
     data = [
       "$angle_root/scripts/process_angle_perf_results.py",
       "$angle_root/src/tests/py_utils/android_helper.py",
@@ -706,15 +759,23 @@ if (build_angle_perftests) {
     if (angle_build_mesa) {
       data_deps += [ "$angle_root/third_party/mesa" ]
     }
+    if (angle_standalone && angle_enable_vulkan && is_android) {
+      data_deps += [ ":wrap_android_blobcache_perf" ]
+    }
+  }
 
-    if (is_win || is_linux || is_chromeos) {
-      data_deps += [ "${angle_root}/third_party/glmark2:glmark2_angle" ]
-    }
-    if (is_win && target_cpu != "arm64") {
-      data_deps += [ "${angle_root}/third_party/glmark2:glmark2_wgl" ]
-    }
-    if (is_linux || is_chromeos) {
-      data_deps += [ "${angle_root}/third_party/glmark2:glmark2_glx" ]
+  # android_blobcache_perf.py runs VulkanPipelineBinaryPerf on Android with the
+  # blob cache limits raised. Like the other wrappers, it's for standalone
+  # ANGLE.
+  if (angle_standalone && angle_enable_vulkan && is_android) {
+    action("wrap_android_blobcache_perf") {
+      script = "//scripts/angle_test_wrapper.py"
+
+      outputs = [ "$root_build_dir/android_blobcache_perf" ]
+      args = [
+        rebase_path(outputs[0], root_build_dir),
+        "src/tests/perf_tests/android_blobcache_perf.py",
+      ]
     }
   }
 }
@@ -735,7 +796,8 @@ if (build_angle_trace_tests) {
     assert(is_clang, "angle trace tests require clang")
 
     if (is_ios) {
-      # shared libraries are hidden inside ios_framework_bundle, but we include headers from them
+      # shared libraries are hidden inside ios_framework_bundle, but we include
+      # headers from them
       check_includes = false
     }
 
@@ -756,8 +818,9 @@ if (build_angle_trace_tests) {
       "restricted_traces:gen_trace_list_json",
     ]
 
-    # If this flag is set, we want to build the trace libraries independent of the APK, i.e. not packaged.
-    # We're doing this for size reasons - the APK is too large if you include all the traces.
+    # If this flag is set, we want to build the trace libraries independent of
+    # the APK, i.e. not packaged. We're doing this for size reasons - the APK is
+    # too large if you include all the traces.
     if (restricted_traces_outside_of_apk) {
       defines = [ "ANGLE_TRACE_EXTERNAL_BINARIES" ]
       deps += [ "$angle_root/util:angle_trace_loader" ]
@@ -787,7 +850,8 @@ if (build_angle_trace_tests) {
     data_deps = [ "${angle_root}:angle" ]
 
     if (is_clang) {
-      # Allows us to edit traces and remove chunks of code without compile warnings.
+      # Allows us to edit traces and remove chunks of code without compile
+      # warnings.
       cflags_cc = [ "-Wno-unused-const-variable" ]
     }
   }
@@ -799,6 +863,7 @@ if (build_angle_trace_tests) {
       "$angle_root/scripts/process_angle_perf_results.py",
       "$angle_root/src/tests/py_utils/angle_metrics.py",
       "$angle_root/src/tests/py_utils/angle_path_util.py",
+      "$angle_root/src/tests/restricted_traces/frame_times_summary.py",
       "$angle_root/src/tests/restricted_traces/restricted_trace_perf.py",
       "$angle_root/src/tests/run_perf_tests.py",
     ]
@@ -876,12 +941,13 @@ if (build_angle_gles1_conform_tests) {
       "COMMON",
       "CONFORM_ALTERNATE_MAIN",
 
-      # NULLWS defines is only used in covegl/native.h, remove here.
-      # if needed please add it in angle_test("angle_gles1_covegl_no_gtest") defines.
-      #"NULLWS",
+      # NULLWS defines is only used in covegl/native.h, remove here. if needed
+      # please add it in angle_test("angle_gles1_covegl_no_gtest") defines.
+      # #"NULLWS",
     ]
 
-    # This is used by the tests to typedef uint32_t. For some reason only needed on mac.
+    # This is used by the tests to typedef uint32_t. For some reason only needed
+    # on mac.
     if (is_apple) {
       defines += [ "__linux" ]
     }
@@ -1167,6 +1233,7 @@ if (build_angle_gles1_conform_tests) {
       ]
     }
   }
+
   source_set("angle_gles1_primtest_no_gtest") {
     configs += [
       ":angle_gles1_conform_support",
@@ -1234,6 +1301,7 @@ if (build_angle_gles1_conform_tests) {
       "${angle_root}:angle_backend_config",
     ]
   }
+
   source_set("angle_gles1_covegl_no_gtest_source") {
     configs += [
       ":angle_gles1_conform_support",
@@ -1362,6 +1430,14 @@ if (build_angle_deqp_tests && !is_fuchsia) {
       "_MBCS",
       "ANGLE_DEQP_DATA_DIR=\"gen/vk_gl_cts_data/data\"",
     ]
+
+    if (is_linux) {
+      if (angle_use_x11) {
+        defines += [ "DEQP_SUPPORT_X11=1" ]
+      } else if (angle_use_wayland) {
+        defines += [ "DEQP_SUPPORT_WAYLAND=1" ]
+      }
+    }
 
     if (is_android) {
       include_dirs += [ "$deqp_path/framework/platform/android" ]
@@ -1575,6 +1651,12 @@ if (build_angle_deqp_tests && !is_fuchsia) {
 
   angle_deqp_source_set("angle_deqp_framework_common") {
     sources = deqp_framework_common_sources
+    if (is_win) {
+      sources += deqp_framework_common_win_sources
+    } else {
+      sources += deqp_framework_common_linux_sources
+    }
+
     public_configs = [ ":angle_deqp_framework_common_public_config" ]
     configs += [ ":angle_deqp_framework_common_private_config" ]
     public_deps = [
@@ -1582,6 +1664,7 @@ if (build_angle_deqp_tests && !is_fuchsia) {
       ":angle_deqp_framework_qphelper",
       ":angle_deqp_framework_xexml",
     ]
+    deps = [ "${angle_jsoncpp_dir}:jsoncpp" ]
   }
 
   config("angle_deqp_framework_opengl_config") {
@@ -1637,11 +1720,13 @@ if (build_angle_deqp_tests && !is_fuchsia) {
 
   angle_deqp_source_set("angle_deqp_framework_platform") {
     if (is_ios) {
-      # shared libraries are hidden inside ios_framework_bundle, but we include headers from them
+      # shared libraries are hidden inside ios_framework_bundle, but we include
+      # headers from them
       check_includes = false
     }
     sources = deqp_framework_platform_sources
     libs = []
+    public_deps = []
     if (is_win) {
       sources += [
         "$deqp_path/framework/platform/win32/tcuWGL.cpp",
@@ -1652,17 +1737,34 @@ if (build_angle_deqp_tests && !is_fuchsia) {
     }
     if (is_linux) {
       sources += [
-        "$deqp_path/framework/platform/lnx/X11/tcuLnxX11.cpp",
-        "$deqp_path/framework/platform/lnx/X11/tcuLnxX11.hpp",
-        "$deqp_path/framework/platform/lnx/X11/tcuLnxX11EglDisplayFactory.cpp",
-        "$deqp_path/framework/platform/lnx/X11/tcuLnxX11EglDisplayFactory.hpp",
         "$deqp_path/framework/platform/lnx/tcuLnx.cpp",
         "$deqp_path/framework/platform/lnx/tcuLnx.hpp",
         "$deqp_path/framework/platform/lnx/tcuLnxEglPlatform.cpp",
         "$deqp_path/framework/platform/lnx/tcuLnxEglPlatform.hpp",
       ]
+      if (angle_use_x11) {
+        sources += [
+          "$deqp_path/framework/platform/lnx/X11/tcuLnxX11.cpp",
+          "$deqp_path/framework/platform/lnx/X11/tcuLnxX11.hpp",
+          "$deqp_path/framework/platform/lnx/X11/tcuLnxX11EglDisplayFactory.cpp",
+          "$deqp_path/framework/platform/lnx/X11/tcuLnxX11EglDisplayFactory.hpp",
+        ]
+      } else if (angle_use_wayland) {
+        sources += [
+          "$angle_root/src/tests/deqp_support/wayland/xdg-shell.h",
+          "$deqp_path/framework/platform/lnx/wayland/tcuLnxWayland.cpp",
+          "$deqp_path/framework/platform/lnx/wayland/tcuLnxWayland.hpp",
+          "$deqp_path/framework/platform/lnx/wayland/tcuLnxWaylandEglDisplayFactory.cpp",
+          "$deqp_path/framework/platform/lnx/wayland/tcuLnxWaylandEglDisplayFactory.hpp",
+        ]
+        public_deps += [
+          "$wayland_gn_dir:wayland_client",
+          "$wayland_gn_dir:wayland_egl",
+          "$wayland_protocols_gn_dir:xdg_shell_protocol",
+        ]
+      }
     }
-    public_deps = [
+    public_deps += [
       ":angle_deqp_framework_common",
       ":angle_deqp_framework_egl",
     ]
@@ -1670,7 +1772,8 @@ if (build_angle_deqp_tests && !is_fuchsia) {
 
   angle_deqp_source_set("angle_deqp_libtester") {
     if (is_ios) {
-      # shared libraries are hidden inside ios_framework_bundle, but we include headers from them
+      # shared libraries are hidden inside ios_framework_bundle, but we include
+      # headers from them
       check_includes = false
     }
     public_deps = [
@@ -1704,11 +1807,13 @@ if (build_angle_deqp_tests && !is_fuchsia) {
     _api = target_name
 
     config_name = "angle_deqp_${_api}_config"
+
     config(config_name) {
       defines = invoker.defines
     }
 
     shared_library_name = "angle_deqp_lib${_api}"
+
     angle_shared_library(shared_library_name) {
       forward_variables_from(invoker,
                              [
@@ -1807,6 +1912,7 @@ if (build_angle_deqp_tests && !is_fuchsia) {
       target_name = "${_api}_${mustpass_suffix}"
       target_name = string_replace(target_name, "-", "_")
     }
+
     angle_deqp_gtest(target_name) {
       forward_variables_from(invoker, "*")
 
@@ -1822,7 +1928,8 @@ if (build_angle_deqp_tests && !is_fuchsia) {
       } else if (_api == "gles31") {
         data = angle_deqp_data_gles31
       } else {
-        # Make sure we include something so that angle_deqp_libtester_main.cpp can find something.
+        # Make sure we include something so that angle_deqp_libtester_main.cpp
+        # can find something.
         data = [ "$root_gen_dir/vk_gl_cts_data/data/gles2/shaders/misc.test" ]
       }
     }
@@ -1886,7 +1993,8 @@ if (build_angle_deqp_tests && !is_fuchsia) {
     }
   }
 
-  # The CTS also includes a set of "KHR" tests that are separate from the main body of dEQP tests.
+  # The CTS also includes a set of "KHR" tests that are separate from the main
+  # body of dEQP tests.
 
   config("angle_deqp_khr_common_config") {
     include_dirs = [
@@ -1930,7 +2038,8 @@ if (build_angle_deqp_tests && !is_fuchsia) {
       deps = [ ":angle_deqp_khr_common" ]
       deps += angle_deqp_data_copy_targets
       if (api == "gles2") {
-        # Make sure we include something so that angle_deqp_libtester_main.cpp can find something.
+        # Make sure we include something so that angle_deqp_libtester_main.cpp
+        # can find something.
         data = [ "$root_gen_dir/vk_gl_cts_data/data/gles2/shaders/misc.test" ]
         mustpass_dir = _khronos_gles_mustpass
       } else if (api == "gles3") {
@@ -2031,6 +2140,7 @@ if (build_angle_deqp_tests && !is_fuchsia) {
     split_target = string_split(target_name, "_")
     _api = split_target[0]
     _rotate = split_target[1]
+
     angle_deqp_gtest(target_name) {
       forward_variables_from(invoker, "*")
 
@@ -2119,6 +2229,7 @@ group("angle_tests") {
     deps += [ ":angle_trace_perf_tests" ]
     deps += [ "capture_tests:angle_capture_tests_multi_frame_trace" ]
     deps += [ "capture_tests:angle_capture_tests_active_textures_trace" ]
+    deps += [ "capture_tests:angle_capture_tests_client_wait_sync_trace" ]
     if (angle_enable_cl) {
       deps += [ "capture_tests:angle_capture_tests_multi_frame_cl_trace" ]
     }

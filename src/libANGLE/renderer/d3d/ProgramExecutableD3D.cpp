@@ -6,11 +6,8 @@
 // ProgramExecutableD3D.cpp: Implementation of ProgramExecutableD3D.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/d3d/ProgramExecutableD3D.h"
+#include "common/unsafe_buffers.h"
 
 #include "common/bitset_utils.h"
 #include "common/span.h"
@@ -19,6 +16,7 @@
 #include "libANGLE/FramebufferAttachment.h"
 #include "libANGLE/renderer/d3d/FramebufferD3D.h"
 #include "libANGLE/renderer/d3d/ShaderExecutableD3D.h"
+#include "libANGLE/renderer/renderer_utils.h"
 #include "libANGLE/trace.h"
 
 namespace rx
@@ -249,7 +247,8 @@ const uint8_t *D3DUniform::getDataPtrToElement(size_t elementIndex) const
         return reinterpret_cast<const uint8_t *>(&mSamplerData[elementIndex]);
     }
 
-    return firstNonNullData() + (elementIndex > 0 ? (typeInfo.internalSize * elementIndex) : 0u);
+    return ANGLE_UNSAFE_TODO(firstNonNullData() +
+                             (elementIndex > 0 ? (typeInfo.internalSize * elementIndex) : 0u));
 }
 
 bool D3DUniform::isSampler() const
@@ -362,11 +361,15 @@ void D3DVertexExecutable::getSignature(RendererD3D *renderer,
     {
         angle::FormatID vertexFormatID = inputLayout[index];
         if (vertexFormatID == angle::FormatID::NONE)
+        {
             continue;
+        }
 
         VertexConversionType conversionType = renderer->getVertexConversionType(vertexFormatID);
         if ((conversionType & VERTEX_CONVERT_GPU) == 0)
+        {
             continue;
+        }
 
         GLenum componentType   = renderer->getVertexComponentType(vertexFormatID);
         (*signatureOut)[index] = GetAttribType(componentType);
@@ -382,7 +385,9 @@ bool D3DVertexExecutable::matchesSignature(const Signature &signature) const
         auto a = index < signature.size() ? signature[index] : HLSLAttribType::FLOAT;
         auto b = index < mSignature.size() ? mSignature[index] : HLSLAttribType::FLOAT;
         if (a != b)
+        {
             return false;
+        }
     }
 
     return true;
@@ -489,7 +494,8 @@ bool ProgramExecutableD3D::load(const gl::Context *context,
     stream->readBytes(angle::byte_span_from_ref(binaryDeviceIdentifier));
 
     DeviceIdentifier identifier = renderer->getAdapterIdentifier();
-    if (memcmp(&identifier, &binaryDeviceIdentifier, sizeof(DeviceIdentifier)) != 0)
+    if (ANGLE_UNSAFE_TODO(memcmp(&identifier, &binaryDeviceIdentifier, sizeof(DeviceIdentifier))) !=
+        0)
     {
         infoLog << "Invalid program binary, device configuration has changed.";
         return false;
@@ -527,7 +533,7 @@ bool ProgramExecutableD3D::load(const gl::Context *context,
 
     {
         const gl::ShaderType shaderType = gl::ShaderType::Fragment;
-        size_t imageCount = stream->readInt<size_t>();
+        size_t imageCount               = stream->readInt<size_t>();
         for (size_t imageIndex = 0; imageIndex < imageCount; ++imageIndex)
         {
             D3DImage image;
@@ -563,7 +569,7 @@ bool ProgramExecutableD3D::load(const gl::Context *context,
 
     {
         const gl::ShaderType shaderType = gl::ShaderType::Fragment;
-        size_t image2DUniformCount = stream->readInt<size_t>();
+        size_t image2DUniformCount      = stream->readInt<size_t>();
         if (stream->error())
         {
             infoLog << "Invalid program binary.";
@@ -697,7 +703,7 @@ angle::Result ProgramExecutableD3D::loadBinaryShaderExecutables(d3d::Context *co
 
         size_t vertexShaderSize                   = stream->readInt<size_t>();
         const unsigned char *vertexShaderFunction = stream->remainingSpan().data();
-        ShaderExecutableD3D *shaderExecutable = nullptr;
+        ShaderExecutableD3D *shaderExecutable     = nullptr;
 
         ANGLE_TRY(renderer->loadExecutable(contextD3D, vertexShaderFunction, vertexShaderSize,
                                            gl::ShaderType::Vertex, mStreamOutVaryings,
@@ -824,11 +830,11 @@ void ProgramExecutableD3D::save(const gl::Context *context,
     for (gl::ShaderType shaderType : gl::AllShaderTypes())
     {
         stream->writeInt(mShaderSamplers[shaderType].size());
-        for (unsigned int i = 0; i < mShaderSamplers[shaderType].size(); ++i)
+        for (const D3DSampler &sampler : mShaderSamplers[shaderType])
         {
-            stream->writeBool(mShaderSamplers[shaderType][i].active);
-            stream->writeInt(mShaderSamplers[shaderType][i].logicalTextureUnit);
-            stream->writeEnum(mShaderSamplers[shaderType][i].textureType);
+            stream->writeBool(sampler.active);
+            stream->writeInt(sampler.logicalTextureUnit);
+            stream->writeEnum(sampler.textureType);
         }
 
         stream->writeInt(mUsedShaderSamplerRanges[shaderType].low());
@@ -838,17 +844,17 @@ void ProgramExecutableD3D::save(const gl::Context *context,
     {
         const gl::ShaderType shaderType = gl::ShaderType::Fragment;
         stream->writeInt(mImages[shaderType].size());
-        for (size_t imageIndex = 0; imageIndex < mImages[shaderType].size(); ++imageIndex)
+        for (const D3DImage &image : mImages[shaderType])
         {
-            stream->writeBool(mImages[shaderType][imageIndex].active);
-            stream->writeInt(mImages[shaderType][imageIndex].logicalImageUnit);
+            stream->writeBool(image.active);
+            stream->writeInt(image.logicalImageUnit);
         }
 
         stream->writeInt(mReadonlyImages[shaderType].size());
-        for (size_t imageIndex = 0; imageIndex < mReadonlyImages[shaderType].size(); ++imageIndex)
+        for (const D3DImage &readonlyImage : mReadonlyImages[shaderType])
         {
-            stream->writeBool(mReadonlyImages[shaderType][imageIndex].active);
-            stream->writeInt(mReadonlyImages[shaderType][imageIndex].logicalImageUnit);
+            stream->writeBool(readonlyImage.active);
+            stream->writeInt(readonlyImage.logicalImageUnit);
         }
 
         stream->writeInt(mUsedImageRange[shaderType].low());
@@ -916,10 +922,8 @@ void ProgramExecutableD3D::save(const gl::Context *context,
 
     const std::vector<PixelShaderOutputVariable> &pixelShaderKey = mPixelShaderKey;
     stream->writeInt(pixelShaderKey.size());
-    for (size_t pixelShaderKeyIndex = 0; pixelShaderKeyIndex < pixelShaderKey.size();
-         pixelShaderKeyIndex++)
+    for (const PixelShaderOutputVariable &variable : pixelShaderKey)
     {
-        const PixelShaderOutputVariable &variable = pixelShaderKey[pixelShaderKeyIndex];
         stream->writeInt(variable.type);
         stream->writeString(variable.name);
         stream->writeString(variable.source);
@@ -930,37 +934,32 @@ void ProgramExecutableD3D::save(const gl::Context *context,
     stream->writeString(mGeometryShaderPreamble);
 
     stream->writeInt(mVertexExecutables.size());
-    for (size_t vertexExecutableIndex = 0; vertexExecutableIndex < mVertexExecutables.size();
-         vertexExecutableIndex++)
+    for (const std::unique_ptr<D3DVertexExecutable> &vertexExecutable : mVertexExecutables)
     {
-        D3DVertexExecutable *vertexExecutable = mVertexExecutables[vertexExecutableIndex].get();
-
         const gl::InputLayout &inputLayout = vertexExecutable->inputs();
         stream->writeInt(inputLayout.size());
 
-        for (size_t inputIndex = 0; inputIndex < inputLayout.size(); inputIndex++)
+        for (angle::FormatID inputFormat : inputLayout)
         {
-            stream->writeEnum(inputLayout[inputIndex]);
+            stream->writeEnum(inputFormat);
         }
 
         size_t vertexShaderSize = vertexExecutable->shaderExecutable()->getLength();
         stream->writeInt(vertexShaderSize);
 
         const uint8_t *vertexBlob = vertexExecutable->shaderExecutable()->getFunction();
-        stream->writeBytes(angle::Span(vertexBlob, vertexShaderSize));
+        stream->writeBytes(ANGLE_UNSAFE_TODO(angle::Span(vertexBlob, vertexShaderSize)));
     }
 
     stream->writeInt(mPixelExecutables.size());
-    for (size_t pixelExecutableIndex = 0; pixelExecutableIndex < mPixelExecutables.size();
-         pixelExecutableIndex++)
+    for (const std::unique_ptr<D3DPixelExecutable> &pixelExecutable : mPixelExecutables)
     {
-        D3DPixelExecutable *pixelExecutable = mPixelExecutables[pixelExecutableIndex].get();
 
         const std::vector<GLenum> &outputs = pixelExecutable->outputSignature();
         stream->writeInt(outputs.size());
-        for (size_t outputIndex = 0; outputIndex < outputs.size(); outputIndex++)
+        for (unsigned int output : outputs)
         {
-            stream->writeInt(outputs[outputIndex]);
+            stream->writeInt(output);
         }
 
         const gl::ImageUnitTextureTypeMap &image2Ds = pixelExecutable->image2DSignature();
@@ -975,7 +974,7 @@ void ProgramExecutableD3D::save(const gl::Context *context,
         stream->writeInt(pixelShaderSize);
 
         const uint8_t *pixelBlob = pixelExecutable->shaderExecutable()->getFunction();
-        stream->writeBytes(angle::Span(pixelBlob, pixelShaderSize));
+        stream->writeBytes(ANGLE_UNSAFE_TODO(angle::Span(pixelBlob, pixelShaderSize)));
     }
 
     for (auto const &geometryExecutable : mGeometryExecutables)
@@ -988,7 +987,8 @@ void ProgramExecutableD3D::save(const gl::Context *context,
 
         size_t geometryShaderSize = geometryExecutable->getLength();
         stream->writeInt(geometryShaderSize);
-        stream->writeBytes(angle::Span(geometryExecutable->getFunction(), geometryShaderSize));
+        stream->writeBytes(
+            ANGLE_UNSAFE_TODO(angle::Span(geometryExecutable->getFunction(), geometryShaderSize)));
     }
 
     for (const gl::ShaderType shaderType : {gl::ShaderType::Vertex, gl::ShaderType::Fragment})
@@ -1101,7 +1101,9 @@ void ProgramExecutableD3D::updateSamplerMapping()
     for (const D3DUniform *d3dUniform : mD3DUniforms)
     {
         if (!d3dUniform->isSampler())
+        {
             continue;
+        }
 
         int count = d3dUniform->getArraySizeProduct();
 
@@ -1159,14 +1161,14 @@ gl::RangeUI ProgramExecutableD3D::getUsedImageRange(gl::ShaderType type, bool re
     return readonly ? mUsedReadonlyImageRange[type] : mUsedImageRange[type];
 }
 
-bool ProgramExecutableD3D::usesPointSpriteEmulation(RendererD3D *renderer) const
+bool ProgramExecutableD3D::usesPointSpriteEmulation() const
 {
-    return mUsesPointSize && renderer->getMajorShaderModel() >= 4;
+    return mUsesPointSize;
 }
 
-bool ProgramExecutableD3D::usesGeometryShaderForPointSpriteEmulation(RendererD3D *renderer) const
+bool ProgramExecutableD3D::usesGeometryShaderForPointSpriteEmulation() const
 {
-    return usesPointSpriteEmulation(renderer);
+    return usesPointSpriteEmulation();
 }
 
 bool ProgramExecutableD3D::usesGeometryShader(RendererD3D *renderer,
@@ -1185,7 +1187,7 @@ bool ProgramExecutableD3D::usesGeometryShader(RendererD3D *renderer,
         }
         return provokingVertex == gl::ProvokingVertexConvention::LastVertexConvention;
     }
-    return usesGeometryShaderForPointSpriteEmulation(renderer);
+    return usesGeometryShaderForPointSpriteEmulation();
 }
 
 angle::Result ProgramExecutableD3D::getVertexExecutableForCachedInputLayout(
@@ -1269,9 +1271,9 @@ angle::Result ProgramExecutableD3D::getGeometryExecutableForPrimitiveType(
     }
 
     std::string geometryHLSL = DynamicHLSL::GenerateGeometryShaderHLSL(
-        renderer, caps, geometryShaderType, renderer->presentPathFastEnabled(),
-        mHasMultiviewEnabled, renderer->canSelectViewInVertexShader(),
-        usesGeometryShaderForPointSpriteEmulation(renderer), mGeometryShaderPreamble);
+        caps, geometryShaderType, renderer->presentPathFastEnabled(), mHasMultiviewEnabled,
+        renderer->canSelectViewInVertexShader(), usesGeometryShaderForPointSpriteEmulation(),
+        mGeometryShaderPreamble);
 
     gl::InfoLog tempInfoLog;
     gl::InfoLog *currentInfoLog = infoLog ? infoLog : &tempInfoLog;
@@ -1313,8 +1315,8 @@ angle::Result ProgramExecutableD3D::getPixelExecutableForCachedOutputLayout(
     }
 
     std::string pixelHLSL = DynamicHLSL::GeneratePixelShaderForOutputSignature(
-        renderer, mShaderHLSL[gl::ShaderType::Fragment], mPixelShaderKey, mFragDepthUsage,
-        mUsesSampleMask, mPixelShaderOutputLayoutCache, mPixelShaderKey.size());
+        mShaderHLSL[gl::ShaderType::Fragment], mPixelShaderKey, mFragDepthUsage, mUsesSampleMask,
+        mPixelShaderOutputLayoutCache, mPixelShaderKey.size());
 
     std::string finalPixelHLSL = DynamicHLSL::GenerateShaderForImage2DBindSignature(
         *this, gl::ShaderType::Fragment, mAttachedShaders[gl::ShaderType::Fragment], pixelHLSL,
@@ -1413,6 +1415,11 @@ void ProgramExecutableD3D::initializeUniformBlocks()
             if (uniformBlock.isActive(shaderType))
             {
                 ASSERT(mAttachedShaders[shaderType]);
+                // Uniform block may end up as unreferenced during HLSL generation.
+                if (!mAttachedShaders[shaderType]->hasUniformBlock(uniformBlock.name))
+                {
+                    continue;
+                }
                 unsigned int baseRegister =
                     mAttachedShaders[shaderType]->getUniformBlockRegister(uniformBlock.name);
                 d3dUniformBlock.mShaderRegisterIndexes[shaderType] =
@@ -1567,10 +1574,8 @@ void ProgramExecutableD3D::updateCachedOutputLayout(const gl::Context *context,
     FramebufferD3D *fboD3D   = GetImplAs<FramebufferD3D>(framebuffer);
     const auto &colorbuffers = fboD3D->getColorAttachmentsForRender(context);
 
-    for (size_t colorAttachment = 0; colorAttachment < colorbuffers.size(); ++colorAttachment)
+    for (const gl::FramebufferAttachment *colorbuffer : colorbuffers)
     {
-        const gl::FramebufferAttachment *colorbuffer = colorbuffers[colorAttachment];
-
         if (colorbuffer)
         {
             auto binding    = colorbuffer->getBinding() == GL_BACK ? GL_COLOR_ATTACHMENT0
@@ -1736,7 +1741,9 @@ void ProgramExecutableD3D::defineUniformsAndAssignRegisters(
     {
         const gl::LinkedUniform &glUniform = mExecutable->getUniforms()[index];
         if (!glUniform.isInDefaultBlock())
+        {
             continue;
+        }
 
         std::string name = mExecutable->getUniformNames()[index];
         if (glUniform.isArray())
@@ -1800,7 +1807,15 @@ void ProgramExecutableD3D::defineUniformBase(gl::ShaderType shaderType,
         return;
     }
 
-    if (uniform.isBuiltIn() && !uniform.isEmulatedBuiltIn())
+    const SharedCompiledShaderStateD3D &shaderD3D = mAttachedShaders[shaderType];
+
+    bool skipUniformEncoding =
+        // Uniform is a real builtin in HLSL
+        (uniform.isBuiltIn() && !uniform.isEmulatedBuiltIn()) ||
+        // Uniform ended up as unreferenced during HLSL generation.
+        !shaderD3D->hasUniform(uniform.name);
+
+    if (skipUniformEncoding)
     {
         UniformEncodingVisitorD3D visitor(shaderType, HLSLRegisterType::None, &stubEncoder,
                                           uniformMap);
@@ -1808,10 +1823,8 @@ void ProgramExecutableD3D::defineUniformBase(gl::ShaderType shaderType,
         return;
     }
 
-    const SharedCompiledShaderStateD3D &shaderD3D = mAttachedShaders[shaderType];
-    unsigned int startRegister                    = shaderD3D->getUniformRegister(uniform.name);
-    ShShaderOutput outputType                     = shaderD3D->compilerOutputType;
-    sh::HLSLBlockEncoder encoder(sh::HLSLBlockEncoder::GetStrategyFor(outputType), true);
+    unsigned int startRegister = shaderD3D->getUniformRegister(uniform.name);
+    sh::HLSLBlockEncoder encoder(true);
     encoder.skipRegisters(startRegister);
 
     UniformEncodingVisitorD3D visitor(shaderType, HLSLRegisterType::None, &encoder, uniformMap);
@@ -1836,15 +1849,26 @@ void ProgramExecutableD3D::assignSamplerRegisters(
 {
     D3DUniform *d3dUniform = mD3DUniforms[uniformIndex];
     ASSERT(d3dUniform->isSampler());
-    // If the uniform is an array of arrays, then we have separate entries for each inner array in
-    // mD3DUniforms. However, the sampler register info is stored in the shader only for the
-    // outermost array.
-    std::vector<unsigned int> subscripts;
-    const std::string baseName  = gl::ParseResourceName(d3dUniform->name, &subscripts);
-    unsigned int registerOffset = mExecutable->getUniforms()[uniformIndex].pod.parentArrayIndex *
-                                  d3dUniform->getArraySizeProduct();
+    std::string translatedName             = gl::ParseResourceName(d3dUniform->name, nullptr);
+    const gl::LinkedUniform &linkedUniform = mExecutable->getUniforms()[uniformIndex];
+    const bool isSamplerInStruct           = translatedName.find('.') != std::string::npos;
 
-    bool hasUniform = false;
+    // Arrays of arrays have one D3DUniform per inner array, while the shader stores register
+    // information for the outermost array.
+    unsigned int registerOffset =
+        linkedUniform.pod.parentArrayIndex * d3dUniform->getArraySizeProduct();
+    // Extracted sampler arrays combine the elements of arrays of structs.
+    if (isSamplerInStruct)
+    {
+        registerOffset += linkedUniform.getOuterArrayOffset();
+        // Extracted samplers use the original uniform path without array indices.
+        translatedName = RemoveArraySubscripts(translatedName);
+    }
+
+    // Assign HLSL sampler registers for each shader stage that references this sampler. A sampler
+    // reported as active by front-end reflection may still be pruned by an HLSL-only AST pass
+    // (such as SeparateArrayConstructorStatements), in which case no stage will have a register
+    // for it and it is left unassigned.
     for (gl::ShaderType shaderType : gl::AllShaderTypes())
     {
         if (!shaders[shaderType])
@@ -1853,20 +1877,17 @@ void ProgramExecutableD3D::assignSamplerRegisters(
         }
 
         const SharedCompiledShaderStateD3D &shaderD3D = mAttachedShaders[shaderType];
-        if (shaderD3D->hasUniform(baseName))
+        if (shaderD3D->hasUniform(translatedName))
         {
             d3dUniform->mShaderRegisterIndexes[shaderType] =
-                shaderD3D->getUniformRegister(baseName) + registerOffset;
+                shaderD3D->getUniformRegister(translatedName) + registerOffset;
             ASSERT(d3dUniform->mShaderRegisterIndexes[shaderType] != GL_INVALID_VALUE);
 
             AssignSamplers(d3dUniform->mShaderRegisterIndexes[shaderType], d3dUniform->typeInfo,
                            d3dUniform->getArraySizeProduct(), mShaderSamplers[shaderType],
                            &mUsedShaderSamplerRanges[shaderType]);
-            hasUniform = true;
         }
     }
-
-    ASSERT(hasUniform);
 }
 
 // static
@@ -1959,13 +1980,11 @@ void ProgramExecutableD3D::assignImage2DRegisters(gl::ShaderType shaderType,
 }
 
 void ProgramExecutableD3D::gatherTransformFeedbackVaryings(
-    RendererD3D *renderer,
     const gl::VaryingPacking &varyingPacking,
     const std::vector<std::string> &tfVaryingNames,
     const BuiltinInfo &builtins)
 {
-    const std::string &varyingSemantic =
-        GetVaryingSemantic(renderer->getMajorShaderModel(), usesPointSize());
+    const std::string varyingSemantic = "TEXCOORD";
 
     // Gather the linked varyings that are used for transform feedback, they should all exist.
     mStreamOutVaryings.clear();
@@ -2184,36 +2203,40 @@ void ProgramExecutableD3D::setUniformImpl(D3DUniform *targetUniform,
 
     if (targetUniform->typeInfo.type == uniformType)
     {
-        T *dest         = reinterpret_cast<T *>(targetState) + arrayElementOffset * blockSize;
+        T *dest =
+            ANGLE_UNSAFE_TODO(reinterpret_cast<T *>(targetState) + arrayElementOffset * blockSize);
         const T *source = v;
 
         // If the component is equal to the block size, we can optimize to a single memcpy.
         // Otherwise, we have to do partial block writes.
         if (components == blockSize)
         {
-            memcpy(dest, source, components * count * sizeof(T));
+            ANGLE_UNSAFE_TODO(memcpy(dest, source, components * count * sizeof(T)));
         }
         else
         {
-            for (GLint i = 0; i < count; i++, dest += blockSize, source += components)
+            for (GLint i = 0; i < count;
+                 ANGLE_UNSAFE_TODO((i++, dest += blockSize, source += components)))
             {
-                memcpy(dest, source, components * sizeof(T));
+                ANGLE_UNSAFE_TODO(memcpy(dest, source, components * sizeof(T)));
             }
         }
     }
     else
     {
         ASSERT(targetUniform->typeInfo.type == gl::VariableBoolVectorType(uniformType));
-        GLint *boolParams = reinterpret_cast<GLint *>(targetState) + arrayElementOffset * 4;
+        GLint *boolParams =
+            ANGLE_UNSAFE_TODO(reinterpret_cast<GLint *>(targetState) + arrayElementOffset * 4);
 
         for (GLint i = 0; i < count; i++)
         {
-            GLint *dest     = boolParams + (i * 4);
-            const T *source = v + (i * components);
+            GLint *dest     = ANGLE_UNSAFE_TODO(boolParams + (i * 4));
+            const T *source = ANGLE_UNSAFE_TODO(v + (i * components));
 
             for (int c = 0; c < components; c++)
             {
-                dest[c] = (source[c] == static_cast<T>(0)) ? GL_FALSE : GL_TRUE;
+                ANGLE_UNSAFE_TODO(dest[c]) =
+                    (ANGLE_UNSAFE_TODO(source[c]) == static_cast<T>(0)) ? GL_FALSE : GL_TRUE;
             }
         }
     }
@@ -2233,9 +2256,9 @@ void ProgramExecutableD3D::setUniformInternal(GLint location,
         ASSERT(uniformType == GL_INT);
         size_t size = count * sizeof(T);
         GLint *dest = &targetUniform->mSamplerData[locationInfo.arrayIndex];
-        if (memcmp(dest, v, size) != 0)
+        if (ANGLE_UNSAFE_TODO(memcmp(dest, v, size)) != 0)
         {
-            memcpy(dest, v, size);
+            ANGLE_UNSAFE_TODO(memcpy(dest, v, size));
             mDirtySamplerMapping = true;
         }
         return;
@@ -2267,9 +2290,9 @@ void ProgramExecutableD3D::setUniformMatrixfvInternal(GLint location,
     {
         if (targetUniform->mShaderData[shaderType])
         {
-            SetFloatUniformMatrixHLSL<cols, rows>::Run(
-                arrayElementOffset, elementCount, countIn, transpose, value,
-                targetUniform->mShaderData[shaderType], false);
+            SetFloatUniformMatrixHLSL<cols, rows>::Run(arrayElementOffset, elementCount, countIn,
+                                                       transpose, value,
+                                                       targetUniform->mShaderData[shaderType]);
             mShaderUniformsDirty.set(shaderType);
         }
     }
@@ -2291,7 +2314,7 @@ void ProgramExecutableD3D::getUniformInternal(GLint location, DestT *dataOut) co
     }
     else
     {
-        memcpy(dataOut, srcPointer, uniform.getElementSize());
+        ANGLE_UNSAFE_TODO(memcpy(dataOut, srcPointer, uniform.getElementSize()));
     }
 }
 

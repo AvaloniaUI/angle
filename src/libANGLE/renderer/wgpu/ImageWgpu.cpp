@@ -48,7 +48,7 @@ angle::Result WebGPUTextureImageSiblingWgpu::initializeImpl(const egl::Display *
     return angle::Result::Continue;
 }
 
-void WebGPUTextureImageSiblingWgpu::onDestroy(const egl::Display *display)
+void WebGPUTextureImageSiblingWgpu::onDestroy(const egl::ThreadSafeDisplay *display)
 {
     mImage.resetImage();
 }
@@ -127,7 +127,7 @@ egl::Error ImageWgpu::initialize(const egl::Display *display)
 {
     if (egl::IsTextureTarget(mState.target))
     {
-        if (mState.imageIndex.getLevelIndex() != 0)
+        if (mState.imageIndex.getLevelIndex().get() != 0)
         {
             UNIMPLEMENTED();
             return egl::Error(EGL_BAD_ACCESS,

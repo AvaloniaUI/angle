@@ -125,7 +125,7 @@ TIntermTyped *RewriteArrayOfArraySubscriptExpression(TCompiler *compiler,
                                                      const UniformMap &uniformMap)
 {
     // Only interested in opaque uniforms.
-    if (!IsOpaqueType(node->getType().getBasicType()) || node->getOp() == EOpComma)
+    if (!IsOpaqueType(node->getType().getBasicType()))
     {
         return nullptr;
     }
@@ -133,13 +133,29 @@ TIntermTyped *RewriteArrayOfArraySubscriptExpression(TCompiler *compiler,
     TIntermSymbol *opaqueUniform = nullptr;
 
     // Iterate once and find the opaque uniform that's being indexed.
-    TIntermBinary *iter = node;
+    TIntermNode *iter = node;
     while (opaqueUniform == nullptr)
     {
-        ASSERT(iter->getOp() == EOpIndexDirect || iter->getOp() == EOpIndexIndirect);
+        // If this is a comma expression, throw away the left hand side.  THIS IS INCORRECT, but
+        // it's overly complicated to try and support it.  The IR already handles this correctly.
+        while (iter->getAsBinaryNode() && iter->getAsBinaryNode()->getOp() == EOpComma)
+        {
+            iter = iter->getAsBinaryNode()->getRight();
+        }
 
-        opaqueUniform = iter->getLeft()->getAsSymbolNode();
-        iter          = iter->getLeft()->getAsBinaryNode();
+        // After ignoring comma, perhaps we are left with a non-indexed symbol.
+        opaqueUniform = iter->getAsSymbolNode();
+        if (opaqueUniform != nullptr)
+        {
+            break;
+        }
+
+        TIntermBinary *asBinary = iter->getAsBinaryNode();
+        ASSERT(asBinary != nullptr &&
+               (asBinary->getOp() == EOpIndexDirect || asBinary->getOp() == EOpIndexIndirect));
+
+        opaqueUniform = asBinary->getLeft()->getAsSymbolNode();
+        iter          = asBinary->getLeft();
     }
 
     // If not being replaced, there's nothing to do.
@@ -159,11 +175,17 @@ TIntermTyped *RewriteArrayOfArraySubscriptExpression(TCompiler *compiler,
 
     // Since the opaque uniforms are fully subscripted, we know exactly how many EOpIndex* nodes
     // there should be.
-    for (size_t dimIndex = 0; dimIndex < data.mSubArraySizes.size(); ++dimIndex)
+    for (unsigned int subArraySize : data.mSubArraySizes)
     {
         ASSERT(node);
 
-        unsigned int subArraySize = data.mSubArraySizes[dimIndex];
+        while (node->getOp() == EOpComma)
+        {
+            // If this is a comma expression, throw away the left hand side.  THIS IS INCORRECT, but
+            // it's overly complicated to try and support it.  The IR already handles this
+            // correctly.
+            node = node->getRight()->getAsBinaryNode();
+        }
 
         switch (node->getOp())
         {
