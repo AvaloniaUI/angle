@@ -1,0 +1,106 @@
+{
+  "_comment": [
+    "Attribution rules for generate_notices.py. Directories with a README.chromium are attributed",
+    "from it automatically; this file only covers code that has no README.chromium of its own,",
+    "README.chromium entries whose license file is not in the checkout, and SDK paths outside the",
+    "checkout. Paths are relative to the repository root."
+  ],
+  "angle": {
+    "name": "ANGLE",
+    "url": "https://chromium.googlesource.com/angle/angle",
+    "spdx": "BSD-3-Clause",
+    "license_files": ["LICENSE"],
+    "copyright_patterns": ["ANGLE Project", "Google"],
+    "allowed_license_markers": ["BSD-style license that can be", "found in the LICENSE file"]
+  },
+  "overrides": [
+    {
+      "key": "khronos-egl-headers",
+      "name": "Khronos EGL headers",
+      "url": "https://github.com/KhronosGroup/EGL-Registry",
+      "spdx": "Apache-2.0",
+      "license_files": ["nuget/notices/licenses/Apache-2.0.txt"],
+      "copyright_patterns": ["Khronos"],
+      "paths": ["include/EGL/egl.h", "include/EGL/eglext.h", "include/EGL/eglplatform.h"]
+    },
+    {
+      "key": "khronos-gl-headers",
+      "name": "Khronos OpenGL ES, WGL and platform headers",
+      "url": "https://github.com/KhronosGroup/OpenGL-Registry",
+      "spdx": "MIT",
+      "license_files": ["nuget/notices/licenses/Khronos-MIT.txt"],
+      "copyright_patterns": ["Khronos"],
+      "paths": [
+        "include/GLES/egl.h",
+        "include/GLES/gl.h",
+        "include/GLES/glext.h",
+        "include/GLES/glplatform.h",
+        "include/GLES2/gl2.h",
+        "include/GLES2/gl2ext.h",
+        "include/GLES2/gl2platform.h",
+        "include/GLES3",
+        "include/GLX",
+        "include/KHR",
+        "include/WGL",
+        "src/third_party/khronos"
+      ]
+    },
+    {
+      "key": "bison-skeleton",
+      "name": "GNU Bison parser skeleton (in ANGLE's generated GLSL parsers)",
+      "url": "https://www.gnu.org/software/bison/",
+      "spdx": "GPL-3.0-or-later WITH Bison-exception-2.2",
+      "_package_spdx": "The license the code is distributed under as part of the package (the Bison exception is exercised).",
+      "package_spdx": "BSD-3-Clause",
+      "note": "Used under the Bison special exception, which allows distribution of the generated parser under terms of the distributor's choice; ANGLE distributes it under its BSD-3-Clause license.",
+      "license_files": ["nuget/notices/licenses/GPL-3.0-or-later-WITH-Bison-exception-2.2.txt"],
+      "copyright_patterns": ["Free Software Foundation", "ANGLE Project"],
+      "paths": [
+        "src/compiler/preprocessor/preprocessor_tab_autogen.cpp",
+        "src/compiler/preprocessor/preprocessor_tab_autogen.h",
+        "src/compiler/translator/glslang_tab_autogen.cpp",
+        "src/compiler/translator/glslang_tab_autogen.h"
+      ]
+    },
+    {
+      "key": "roboto-mono",
+      "name": "Roboto Mono font (glyph data for ANGLE's debug overlay)",
+      "url": "https://github.com/googlefonts/RobotoMono",
+      "spdx": "Apache-2.0",
+      "license_files": ["src/libANGLE/overlay/LICENSE.txt"],
+      "copyright_patterns": ["ANGLE Project", "Google"],
+      "_comment": "Only the .cpp holds glyph data; the .h holds ANGLE's own dimension constants.",
+      "paths": ["src/libANGLE/Overlay_font_autogen.cpp"]
+    },
+    {
+      "key": "llvm-project",
+      "name": "LLVM Project (libc++, libc++abi, Clang compiler headers and builtins)",
+      "url": "https://github.com/llvm/llvm-project",
+      "spdx": "Apache-2.0 WITH LLVM-exception",
+      "license_files": ["third_party/libc++/src/LICENSE.TXT"],
+      "revision_from": "third_party/libc++/src",
+      "paths": [
+        "third_party/libc++",
+        "third_party/libc++abi",
+        "buildtools/third_party/libc++",
+        "buildtools/third_party/libc++abi",
+        "third_party/llvm-build"
+      ]
+    }
+  ],
+  "readme_chromium_overrides": {
+    "third_party/llvm-libc": {
+      "_comment": "README.chromium declares 'MIT, NCSA', but the license file it names is Apache-2.0 WITH LLVM-exception.",
+      "spdx": "Apache-2.0 WITH LLVM-exception"
+    },
+    "src/common/base": {
+      "_comment": "README.chromium names 'LICENSE in Chromium/src', which is not part of this checkout.",
+      "spdx": "BSD-3-Clause",
+      "license_files": ["nuget/notices/licenses/Chromium-BSD-3-Clause.txt"]
+    }
+  },
+  "system_path_markers": [
+    "\\Microsoft Visual Studio\\",
+    "\\Windows Kits\\"
+  ]
+}

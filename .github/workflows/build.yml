@@ -15,6 +15,8 @@ jobs:
     runs-on: windows-latest
     env:
       DEPOT_TOOLS_WIN_TOOLCHAIN: 0
+      # Linker map of each DLL, used to list the third-party code it contains.
+      LINK: /MAP
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,7 +42,7 @@ jobs:
 
       - name: Generate Ninja (arm64)
         shell: cmd
-        run: gn gen out/arm64 --args="is_debug=false target_cpu=\"arm64\" dcheck_always_on=false angle_enable_vulkan=false angle_enable_gl=false angle_enable_null=false angle_assert_always_on=false angle_enable_d3d9=false angle_enable_metal=false angle_enable_gl_desktop_backend=false angle_enable_wgpu=false angle_enable_swiftshader=false"
+        run: gn gen out/arm64 --args="is_debug=false target_cpu=\"arm64\" dcheck_always_on=false angle_enable_vulkan=false angle_enable_gl=false angle_enable_null=false angle_assert_always_on=false angle_enable_d3d9=false angle_enable_metal=false angle_enable_gl_desktop_backend=false angle_enable_wgpu=false angle_enable_swiftshader=false use_siso=false"
 
       - name: Build Angle (arm64)
         shell: cmd
@@ -48,7 +50,7 @@ jobs:
 
       - name: Generate Ninja (x64)
         shell: cmd
-        run: gn gen out/x64 --args="is_debug=false target_cpu=\"x64\" dcheck_always_on=false angle_enable_vulkan=false angle_enable_gl=false angle_enable_null=false angle_assert_always_on=false angle_enable_d3d9=false angle_enable_metal=false angle_enable_gl_desktop_backend=false angle_enable_wgpu=false angle_enable_swiftshader=false"
+        run: gn gen out/x64 --args="is_debug=false target_cpu=\"x64\" dcheck_always_on=false angle_enable_vulkan=false angle_enable_gl=false angle_enable_null=false angle_assert_always_on=false angle_enable_d3d9=false angle_enable_metal=false angle_enable_gl_desktop_backend=false angle_enable_wgpu=false angle_enable_swiftshader=false use_siso=false"
 
       - name: Build Angle (x64)
         shell: cmd
@@ -56,11 +58,22 @@ jobs:
 
       - name: Generate Ninja (x86)
         shell: cmd
-        run: gn gen out/x86 --args="is_debug=false target_cpu=\"x86\" dcheck_always_on=false angle_enable_vulkan=false angle_enable_gl=false angle_enable_null=false angle_assert_always_on=false angle_enable_d3d9=false angle_enable_metal=false angle_enable_gl_desktop_backend=false angle_enable_wgpu=false angle_enable_swiftshader=false"
+        run: gn gen out/x86 --args="is_debug=false target_cpu=\"x86\" dcheck_always_on=false angle_enable_vulkan=false angle_enable_gl=false angle_enable_null=false angle_assert_always_on=false angle_enable_d3d9=false angle_enable_metal=false angle_enable_gl_desktop_backend=false angle_enable_wgpu=false angle_enable_swiftshader=false use_siso=false"
 
       - name: Build Angle (x86)
         shell: cmd
         run: autoninja -C out/x86 libGLESv2.dll.lib
+
+      - name: Generate Third-Party Notices
+        shell: cmd
+        run: python nuget\notices\generate_notices.py --out-dir out\x64 --out-dir out\x86 --out-dir out\arm64 --notices out\notices\THIRD_PARTY_NOTICES.txt --sbom out\notices\sbom.spdx.json --package-license out\notices\PACKAGE_LICENSE.txt --files-list out\notices\files.tsv
+
+      - name: Publish Notices Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Notices
+          path: ${{ github.workspace }}/out/notices
 
       - name: Prefix DLLs
         shell: cmd
