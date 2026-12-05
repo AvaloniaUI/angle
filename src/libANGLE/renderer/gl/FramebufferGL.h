@@ -9,8 +9,14 @@
 #ifndef LIBANGLE_RENDERER_GL_FRAMEBUFFERGL_H_
 #define LIBANGLE_RENDERER_GL_FRAMEBUFFERGL_H_
 
+#include "common/span.h"
 #include "libANGLE/Context.h"
 #include "libANGLE/renderer/FramebufferImpl.h"
+
+namespace gl
+{
+class FramebufferAttachment;
+}
 
 namespace rx
 {
@@ -23,7 +29,11 @@ class StateManagerGL;
 class FramebufferGL : public FramebufferImpl
 {
   public:
-    FramebufferGL(const gl::FramebufferState &data, GLuint id, bool emulatedAlpha);
+    FramebufferGL(const gl::FramebufferState &data,
+                  GLuint id,
+                  bool emulatedAlpha,
+                  const FunctionsGL *functions,
+                  StateManagerGL *stateManager);
     ~FramebufferGL() override;
 
     void destroy(const gl::Context *context) override;
@@ -79,6 +89,8 @@ class FramebufferGL : public FramebufferImpl
     // The GL back-end requires a full sync state before we call checkStatus.
     bool shouldSyncStateBeforeCheckStatus() const override;
 
+    angle::Result onAttachmentLayerCountChange(gl::FramebufferAttachment *attachment) override;
+
     gl::FramebufferStatus checkStatus(const gl::Context *context) const override;
 
     angle::Result ensureAttachmentsInitialized(const gl::Context *context,
@@ -106,11 +118,28 @@ class FramebufferGL : public FramebufferImpl
   private:
     void syncClearState(const gl::Context *context, GLbitfield mask);
     void syncClearBufferState(const gl::Context *context, GLenum buffer, GLint drawBuffer);
+    void markAttachmentsNeedDoubleClear(angle::Span<const GLenum> attachments);
+    void resetNeedsDoubleClear(gl::DrawBufferMask colorAttachments, bool depth, bool stencil);
+    angle::Result prepareForClear(const gl::Context *context,
+                                  gl::DrawBufferMask colorAttachments,
+                                  bool depth,
+                                  bool stencil);
+    angle::Result prepareForClear(const gl::Context *context, GLenum buffer, GLint drawbuffer);
 
     bool modifyInvalidateAttachmentsForEmulatedDefaultFBO(
         size_t count,
         const GLenum *attachments,
         std::vector<GLenum> *modifiedAttachments) const;
+
+    angle::Result readPixelsImpl(const gl::Context *context,
+                                 const gl::Rectangle &area,
+                                 const gl::Rectangle &clippedArea,
+                                 GLenum originalReadFormat,
+                                 GLenum format,
+                                 GLenum type,
+                                 const gl::PixelPackState &pack,
+                                 gl::Buffer *packBuffer,
+                                 void *pixels) const;
 
     angle::Result readPixelsRowByRow(const gl::Context *context,
                                      const gl::Rectangle &area,
@@ -146,8 +175,22 @@ class FramebufferGL : public FramebufferImpl
 
     GLuint mFramebufferID;
     bool mHasEmulatedAlphaAttachment;
+    bool mHasSyncedAttachments;
     gl::DrawBufferMask mAppliedEnabledDrawBuffers;
+
+    // Tracks attachments invalidated via glInvalidateFramebuffer / glDiscardFramebufferEXT when
+    // doubleClear is enabled so a subsequent application clear cannot be
+    // elided by the driver due to matching pre-invalidation clear values.
+    gl::DrawBufferMask mColorAttachmentsNeedDoubleClear;
+    bool mDepthNeedsDoubleClear   = false;
+    bool mStencilNeedsDoubleClear = false;
+
+    const FunctionsGL *mFunctions;
+    StateManagerGL *mStateManager;
 };
+
+bool IsEmulatedAlphaChannelTextureAttachment(const gl::FramebufferAttachment *attachment);
+
 }  // namespace rx
 
 #endif  // LIBANGLE_RENDERER_GL_FRAMEBUFFERGL_H_

@@ -6,10 +6,6 @@
 // CLDeviceVk.cpp: Implements the class methods for CLDeviceVk.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/vulkan/CLDeviceVk.h"
 #include "libANGLE/renderer/driver_utils.h"
 #include "libANGLE/renderer/vulkan/clspv_utils.h"
@@ -25,78 +21,257 @@
 namespace rx
 {
 
+uint32_t CLDeviceVk::getNumComputeUnits() const
+{
+    if (mRenderer->getFeatures().supportsAmdShaderCoreProperties.enabled)
+    {
+        auto shaderCoreProperties = getRenderer()->getPhysicalDeviceShaderCorePropertiesAMD();
+        // There are two modes of operations possible for RDNA - WGP and CU. WGP mode uses 2'CUs as
+        // a single unit. Samsung configures the GPU in WGP mode by default.
+        uint32_t workGroupFactor =
+            IsSamsung(getRenderer()->getPhysicalDeviceProperties().vendorID) ? 2 : 1;
+        return shaderCoreProperties.shaderEngineCount *
+               shaderCoreProperties.shaderArraysPerEngineCount *
+               shaderCoreProperties.computeUnitsPerShaderArray / workGroupFactor;
+    }
+    return cl::IMPLEMENTATION_NUM_COMPUTE_UNITS;
+}
+
+uint32_t CLDeviceVk::getWorkGroupSizeMultiple() const
+{
+    if (mRenderer->getFeatures().supportsAmdShaderCoreProperties.enabled)
+    {
+        return getRenderer()->getPhysicalDeviceShaderCorePropertiesAMD().wavefrontSize;
+    }
+    return cl::IMPLEMENTATION_PREFERRED_WORKGROUP_SIZE_MULTIPLE;
+}
+
+cl_ulong CLDeviceVk::getSingleFpConfig() const
+{
+    // The spec requires these as bare minimum
+    cl_ulong singleFpConfig = CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST;
+    if (mRenderer->getFeatures().supportsRoundingModeRtzFp32.enabled)
+    {
+        singleFpConfig |= CL_FP_ROUND_TO_ZERO;
+    }
+
+    if (mRenderer->getFeatures().supportsAmdShaderCoreProperties.enabled)
+    {
+        // The below are known to be supported
+        // TODO(http://anglebug.com/472472687) need to find appropriate query
+        singleFpConfig |= CL_FP_ROUND_TO_INF | CL_FP_FMA;
+    }
+
+    return singleFpConfig;
+}
+
+cl_ulong CLDeviceVk::getHalfFpConfig() const
+{
+    cl_ulong halfFpConfig = 0;
+    if (mRenderer->getFeatures().supportsClFp16.enabled)
+    {
+        halfFpConfig |= CL_FP_INF_NAN;
+        if (mRenderer->getFeatures().supportsRoundingModeRteFp16.enabled)
+        {
+            halfFpConfig |= CL_FP_ROUND_TO_NEAREST;
+        }
+        if (mRenderer->getFeatures().supportsRoundingModeRtzFp16.enabled)
+        {
+            halfFpConfig |= CL_FP_ROUND_TO_ZERO;
+        }
+
+        if (mRenderer->getFeatures().supportsAmdShaderCoreProperties.enabled)
+        {
+            // The below are known to be supported
+            // TODO(http://anglebug.com/472472687) need to find appropriate query
+            halfFpConfig |= CL_FP_ROUND_TO_INF | CL_FP_FMA;
+        }
+    }
+    return halfFpConfig;
+}
+
+cl_ulong CLDeviceVk::getDoubleFpConfig() const
+{
+    cl_ulong doubleFpConfig = 0;
+    if (mRenderer->getFeatures().supportsClFp64.enabled)
+    {
+        doubleFpConfig |=
+            CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_DENORM;
+
+        // The below are required
+        // TODO(http://anglebug.com/472472687) need to find appropriate query
+        doubleFpConfig |= CL_FP_ROUND_TO_INF | CL_FP_FMA;
+    }
+    return doubleFpConfig;
+}
+
+cl_ulong CLDeviceVk::getCacheSize() const
+{
+    // TODO(http://anglebug.com/472472687) need to find appropriate query
+    return 1024 * 1024ULL;
+}
+
+cl_ulong CLDeviceVk::getHeapSizeForResource(const VkMemoryPropertyFlags supportedProperties,
+                                            const VkMemoryPropertyFlags avoidedProperties) const
+{
+    const vk::MemoryProperties &memoryProperties = mRenderer->getMemoryProperties();
+    for (uint32_t memTypeIdx = 0; memTypeIdx < memoryProperties.getMemoryTypeCount(); memTypeIdx++)
+    {
+        bool support = (memoryProperties.getMemoryType(memTypeIdx).propertyFlags &
+                        supportedProperties) == supportedProperties;
+        bool avoid =
+            (memoryProperties.getMemoryType(memTypeIdx).propertyFlags & avoidedProperties) != 0;
+        if (support && !avoid)
+        {
+            return memoryProperties.getHeapSizeForMemoryType(memTypeIdx);
+        }
+    }
+    return 0;
+}
+
+cl_ulong CLDeviceVk::getGlobalMemSize() const
+{
+    // Memory-property sets that can back CL buffers (host-visible), with varying cache/coherency.
+    cl_ulong bufferSize                                            = 0;
+    static constexpr VkMemoryPropertyFlags kBufferSupportedFlags[] = {
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    for (const VkMemoryPropertyFlags &supportedFlags : kBufferSupportedFlags)
+    {
+        bufferSize = std::max(bufferSize, getHeapSizeForResource(supportedFlags, 0));
+    }
+
+    // Memory-property sets that can back CL images (device-local, non-host-coherent).
+    cl_ulong imageSize                                            = 0;
+    static constexpr VkMemoryPropertyFlags kImageSupportedFlags[] = {
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+    for (const VkMemoryPropertyFlags &supportedFlags : kImageSupportedFlags)
+    {
+        imageSize = std::max(imageSize, getHeapSizeForResource(
+                                            supportedFlags, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    }
+
+    // Return the size of the smallest memory heap
+    if (bufferSize == 0)
+    {
+        return imageSize;
+    }
+    if (imageSize == 0)
+    {
+        return bufferSize;
+    }
+    return std::min(bufferSize, imageSize);
+}
+
+cl_ulong CLDeviceVk::getMaxMemAllocSize() const
+{
+    constexpr cl_ulong MB = 1024 * 1024UL;
+    constexpr cl_ulong GB = 1024 * MB;
+
+    const cl_ulong globalMemorySize = getGlobalMemSize();
+    const cl_ulong quarterGlobalMem = globalMemorySize >> 2;
+    const cl_ulong maxAllocSize     = mRenderer->getMaxMemoryAllocationSize();
+    const cl_ulong specMinimum      = gl::clamp(quarterGlobalMem, 32 * MB, 1 * GB);
+
+    if (maxAllocSize < specMinimum)
+    {  // vulkan device is not conformant
+        ERR() << "vk device (0x" << this
+              << ") CL_DEVICE_MAX_MEM_ALLOC_SIZE is less than CL spec minimum (i.e. "
+              << maxAllocSize << " < " << specMinimum << ")!";
+        return cl::kMaxAllocSentinel;
+    }
+
+    return specMinimum;
+}
+
+size_t CLDeviceVk::getImageMaxBufferSize() const
+{
+    const VkPhysicalDeviceProperties &properties = mRenderer->getPhysicalDeviceProperties();
+    const VkDeviceSize maxBufferSize             = std::min(
+        static_cast<cl_ulong>(properties.limits.maxTexelBufferElements), getMaxMemAllocSize());
+
+    // Reserve headroom for the vertex-attribute stride padding that
+    // padVertexAttribBufferSizeIfNeeded() would later append. padVertexAttribBufferSizeIfNeeded(0)
+    // yields that padding amount (0 when the padBuffersToMaxVertexAttribStride feature is
+    // disabled).
+    const VkDeviceSize maxVertexAttribStride = mRenderer->padVertexAttribBufferSizeIfNeeded(0);
+    ASSERT(maxBufferSize > maxVertexAttribStride);
+
+    return static_cast<size_t>(maxBufferSize - maxVertexAttribStride);
+}
+
 CLDeviceVk::CLDeviceVk(const cl::Device &device, vk::Renderer *renderer)
     : CLDeviceImpl(device), mRenderer(renderer), mSpirvVersion(ClspvGetSpirvVersion(renderer))
 {
     const VkPhysicalDeviceProperties &props = mRenderer->getPhysicalDeviceProperties();
 
-    // Setup initial device mInfo fields
-    // TODO(aannestrand) Create cl::Caps and use for device creation
-    // http://anglebug.com/42266954
-    mInfoString = {
-        {cl::DeviceInfo::Name, std::string(props.deviceName)},
-        {cl::DeviceInfo::Vendor, mRenderer->getVendorString()},
-        {cl::DeviceInfo::DriverVersion, mRenderer->getVersionString(true)},
-        {cl::DeviceInfo::Version, std::string("OpenCL 3.0 " + mRenderer->getVersionString(true))},
-        {cl::DeviceInfo::Profile, std::string("FULL_PROFILE")},
-        {cl::DeviceInfo::OpenCL_C_Version, std::string("OpenCL C 1.2 ")},
-        {cl::DeviceInfo::LatestConformanceVersionPassed, std::string("FIXME")}};
-    mInfoSizeT = {
-        {cl::DeviceInfo::MaxWorkGroupSize, props.limits.maxComputeWorkGroupInvocations},
-        {cl::DeviceInfo::MaxGlobalVariableSize, 0},
-        {cl::DeviceInfo::GlobalVariablePreferredTotalSize, 0},
+    // Setup initial device caps
+    // Populate all the string values.
+    mCaps.name             = std::string(props.deviceName);
+    mCaps.vendor           = mRenderer->getVendorString();
+    mCaps.driverVersion    = mRenderer->getVersionString(true);
+    mCaps.version          = std::string("OpenCL 3.0 " + mRenderer->getVersionString(true));
+    mCaps.profile          = std::string("FULL_PROFILE");
+    mCaps.openCL_C_Version = std::string("OpenCL C 1.2 ");
+    mCaps.latestConformanceVersionPassed = std::string("FIXME");
 
-        // TODO(aannestrand) Update these hardcoded platform/device queries
-        // http://anglebug.com/42266935
-        {cl::DeviceInfo::MaxParameterSize, 1024},
-        {cl::DeviceInfo::ProfilingTimerResolution, 1},
-        {cl::DeviceInfo::PrintfBufferSize, 1024 * 1024},
-        {cl::DeviceInfo::PreferredWorkGroupSizeMultiple, 16},
-    };
+    // Populate all the size_t values.
+    // Below caps are retrieved from Vulkan queries
+    mCaps.maxWorkGroupSize         = props.limits.maxComputeWorkGroupInvocations;
+    mCaps.profilingTimerResolution = static_cast<size_t>(props.limits.timestampPeriod);
 
-    // Minimum float configs/support required
-    cl_ulong halfFPConfig   = 0;
-    cl_ulong singleFPConfig = CL_FP_ROUND_TO_NEAREST | CL_FP_INF_NAN | CL_FP_FMA;
-    cl_ulong doubleFPConfig = 0;
+    // Below caps are retrieved from vendor specific extensions if present
+    mCaps.preferredWorkGroupSizeMultiple = getWorkGroupSizeMultiple();
 
-    if (mRenderer->getFeatures().supportsShaderFloat16.enabled)
-    {
-        halfFPConfig |= CL_FP_ROUND_TO_NEAREST | CL_FP_INF_NAN;
-    }
+    // Below caps are not supported by current implementation
+    mCaps.maxGlobalVariableSize            = 0;
+    mCaps.globalVariablePreferredTotalSize = 0;
 
-    if (mRenderer->getFeatures().supportsShaderFloat64.enabled)
-    {
-        doubleFPConfig |= CL_FP_FMA | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO |
-                          CL_FP_ROUND_TO_INF | CL_FP_INF_NAN | CL_FP_DENORM;
-    }
+    // Below caps are set to some known good values
+    // TODO(aannestrand) Update these hardcoded platform/device queries
+    // http://anglebug.com/42266935
+    mCaps.maxParameterSize = 1024;
+    mCaps.printfBufferSize = 1024 * 1024;
 
-    mInfoULong = {
-        {cl::DeviceInfo::LocalMemSize, props.limits.maxComputeSharedMemorySize},
-        {cl::DeviceInfo::SVM_Capabilities, 0},
-        {cl::DeviceInfo::QueueOnDeviceProperties, 0},
-        {cl::DeviceInfo::PartitionAffinityDomain, 0},
-        {cl::DeviceInfo::DeviceEnqueueCapabilities, 0},
-        {cl::DeviceInfo::QueueOnHostProperties, CL_QUEUE_PROFILING_ENABLE},
+    // Populate all the ulong values.
+    // Below caps are retrieved from Vulkan queries
+    mCaps.maxMemAllocSize = getMaxMemAllocSize();
+    mCaps.globalMemSize   = getGlobalMemSize();
+    mCaps.localMemSize    = props.limits.maxComputeSharedMemorySize;
 
-        // TODO(aannestrand) Update these hardcoded platform/device queries
-        // http://anglebug.com/42266935
-        {cl::DeviceInfo::HalfFpConfig, halfFPConfig},
-        {cl::DeviceInfo::DoubleFpConfig, doubleFPConfig},
-        {cl::DeviceInfo::GlobalMemCacheSize, 0},
-        {cl::DeviceInfo::GlobalMemSize, 1024 * 1024 * 1024},
-        {cl::DeviceInfo::MaxConstantBufferSize, 64 * 1024},
-        {cl::DeviceInfo::SingleFpConfig, singleFPConfig},
-        {cl::DeviceInfo::AtomicMemoryCapabilities,
-         CL_DEVICE_ATOMIC_ORDER_RELAXED | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP |
-             CL_DEVICE_ATOMIC_ORDER_ACQ_REL | CL_DEVICE_ATOMIC_SCOPE_DEVICE |
-             CL_DEVICE_ATOMIC_ORDER_SEQ_CST},
-        // TODO (http://anglebug.com/379669750) Add these based on the Vulkan features query
-        {cl::DeviceInfo::AtomicFenceCapabilities, CL_DEVICE_ATOMIC_ORDER_RELAXED |
-                                                      CL_DEVICE_ATOMIC_ORDER_ACQ_REL |
-                                                      CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP |
-                                                      // non-mandatory
-                                                      CL_DEVICE_ATOMIC_SCOPE_WORK_ITEM},
-    };
+    // Below caps are retrieved from vendor specific extensions if present
+    mCaps.singleFpConfig     = getSingleFpConfig();
+    mCaps.halfFpConfig       = getHalfFpConfig();
+    mCaps.doubleFpConfig     = getDoubleFpConfig();
+    mCaps.globalMemCacheSize = getCacheSize();
+
+    // Below are Vulkan backend implementation details
+    mCaps.queueOnHostProperties    = CL_QUEUE_PROFILING_ENABLE;
+    mCaps.atomicMemoryCapabilities = CL_DEVICE_ATOMIC_ORDER_RELAXED |
+                                     CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP |
+                                     CL_DEVICE_ATOMIC_ORDER_ACQ_REL |
+                                     CL_DEVICE_ATOMIC_SCOPE_DEVICE | CL_DEVICE_ATOMIC_ORDER_SEQ_CST;
+    // TODO (http://anglebug.com/379669750) Add these based on the Vulkan features query
+    mCaps.atomicFenceCapabilities = CL_DEVICE_ATOMIC_ORDER_RELAXED |
+                                    CL_DEVICE_ATOMIC_ORDER_ACQ_REL |
+                                    CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP |
+                                    // non-mandatory
+                                    CL_DEVICE_ATOMIC_SCOPE_WORK_ITEM;
+
+    // Below caps are not supported by current implementation
+    mCaps.sVM_Capabilities          = 0ULL;
+    mCaps.queueOnDeviceProperties   = 0ULL;
+    mCaps.partitionAffinityDomain   = 0ULL;
+    mCaps.deviceEnqueueCapabilities = 0ULL;
+
+    // Below caps are set to some known good values
+    // TODO(aannestrand) Update these hardcoded platform/device queries
+    // http://anglebug.com/42266935
+    // Constant buffer size is same as global variable size in SGPU
+    mCaps.maxConstantBufferSize = 1024 * 1024 * 1024ULL;
 
     cl_uint maxNumSubGroups = 0u;
     if (mRenderer->getFeatures().supportsClKhrSubgroups.enabled)
@@ -104,73 +279,84 @@ CLDeviceVk::CLDeviceVk(const cl::Device &device, vk::Renderer *renderer)
         const uint32_t subgroupSize = mRenderer->getPhysicalDeviceSubgroupProperties().subgroupSize;
         ASSERT(subgroupSize > 0);
         maxNumSubGroups =
-            static_cast<uint32_t>(mInfoSizeT[cl::DeviceInfo::MaxWorkGroupSize]) / subgroupSize;
+            UnsignedCeilDivide(static_cast<uint32_t>(mCaps.maxWorkGroupSize), subgroupSize);
     }
 
-    mInfoUInt = {
-        {cl::DeviceInfo::VendorID, props.vendorID},
-        {cl::DeviceInfo::MaxReadImageArgs, cl::IMPLEMENATION_MAX_READ_IMAGES},
-        {cl::DeviceInfo::MaxWriteImageArgs, cl::IMPLEMENATION_MAX_WRITE_IMAGES},
-        {cl::DeviceInfo::MaxReadWriteImageArgs, cl::IMPLEMENATION_MAX_WRITE_IMAGES},
-        {cl::DeviceInfo::GlobalMemCachelineSize,
-         static_cast<cl_uint>(props.limits.nonCoherentAtomSize)},
-        {cl::DeviceInfo::Available, CL_TRUE},
-        {cl::DeviceInfo::LinkerAvailable, CL_TRUE},
-        {cl::DeviceInfo::CompilerAvailable, CL_TRUE},
-        {cl::DeviceInfo::MaxOnDeviceQueues, 0},
-        {cl::DeviceInfo::MaxOnDeviceEvents, 0},
-        {cl::DeviceInfo::QueueOnDeviceMaxSize, 0},
-        {cl::DeviceInfo::QueueOnDevicePreferredSize, 0},
-        {cl::DeviceInfo::MaxPipeArgs, 0},
-        {cl::DeviceInfo::PipeMaxPacketSize, 0},
-        {cl::DeviceInfo::PipeSupport, CL_FALSE},
-        {cl::DeviceInfo::PipeMaxActiveReservations, 0},
-        {cl::DeviceInfo::ErrorCorrectionSupport, CL_FALSE},
-        {cl::DeviceInfo::PreferredInteropUserSync, CL_TRUE},
-        {cl::DeviceInfo::ExecutionCapabilities, CL_EXEC_KERNEL},
+    // Populate all the uint values.
+    // Below caps are retrieved from Vulkan queries
+    mCaps.vendorID               = props.vendorID;
+    mCaps.globalMemCachelineSize = static_cast<cl_uint>(props.limits.nonCoherentAtomSize);
+    mCaps.maxNumSubGroups        = maxNumSubGroups;
+    mCaps.subGroupIndependentForwardProgress = maxNumSubGroups > 0 ? CL_TRUE : CL_FALSE;
+    mCaps.addressBits = mRenderer->getFeatures().supportsBufferDeviceAddress.enabled ? 64 : 32;
 
-        // TODO(aannestrand) Update these hardcoded platform/device queries
-        // http://anglebug.com/42266935
-        {cl::DeviceInfo::AddressBits,
-         mRenderer->getFeatures().supportsBufferDeviceAddress.enabled ? 64 : 32},
-        {cl::DeviceInfo::EndianLittle, CL_TRUE},
-        {cl::DeviceInfo::LocalMemType, CL_LOCAL},
-        // TODO (http://anglebug.com/379669750) Vulkan reports a big sampler count number, we dont
-        // need that many and set it to minimum req for now.
-        {cl::DeviceInfo::MaxSamplers, 16u},
-        {cl::DeviceInfo::MaxConstantArgs, 8},
-        {cl::DeviceInfo::MaxNumSubGroups, maxNumSubGroups},
-        {cl::DeviceInfo::MaxComputeUnits, 4},
-        {cl::DeviceInfo::MaxClockFrequency, 555},
-        {cl::DeviceInfo::MaxWorkItemDimensions, 3},
-        {cl::DeviceInfo::MinDataTypeAlignSize, 128},
-        {cl::DeviceInfo::GlobalMemCacheType, CL_NONE},
-        {cl::DeviceInfo::HostUnifiedMemory, CL_TRUE},
-        {cl::DeviceInfo::NativeVectorWidthChar, 4},
-        {cl::DeviceInfo::NativeVectorWidthShort, 2},
-        {cl::DeviceInfo::NativeVectorWidthInt, 1},
-        {cl::DeviceInfo::NativeVectorWidthLong, 1},
-        {cl::DeviceInfo::NativeVectorWidthFloat, 1},
-        {cl::DeviceInfo::NativeVectorWidthDouble, mRenderer->getNativeVectorWidthDouble()},
-        {cl::DeviceInfo::NativeVectorWidthHalf, mRenderer->getNativeVectorWidthHalf()},
-        {cl::DeviceInfo::PartitionMaxSubDevices, 0},
-        {cl::DeviceInfo::PreferredVectorWidthChar, 4},
-        {cl::DeviceInfo::PreferredVectorWidthShort, 8},
-        {cl::DeviceInfo::PreferredVectorWidthInt, 1},
-        {cl::DeviceInfo::PreferredVectorWidthLong, 1},
-        {cl::DeviceInfo::PreferredVectorWidthFloat, 1},
-        {cl::DeviceInfo::PreferredVectorWidthDouble, mRenderer->getPreferredVectorWidthDouble()},
-        {cl::DeviceInfo::PreferredVectorWidthHalf, mRenderer->getPreferredVectorWidthHalf()},
-        {cl::DeviceInfo::PreferredLocalAtomicAlignment, 0},
-        {cl::DeviceInfo::PreferredGlobalAtomicAlignment, 0},
-        {cl::DeviceInfo::PreferredPlatformAtomicAlignment, 0},
-        {cl::DeviceInfo::NonUniformWorkGroupSupport, CL_TRUE},
-        {cl::DeviceInfo::GenericAddressSpaceSupport, CL_FALSE},
-        {cl::DeviceInfo::SubGroupIndependentForwardProgress,
-         maxNumSubGroups > 0 ? CL_TRUE : CL_FALSE},
-        {cl::DeviceInfo::WorkGroupCollectiveFunctionsSupport, CL_FALSE},
-    };
-}
+    // Below caps are retrieved from vendor specific extensions if present
+    mCaps.maxComputeUnits = getNumComputeUnits();
+    // Frequency is reported in MHz
+    mCaps.maxClockFrequency = 555;
+    // Report the number of CU's as max sub devices for now
+    mCaps.partitionMaxSubDevices = getNumComputeUnits();
+
+    // Below are currently setup as Vulkan backend implementation details
+    mCaps.maxReadImageArgs         = cl::IMPLEMENTATION_MAX_READ_IMAGES;
+    mCaps.maxWriteImageArgs        = cl::IMPLEMENTATION_MAX_WRITE_IMAGES;
+    mCaps.maxReadWriteImageArgs    = cl::IMPLEMENTATION_MAX_WRITE_IMAGES;
+    mCaps.available                = CL_TRUE;
+    mCaps.linkerAvailable          = CL_TRUE;
+    mCaps.compilerAvailable        = CL_TRUE;
+    mCaps.executionCapabilities    = CL_EXEC_KERNEL;
+    mCaps.preferredInteropUserSync = CL_TRUE;
+    mCaps.globalMemCacheType       = CL_READ_WRITE_CACHE;
+    mCaps.hostUnifiedMemory        = CL_TRUE;
+    // TODO(aannestrand) Update these hardcoded platform/device queries
+    // http://anglebug.com/42266935
+    mCaps.endianLittle               = CL_TRUE;
+    mCaps.localMemType               = CL_LOCAL;
+    mCaps.maxWorkItemDimensions      = 3;
+    mCaps.nonUniformWorkGroupSupport = CL_TRUE;
+
+    // Below caps are not supported by current implementation
+    mCaps.maxOnDeviceQueues                   = 0;
+    mCaps.maxOnDeviceEvents                   = 0;
+    mCaps.queueOnDeviceMaxSize                = 0;
+    mCaps.queueOnDevicePreferredSize          = 0;
+    mCaps.maxPipeArgs                         = 0;
+    mCaps.pipeMaxPacketSize                   = 0;
+    mCaps.pipeSupport                         = CL_FALSE;
+    mCaps.pipeMaxActiveReservations           = 0;
+    mCaps.errorCorrectionSupport              = CL_FALSE;
+    mCaps.genericAddressSpaceSupport          = CL_FALSE;
+    mCaps.workGroupCollectiveFunctionsSupport = CL_FALSE;
+
+    // Below caps are set to some known good values
+    // TODO (http://anglebug.com/379669750) Vulkan reports a big sampler count number, we dont
+    // need that many and set it to minimum req for now.
+    mCaps.maxSamplers          = 16u;
+    mCaps.maxConstantArgs      = 8;
+    mCaps.minDataTypeAlignSize = 128;
+
+    // TODO: vulkan currently does not have a way to query vector widths. we can just
+    // emulate/return "1" for now, but come back to this if that changes
+    // https://anglebug.com/561370394
+    mCaps.nativeVectorWidthChar      = 1;
+    mCaps.nativeVectorWidthShort     = 1;
+    mCaps.nativeVectorWidthInt       = 1;
+    mCaps.nativeVectorWidthLong      = 1;
+    mCaps.nativeVectorWidthFloat     = 1;
+    mCaps.nativeVectorWidthDouble    = mRenderer->getFeatures().supportsClFp64.enabled ? 1 : 0;
+    mCaps.nativeVectorWidthHalf      = mRenderer->getFeatures().supportsClFp16.enabled ? 1 : 0;
+    mCaps.preferredVectorWidthChar   = 1;
+    mCaps.preferredVectorWidthShort  = 1;
+    mCaps.preferredVectorWidthInt    = 1;
+    mCaps.preferredVectorWidthLong   = 1;
+    mCaps.preferredVectorWidthFloat  = 1;
+    mCaps.preferredVectorWidthDouble = mRenderer->getFeatures().supportsClFp64.enabled ? 1 : 0;
+    mCaps.preferredVectorWidthHalf   = mRenderer->getFeatures().supportsClFp16.enabled ? 1 : 0;
+
+    mCaps.preferredLocalAtomicAlignment    = 0;
+    mCaps.preferredGlobalAtomicAlignment   = 0;
+    mCaps.preferredPlatformAtomicAlignment = 0;
+}  // namespace rx
 
 CLDeviceVk::~CLDeviceVk() = default;
 
@@ -184,9 +370,14 @@ CLDeviceImpl::Info CLDeviceVk::createInfo(cl::DeviceType type) const
     info.maxWorkItemSizes.push_back(properties.limits.maxComputeWorkGroupSize[1]);
     info.maxWorkItemSizes.push_back(properties.limits.maxComputeWorkGroupSize[2]);
 
+    info.maxMemAllocSize = mCaps.maxMemAllocSize;
+    if (info.maxMemAllocSize == cl::kMaxAllocSentinel)
+    {  // got sentinel - skips/removes device via CLDeviceImpl::Info::isValid check
+        return info;
+    }
+
     // TODO(aannestrand) Update these hardcoded platform/device queries
     // http://anglebug.com/42266935
-    info.maxMemAllocSize  = 1 << 30;
     info.memBaseAddrAlign = 1024;
 
     info.imageSupport = CL_TRUE;
@@ -197,18 +388,18 @@ CLDeviceImpl::Info CLDeviceVk::createInfo(cl::DeviceType type) const
     info.image3D_MaxHeight = properties.limits.maxImageDimension3D;
     info.image3D_MaxDepth  = properties.limits.maxImageDimension3D;
     // Max number of pixels for a 1D image created from a buffer object.
-    info.imageMaxBufferSize = properties.limits.maxTexelBufferElements;
+    info.imageMaxBufferSize = getImageMaxBufferSize();
     info.imageMaxArraySize  = properties.limits.maxImageArrayLayers;
     // The following are queried when image2d is created from buffer. We mimic its support for now
     // by doing a copy and as such dont have alignment requirements.
     info.imagePitchAlignment       = 1u;
     info.imageBaseAddressAlignment = 1u;
 
-    info.execCapabilities     = CL_EXEC_KERNEL;
+    info.execCapabilities     = mCaps.executionCapabilities;
     info.queueOnDeviceMaxSize = 0u;
     info.builtInKernels       = "";
     info.version              = CL_MAKE_VERSION(3, 0, 0);
-    info.versionStr           = "OpenCL 3.0 " + mRenderer->getVersionString(true);
+    info.versionStr           = mCaps.version;
     info.OpenCL_C_AllVersions = {{CL_MAKE_VERSION(1, 0, 0), "OpenCL C"},
                                  {CL_MAKE_VERSION(1, 1, 0), "OpenCL C"},
                                  {CL_MAKE_VERSION(1, 2, 0), "OpenCL C"},
@@ -217,9 +408,10 @@ CLDeviceImpl::Info CLDeviceVk::createInfo(cl::DeviceType type) const
     info.OpenCL_C_Features         = {};
     info.ILsWithVersion            = {};
     info.builtInKernelsWithVersion = {};
-    info.partitionProperties       = {};
-    info.partitionType             = {};
-    info.IL_Version                = "";
+    // Device partition is not supported for now
+    info.partitionProperties = {CL_NONE};
+    info.partitionType       = {CL_NONE};
+    info.IL_Version          = "";
 
     // Below extensions are required as of OpenCL 1.1, add their versioned strings
     NameVersionVector versionedExtensionList = {
@@ -260,12 +452,13 @@ CLDeviceImpl::Info CLDeviceVk::createInfo(cl::DeviceType type) const
                                                              .name    = "cl_arm_import_memory"});
         }
     }
-    if (mRenderer->getFeatures().supportsShaderFloat16.enabled)
+    // Check for fp16 and fp64 support.
+    if (mRenderer->getFeatures().supportsClFp16.enabled)
     {
         versionedExtensionList.push_back(
             cl_name_version{.version = CL_MAKE_VERSION(1, 0, 0), .name = "cl_khr_fp16"});
     }
-    if (mRenderer->getFeatures().supportsShaderFloat64.enabled)
+    if (mRenderer->getFeatures().supportsClFp64.enabled)
     {
         versionedExtensionList.push_back(
             cl_name_version{.version = CL_MAKE_VERSION(1, 0, 0), .name = "cl_khr_fp64"});
@@ -373,56 +566,6 @@ CLDeviceImpl::Info CLDeviceVk::createInfo(cl::DeviceType type) const
     return info;
 }
 
-angle::Result CLDeviceVk::getInfoUInt(cl::DeviceInfo name, cl_uint *value) const
-{
-    if (mInfoUInt.count(name))
-    {
-        *value = mInfoUInt.at(name);
-        return angle::Result::Continue;
-    }
-    ANGLE_CL_RETURN_ERROR(CL_INVALID_VALUE);
-}
-
-angle::Result CLDeviceVk::getInfoULong(cl::DeviceInfo name, cl_ulong *value) const
-{
-    if (mInfoULong.count(name))
-    {
-        *value = mInfoULong.at(name);
-        return angle::Result::Continue;
-    }
-    ANGLE_CL_RETURN_ERROR(CL_INVALID_VALUE);
-}
-
-angle::Result CLDeviceVk::getInfoSizeT(cl::DeviceInfo name, size_t *value) const
-{
-    if (mInfoSizeT.count(name))
-    {
-        *value = mInfoSizeT.at(name);
-        return angle::Result::Continue;
-    }
-    ANGLE_CL_RETURN_ERROR(CL_INVALID_VALUE);
-}
-
-angle::Result CLDeviceVk::getInfoStringLength(cl::DeviceInfo name, size_t *value) const
-{
-    if (mInfoString.count(name))
-    {
-        *value = mInfoString.at(name).length() + 1;
-        return angle::Result::Continue;
-    }
-    ANGLE_CL_RETURN_ERROR(CL_INVALID_VALUE);
-}
-
-angle::Result CLDeviceVk::getInfoString(cl::DeviceInfo name, size_t size, char *value) const
-{
-    if (mInfoString.count(name))
-    {
-        std::strcpy(value, mInfoString.at(name).c_str());
-        return angle::Result::Continue;
-    }
-    ANGLE_CL_RETURN_ERROR(CL_INVALID_VALUE);
-}
-
 bool CLDeviceVk::supportsExternalMemoryFd() const
 {
     return mRenderer->getFeatures().supportsExternalMemoryFd.enabled;
@@ -445,7 +588,7 @@ angle::Result CLDeviceVk::createSubDevices(const cl_device_partition_property *p
 cl::WorkgroupSize CLDeviceVk::selectWorkGroupSize(const cl::NDRange &ndrange) const
 {
     uint32_t subgroupSize = 0;
-    uint32_t maxSize      = static_cast<uint32_t>(mInfoSizeT.at(cl::DeviceInfo::MaxWorkGroupSize));
+    uint32_t maxSize      = static_cast<uint32_t>(mCaps.maxWorkGroupSize);
     if (mRenderer->getFeatures().supportsClKhrSubgroups.enabled)
     {
         // query the renderer SIMD width

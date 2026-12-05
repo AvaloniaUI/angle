@@ -283,12 +283,18 @@ TEST_P(SRGBTextureTestES3, SRGBSkipEncodeAndDecodeInGenerateMipmap)
 {
     ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
 
-    constexpr GLColor srgbColor(21, 30, 39, 24);
-    constexpr GLColor linearColor(12, 16, 20, 24);
-    static const GLubyte input[4][4] = {{48, 64, 80, 96}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+    constexpr GLColor kColorSrgb(21, 30, 39, 24);
+    constexpr GLColor kColorLinear(12, 16, 20, 24);
+    const std::array<GLColor, 4> kInput = {
+        GLColor(48, 64, 80, 96),
+        GLColor::transparentBlack,
+        GLColor::transparentBlack,
+        GLColor::transparentBlack,
+    };
     GLTexture tex;
     glBindTexture(GL_TEXTURE_2D, tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, input);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 kInput.data());
     ASSERT_GL_NO_ERROR();
 
     glGenerateMipmap(GL_TEXTURE_2D);
@@ -301,14 +307,115 @@ TEST_P(SRGBTextureTestES3, SRGBSkipEncodeAndDecodeInGenerateMipmap)
     glViewport(0, 0, 1, 1);
 
     drawQuad(mProgram, "position", 0.5f);
-    EXPECT_PIXEL_COLOR_NEAR(0, 0, srgbColor, 1.0);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kColorSrgb, 1.0);
 
     glGenerateMipmap(GL_TEXTURE_2D);
 
     glViewport(1, 0, 1, 1);
 
     drawQuad(mProgram, "position", 0.5f);
-    EXPECT_PIXEL_COLOR_NEAR(1, 0, linearColor, 1.0);
+    EXPECT_PIXEL_COLOR_NEAR(1, 0, kColorLinear, 1.0);
+}
+
+// Test that GL_SKIP_DECODE_EXT makes glGenerateMipmap skip sRGB conversion.  Testing 3D textures
+TEST_P(SRGBTextureTestES3, SRGBSkipEncodeAndDecodeInGenerateMipmap3D)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    const std::array<GLColor, 20> kInput = {
+        GLColor(48, 64, 80, 96),   GLColor::transparentBlack,   GLColor::transparentBlack,
+        GLColor::transparentBlack, GLColor(124, 156, 98, 17),   GLColor::transparentBlack,
+        GLColor::transparentBlack, GLColor::transparentBlack,   GLColor::transparentBlack,
+        GLColor(240, 32, 198, 88), GLColor::transparentBlack,   GLColor::transparentBlack,
+        GLColor::transparentBlack, GLColor::transparentBlack,   GLColor(12, 24, 36, 48),
+        GLColor::transparentBlack, GLColor::transparentBlack,   GLColor::transparentBlack,
+        GLColor::transparentBlack, GLColor(180, 200, 220, 240),
+    };
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_3D, tex);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_SRGB8_ALPHA8, 2, 2, 5, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 kInput.data());
+    ASSERT_GL_NO_ERROR();
+
+    glGenerateMipmap(GL_TEXTURE_3D);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+
+    ANGLE_GL_PROGRAM(program, essl3_shaders::vs::Texture3DLod(), essl3_shaders::fs::Texture3DLod());
+    glUseProgram(program);
+    const GLint lodLoc   = glGetUniformLocation(program, essl3_shaders::LodUniform());
+    const GLint sliceLoc = glGetUniformLocation(program, essl3_shaders::SliceUniform());
+
+    glUniform1f(lodLoc, 1.0);
+    glUniform1f(sliceLoc, 0.5 / 2.0);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(56, 72, 47, 9), 1.0);
+    glUniform1f(sliceLoc, 1.5 / 2.0);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(48, 55, 62, 24), 1.0);
+
+    glUniform1f(lodLoc, 2.0);
+    glUniform1f(sliceLoc, 0.5);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(52, 64, 55, 16), 1.0);
+
+    glGenerateMipmap(GL_TEXTURE_3D);
+
+    glUniform1f(lodLoc, 1.0);
+    glUniform1f(sliceLoc, 0.5 / 2.0);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(26, 33, 23, 9), 1.0);
+    glUniform1f(sliceLoc, 1.5 / 2.0);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(13, 17, 20, 24), 1.0);
+
+    glUniform1f(lodLoc, 2.0);
+    glUniform1f(sliceLoc, 0.5);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(19, 25, 21, 16), 1.0);
+}
+
+// Test that glGenerateMipmap works with GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT.  Testing 3D textures
+TEST_P(SRGBTextureTestES3, SRGBOverrideInGenerateMipmap3D)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_format_sRGB_override"));
+
+    const std::array<GLColor, 20> kInput = {
+        GLColor(48, 64, 80, 96),   GLColor::transparentBlack,   GLColor::transparentBlack,
+        GLColor::transparentBlack, GLColor(124, 156, 98, 17),   GLColor::transparentBlack,
+        GLColor::transparentBlack, GLColor::transparentBlack,   GLColor::transparentBlack,
+        GLColor(240, 32, 198, 88), GLColor::transparentBlack,   GLColor::transparentBlack,
+        GLColor::transparentBlack, GLColor::transparentBlack,   GLColor(12, 24, 36, 48),
+        GLColor::transparentBlack, GLColor::transparentBlack,   GLColor::transparentBlack,
+        GLColor::transparentBlack, GLColor(180, 200, 220, 240),
+    };
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_3D, tex);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 2, 2, 5, 0, GL_RGBA, GL_UNSIGNED_BYTE, kInput.data());
+    ASSERT_GL_NO_ERROR();
+
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT, GL_SRGB);
+
+    glGenerateMipmap(GL_TEXTURE_3D);
+
+    ANGLE_GL_PROGRAM(program, essl3_shaders::vs::Texture3DLod(), essl3_shaders::fs::Texture3DLod());
+    glUseProgram(program);
+    const GLint lodLoc   = glGetUniformLocation(program, essl3_shaders::LodUniform());
+    const GLint sliceLoc = glGetUniformLocation(program, essl3_shaders::SliceUniform());
+
+    glUniform1f(lodLoc, 1.0);
+    glUniform1f(sliceLoc, 0.5 / 2.0);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(10, 17, 7, 9), 1.0);
+    glUniform1f(sliceLoc, 1.5 / 2.0);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(8, 10, 12, 24), 1.0);
+
+    glUniform1f(lodLoc, 2.0);
+    glUniform1f(sliceLoc, 0.5);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, GLColor(9, 13, 10, 16), 1.0);
 }
 
 // Test interaction between SRGB decode and texelFetch
@@ -350,6 +457,93 @@ void main() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
     drawQuad(mProgram, "position", 0.5f);
     EXPECT_PIXEL_COLOR_NEAR(0, 0, srgbColor, 1.0);
+
+    ANGLE_GL_PROGRAM(texelFetchProgram, essl3_shaders::vs::Passthrough(), kTexelFetchFS);
+    glUseProgram(texelFetchProgram);
+    GLint texLocation = glGetUniformLocation(texelFetchProgram, "tex");
+    ASSERT_GE(texLocation, 0);
+    glUniform1i(texLocation, 0);
+
+    drawQuad(texelFetchProgram, "a_position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, decodedToLinearColor, 1.0);
+}
+
+// Test interaction between SRGB decode and texelFetch.  If texelFetch is statically used with a
+// sampler, SRGB SKIP_DECODE should be ignored in texture calls as well.
+TEST_P(SRGBTextureTestES3, SRGBDecodeTexelFetchAndTexture)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    constexpr GLColor srgbColor(64, 127, 191, 255);
+    constexpr GLColor decodedToLinearColor(13, 54, 133, 255);
+
+    constexpr char kTexelFetchFS[] = R"(#version 300 es
+precision highp float;
+precision highp int;
+
+uniform highp sampler2D tex;
+
+in vec4 v_position;
+out vec4 my_FragColor;
+
+void main() {
+    ivec2 sampleCoords = ivec2(v_position.xy * 0.5 + 0.5);
+    my_FragColor = texelFetch(tex, sampleCoords, 0) * 0. +
+                   texture(tex, vec2(0));
+}
+)";
+
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    ASSERT_GL_NO_ERROR();
+
+    ANGLE_GL_PROGRAM(texelFetchProgram, essl3_shaders::vs::Passthrough(), kTexelFetchFS);
+    glUseProgram(texelFetchProgram);
+    GLint texLocation = glGetUniformLocation(texelFetchProgram, "tex");
+    ASSERT_GE(texLocation, 0);
+    glUniform1i(texLocation, 0);
+
+    drawQuad(texelFetchProgram, "a_position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, decodedToLinearColor, 1.0);
+}
+
+// Test interaction between SRGB decode and texelFetch.  If texelFetch is statically used with a
+// sampler, SRGB SKIP_DECODE should be ignored in texture calls as well.
+TEST_P(SRGBTextureTestES3, SRGBDecodeTexelFetchInDeadCodeAndTexture)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    constexpr GLColor srgbColor(64, 127, 191, 255);
+    constexpr GLColor decodedToLinearColor(13, 54, 133, 255);
+
+    constexpr char kTexelFetchFS[] = R"(#version 300 es
+precision highp float;
+precision highp int;
+
+uniform highp sampler2D tex;
+
+in vec4 v_position;
+out vec4 my_FragColor;
+
+void dead_code()
+{
+    texelFetch(tex, ivec2(0), 0);
+}
+
+void main() {
+    my_FragColor = texture(tex, vec2(0));
+}
+)";
+
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    ASSERT_GL_NO_ERROR();
 
     ANGLE_GL_PROGRAM(texelFetchProgram, essl3_shaders::vs::Passthrough(), kTexelFetchFS);
     glUseProgram(texelFetchProgram);
@@ -462,8 +656,11 @@ TEST_P(SRGBTextureTestES3, SRGBDecodeTexelFetchWithSamplerInStruct)
 {
     ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
 
-    constexpr GLColor srgbColor(64, 127, 191, 255);
-    constexpr GLColor decodedToLinearColor(13, 54, 133, 255);
+    constexpr GLColor srgbColor1(64, 127, 191, 255);
+    constexpr GLColor decodedToLinearColor1(13, 54, 133, 255);
+
+    constexpr GLColor srgbColor2(32, 96, 160, 0);
+    constexpr GLColor decodedToLinearColor2(4, 30, 90, 0);
 
     constexpr char kTexelFetchFS[] = R"(#version 300 es
 precision highp float;
@@ -473,6 +670,7 @@ struct S
 {
     int data;
     highp sampler2D tex;
+    highp sampler2D tex2;
 };
 
 uniform S s;
@@ -482,7 +680,403 @@ out vec4 my_FragColor;
 
 void main() {
     ivec2 sampleCoords = ivec2(v_position.xy * 0.5 + 0.5);
-    my_FragColor = texelFetch(s.tex, sampleCoords, 0);
+    my_FragColor = texelFetch(s.tex, sampleCoords, 0) + texelFetch(s.tex2, sampleCoords, 0);
+}
+)";
+
+    ANGLE_GL_PROGRAM(texelFetchProgram, essl3_shaders::vs::Passthrough(), kTexelFetchFS);
+    glUseProgram(texelFetchProgram);
+
+    GLTexture tex1;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex1);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor1.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    glUniform1i(glGetUniformLocation(texelFetchProgram, "s.tex"), 0);
+    ASSERT_GL_NO_ERROR();
+
+    GLTexture tex2;
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex2);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor2.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    glUniform1i(glGetUniformLocation(texelFetchProgram, "s.tex2"), 1);
+    ASSERT_GL_NO_ERROR();
+
+    constexpr GLColor kExpect(decodedToLinearColor1.R + decodedToLinearColor2.R,
+                              decodedToLinearColor1.G + decodedToLinearColor2.G,
+                              decodedToLinearColor1.B + decodedToLinearColor2.B, 255);
+    drawQuad(texelFetchProgram, "a_position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kExpect, 2.0);
+}
+
+// Test interaction between SRGB decode and texelFetch where the sampler is part of a struct and
+// passed to functions.
+TEST_P(SRGBTextureTestES3, SRGBDecodeTexelFetchWithSamplerInStructPassedToFunctions)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    constexpr GLColor srgbColor1(64, 127, 191, 255);
+    constexpr GLColor decodedToLinearColor1(13, 54, 133, 255);
+
+    constexpr GLColor srgbColor2(32, 96, 160, 0);
+    constexpr GLColor decodedToLinearColor2(4, 30, 90, 0);
+
+    constexpr char kTexelFetchFS[] = R"(#version 300 es
+precision highp float;
+precision highp int;
+
+struct S1
+{
+    int unused;
+    highp sampler2D tex;
+    float unused2;
+};
+
+struct S2
+{
+    int unused;
+    S1 s;
+};
+
+struct S3
+{
+    int unused;
+    uint unused3;
+    S2 s;
+    float unused2;
+};
+
+struct S4
+{
+    S3 s;
+};
+
+uniform S4 s;
+uniform S3 s2;
+
+out vec4 my_FragColor;
+
+void k(int, int, highp sampler2D t);
+void g(int, int, int, int, S1 s1);
+void f(int, S3 s3, S1 s1, float)
+{
+    g(0, 0, 0, 0, s3.s.s);
+    g(0, 0, 0, 0, s1);
+}
+
+vec4 h(highp sampler2D t, int)
+{
+    return texelFetch(t, ivec2(0), 0);
+}
+
+void g(int, int, int, int, S1 s1)
+{
+    // Call h first, then k which forwards to h.  If topological sorting is needed, k should be
+    // visited before h.
+    h(s1.tex, 0);
+    k(0, 0, s1.tex);
+}
+
+void k(int, int, highp sampler2D t)
+{
+    h(t, 0);
+}
+
+void main() {
+    // Both textures are statically used with texelFetch through the call to f(), so sRGB
+    // SKIP_DECODE should be ignored when sampling via texture().
+    f(0, s.s, s2.s.s, 1.);
+    my_FragColor = texture(s.s.s.s.tex, vec2(0)) + texture(s2.s.s.tex, vec2(0));
+}
+)";
+
+    GLTexture tex;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor1.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    ASSERT_GL_NO_ERROR();
+
+    GLTexture tex2;
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex2);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor2.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    ASSERT_GL_NO_ERROR();
+
+    ANGLE_GL_PROGRAM(texelFetchProgram, essl3_shaders::vs::Passthrough(), kTexelFetchFS);
+    glUseProgram(texelFetchProgram);
+    const GLint texLocation = glGetUniformLocation(texelFetchProgram, "s.s.s.s.tex");
+    ASSERT_GE(texLocation, 0);
+    glUniform1i(texLocation, 0);
+    const GLint tex2Location = glGetUniformLocation(texelFetchProgram, "s2.s.s.tex");
+    ASSERT_GE(tex2Location, 0);
+    glUniform1i(tex2Location, 1);
+
+    constexpr GLColor kExpect(decodedToLinearColor1.R + decodedToLinearColor2.R,
+                              decodedToLinearColor1.G + decodedToLinearColor2.G,
+                              decodedToLinearColor1.B + decodedToLinearColor2.B, 255);
+    drawQuad(texelFetchProgram, "a_position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kExpect, 2.0);
+}
+
+// Test interaction between SRGB decode and texelFetch where there are functions that pass around
+// sampelrs, but they are never called.
+TEST_P(SRGBTextureTestES3, SRGBDecodeTexelFetchWithSamplersPassedInDeadFunctions)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    constexpr GLColor srgbColor1(64, 127, 191, 255);
+    constexpr GLColor srgbColor2(32, 96, 160, 0);
+
+    constexpr char kTexelFetchFS[] = R"(#version 300 es
+precision highp float;
+precision highp int;
+
+struct S1
+{
+    int unused;
+    highp sampler2D tex;
+    float unused2;
+};
+
+struct S2
+{
+    int unused;
+    S1 s;
+};
+
+struct S3
+{
+    int unused;
+    uint unused3;
+    S2 s;
+    float unused2;
+};
+
+struct S4
+{
+    S3 s;
+};
+
+uniform S4 s;
+uniform S3 s2;
+
+out vec4 my_FragColor;
+
+void k(int, int, highp sampler2D t);
+void g(int, int, int, int, S1 s1);
+void f(int, S3 s3, S1 s1, float)
+{
+    g(0, 0, 0, 0, s3.s.s);
+    g(0, 0, 0, 0, s1);
+}
+
+vec4 h(highp sampler2D t, int)
+{
+    return texelFetch(t, ivec2(0), 0);
+}
+
+void g(int, int, int, int, S1 s1)
+{
+    // Call h first, then k which forwards to h.  If topological sorting is needed, k should be
+    // visited before h.
+    h(s1.tex, 0);
+    k(0, 0, s1.tex);
+}
+
+void k(int, int, highp sampler2D t)
+{
+    h(t, 0);
+}
+
+void main() {
+    // Neither texture is statically used with texelFetch as none of the functions above are called.
+    my_FragColor = texture(s.s.s.s.tex, vec2(0)) + texture(s2.s.s.tex, vec2(0));
+}
+)";
+
+    GLTexture tex;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor1.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    ASSERT_GL_NO_ERROR();
+
+    GLTexture tex2;
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex2);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor2.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    ASSERT_GL_NO_ERROR();
+
+    ANGLE_GL_PROGRAM(texelFetchProgram, essl3_shaders::vs::Passthrough(), kTexelFetchFS);
+    glUseProgram(texelFetchProgram);
+    const GLint texLocation = glGetUniformLocation(texelFetchProgram, "s.s.s.s.tex");
+    ASSERT_GE(texLocation, 0);
+    glUniform1i(texLocation, 0);
+    const GLint tex2Location = glGetUniformLocation(texelFetchProgram, "s2.s.s.tex");
+    ASSERT_GE(tex2Location, 0);
+    glUniform1i(tex2Location, 1);
+
+    constexpr GLColor kExpect(srgbColor1.R + srgbColor2.R, srgbColor1.G + srgbColor2.G,
+                              // B and A channels saturate to 255
+                              255, 255);
+    drawQuad(texelFetchProgram, "a_position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kExpect, 2.0);
+}
+
+// Test interaction between SRGB decode and texelFetch where textures are passed to functions as RHS
+// of comma, or ignored as LHS of comma.
+TEST_P(SRGBTextureTestES3, SRGBDecodeTexelFetchVsComma)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    constexpr GLColor srgbColor1(64, 127, 191, 255);
+    constexpr GLColor decodedToLinearColor1(13, 54, 133, 255);
+
+    constexpr GLColor srgbColor2(32, 96, 160, 0);
+
+    constexpr char kTexelFetchFS[] = R"(#version 300 es
+precision highp float;
+precision highp int;
+
+struct S1
+{
+    int unused;
+    highp sampler2D tex;
+    float unused2;
+};
+
+struct S2
+{
+    int unused;
+    S1 s;
+};
+
+struct S3
+{
+    int unused;
+    uint unused3;
+    S2 s;
+    float unused2;
+};
+
+struct S4
+{
+    S3 s;
+};
+
+uniform S4 s;
+uniform S3 s2;
+
+out vec4 my_FragColor;
+
+vec4 f(int, highp sampler2D t, int)
+{
+    return texelFetch((0, 0, s2.s.s.tex, t), ivec2(0), 0);
+}
+
+void main() {
+    // s's texture is statically used with texelFetch via the call to f, but s2's isn't.
+    f(0, (0, s2.s.s.tex, 0, s.s.s.s.tex), 0);
+    my_FragColor = texture(s.s.s.s.tex, vec2(0)) + texture(s2.s.s.tex, vec2(0));
+}
+)";
+
+    GLTexture tex;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor1.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    ASSERT_GL_NO_ERROR();
+
+    GLTexture tex2;
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex2);
+    glTexImage2D(GL_TEXTURE_2D, 0, getSRGBA8TextureInternalFormat(), 1, 1, 0,
+                 getSRGBA8TextureFormat(), GL_UNSIGNED_BYTE, srgbColor2.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    ASSERT_GL_NO_ERROR();
+
+    ANGLE_GL_PROGRAM(texelFetchProgram, essl3_shaders::vs::Passthrough(), kTexelFetchFS);
+    glUseProgram(texelFetchProgram);
+    const GLint texLocation = glGetUniformLocation(texelFetchProgram, "s.s.s.s.tex");
+    ASSERT_GE(texLocation, 0);
+    glUniform1i(texLocation, 0);
+    const GLint tex2Location = glGetUniformLocation(texelFetchProgram, "s2.s.s.tex");
+    ASSERT_GE(tex2Location, 0);
+    glUniform1i(tex2Location, 1);
+
+    constexpr GLColor kExpect(decodedToLinearColor1.R + srgbColor2.R,
+                              decodedToLinearColor1.G + srgbColor2.G,
+                              // B and A channels saturate to 255
+                              255, 255);
+    drawQuad(texelFetchProgram, "a_position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kExpect, 2.0);
+}
+
+// Test interaction between SRGB decode and texelFetch where texture arrays are passed to functions.
+TEST_P(SRGBTextureTestES3, SRGBDecodeTexelFetchWithSamplerArraysInStruct)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    constexpr GLColor srgbColor(64, 127, 191, 255);
+    constexpr GLColor decodedToLinearColor(13, 54, 133, 255);
+
+    constexpr char kTexelFetchFS[] = R"(#version 300 es
+precision highp float;
+precision highp int;
+
+struct S1
+{
+    int unused;
+    highp sampler2D tex[2];
+    float unused2;
+};
+
+struct S2
+{
+    int unused;
+    S1 s[3];
+};
+
+uniform S2 s[4];
+
+out vec4 my_FragColor;
+
+vec4 h(int, int, highp sampler2D texture[2])
+{
+    return texelFetch(texture[1], ivec2(0), 0);
+}
+
+vec4 g(S1 s1[3], int, int)
+{
+    return h(0, 0, s1[2].tex);
+}
+
+vec4 f(int, S2 s2[4], int)
+{
+    return g(s2[3].s, 0, 0);
+}
+
+void main() {
+    // s[3].s[2].tex[1] is statically used with texelFetch.  The rest aren't, but that's not
+    // tested.  ANGLE, mesa, and multiple other vendors all track texelFetch use for the whole array
+    // instead of per individual elements, so they would have failed this test.
+    //
+    // The SRGBDecodeTexelFetchArrayInconsistent test reproduces the bug, so it's unnecessary to
+    // repeat that here.
+    f(0, s, 0);
+    my_FragColor = texture(s[3].s[2].tex[1], vec2(0));
 }
 )";
 
@@ -495,7 +1089,7 @@ void main() {
 
     ANGLE_GL_PROGRAM(texelFetchProgram, essl3_shaders::vs::Passthrough(), kTexelFetchFS);
     glUseProgram(texelFetchProgram);
-    GLint texLocation = glGetUniformLocation(texelFetchProgram, "s.tex");
+    const GLint texLocation = glGetUniformLocation(texelFetchProgram, "s[3].s[2].tex[1]");
     ASSERT_GE(texLocation, 0);
     glUniform1i(texLocation, 0);
 
@@ -683,6 +1277,37 @@ TEST_P(SRGBTextureTestES3, ImmutableTextureSRGBOverrideSample)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT, GL_NONE);
     drawQuad(mProgram, "position", 0.5f);
     EXPECT_PIXEL_COLOR_NEAR(0, 0, kLinearColor, 1.0);
+}
+
+// Test that sRGB override is ignored for formats that should ignore sRGB, but that might fall back
+// to ones that support it.  sRGB override should still be ignored.
+TEST_P(SRGBTextureTestES3, SRGBOverrideIgnored)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_format_sRGB_override"));
+
+    GLTexture tex;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    const uint16_t kLinear = 0x730F;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA4, 1, 1, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, &kLinear);
+    ASSERT_GL_NO_ERROR();
+
+    glUseProgram(mProgram);
+    glUniform1i(mTextureLocation, 0);
+    glDisable(GL_DEPTH_TEST);
+
+    const GLColor kExpect(119, 51, 0, 255);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT, GL_NONE);
+    drawQuad(mProgram, "position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kExpect, 1.0);
+
+    // Override must be ignored because the format is RGBA4.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT, GL_SRGB);
+    drawQuad(mProgram, "position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kExpect, 1.0);
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT, GL_NONE);
+    drawQuad(mProgram, "position", 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kExpect, 1.0);
 }
 
 // Test that all supported formats can be overridden
@@ -981,26 +1606,24 @@ TEST_P(SRGBTextureTestES3, SRGBFormatCombinationValidation)
     GLubyte srgbColor3D[] = {190, 128, 238, 255, 230, 159, 191, 255};
 
     GLuint program3D = 0;
-    const char *vs3D =
-        "#version 300 es\n"
-        "out vec3 texcoord;\n"
-        "in vec4 position;\n"
-        "void main()\n"
-        "{\n"
-        "    gl_Position = vec4(position.xy, 0.0, 1.0);\n"
-        "    texcoord = (position.xyz * 0.5) + 0.5;\n"
-        "}\n";
-    const char *fs3D =
-        "#version 300 es\n"
-        "precision highp float;\n"
-        "uniform highp sampler3D tex3D;\n"
-        "in vec3 texcoord;\n"
-        "out vec4 fragColor;\n"
-        "void main()\n"
-        "{\n"
-        "    fragColor = texture(tex3D, vec3(texcoord.x, texcoord.z, texcoord.y));\n"
-        "}\n";
-    program3D = CompileProgram(vs3D, fs3D);
+    constexpr char kVS[] = R"(#version 300 es
+out vec3 texcoord;
+in vec4 position;
+void main()
+{
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+    texcoord = (position.xyz * 0.5) + 0.5;
+})";
+    constexpr char kFS[] = R"(#version 300 es
+precision highp float;
+uniform highp sampler3D tex3D;
+in vec3 texcoord;
+out vec4 fragColor;
+void main()
+{
+    fragColor = texture(tex3D, vec3(texcoord.x, texcoord.z, texcoord.y));
+})";
+    program3D            = CompileProgram(kVS, kFS);
     glUseProgram(program3D);
     GLint texLocation3D = glGetUniformLocation(program3D, "tex3D");
     ASSERT_NE(-1, texLocation3D);
@@ -1057,7 +1680,7 @@ TEST_P(SRGBTextureTestES3, SRGBFormatCombinationValidation)
 // Test that mipmaps are generated correctly for sRGB textures
 TEST_P(SRGBTextureTestES3, GenerateMipmaps)
 {
-    ANGLE_SKIP_TEST_IF(IsOpenGL() && ((IsIntel() && IsMac()) || IsAMD()));
+    ANGLE_SKIP_TEST_IF(IsOpenGL() && IsAMD());
 
     auto createAndReadBackTexture = [this](GLenum internalFormat, const GLColor &color) {
         constexpr GLsizei width  = 128;
@@ -1132,6 +1755,124 @@ TEST_P(SRGBTextureTestES3, GenerateMipmapsSolid)
     ASSERT_GL_NO_ERROR();
 
     EXPECT_PIXEL_COLOR_NEAR(0, 0, color, 1);
+}
+
+// Test that deleting an sRGB texture with GL_SKIP_DECODE_EXT immediately after
+// glGenerateMipmap, which itself follows an open render pass, does not crash.
+TEST_P(SRGBTextureTestES3, GenerateMipmapWithDrawDeferredFlushThenDelete)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    constexpr GLsizei kTexSize   = 64;
+    constexpr GLsizei kMipLevels = 7;
+    std::vector<GLColor> level0Data(kTexSize * kTexSize, GLColor::red);
+
+    GLTexture mipTex;
+    glBindTexture(GL_TEXTURE_2D, mipTex);
+    glTexStorage2D(GL_TEXTURE_2D, kMipLevels, GL_SRGB8_ALPHA8, kTexSize, kTexSize);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kTexSize, kTexSize, GL_RGBA, GL_UNSIGNED_BYTE,
+                    level0Data.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    // Automatically define the rest of the mips.
+    glGenerateMipmap(GL_TEXTURE_2D);
+    ASSERT_GL_NO_ERROR();
+
+    GLTexture fboTex;
+    glBindTexture(GL_TEXTURE_2D, fboTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTex, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    // Open a render pass before mipmap generation.  Add a sync object after the draw call
+    // to be waited on later.
+    ANGLE_GL_PROGRAM(greenProgram, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    glViewport(0, 0, 16, 16);
+
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    drawQuad(greenProgram, essl1_shaders::PositionAttrib(), 0.5f);
+    GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+
+    // Trigger mipmap generation, which on some backends uses draw calls due to GL_SKIP_DECODE_EXT.
+    glBindTexture(GL_TEXTURE_2D, mipTex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+
+    // Wait for the render pass before the mipmap generation to finish.
+    glClientWaitSync(sync, 0, 1'000'000'000);
+
+    // Delete mipTex while mipmap generation is in progress.
+    mipTex.reset();
+
+    // Verify the first render pass worked correctly
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
+    glDeleteSync(sync);
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test that deleting a 2D array sRGB texture with GL_SKIP_DECODE_EXT immediately after
+// glGenerateMipmap with many layers does not crash.
+TEST_P(SRGBTextureTestES3, GenerateMipmapWithDrawManyArrayLayersThenDelete)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_texture_sRGB_decode"));
+
+    constexpr GLsizei kTexSize     = 8;
+    constexpr GLsizei kMipLevels   = 4;
+    constexpr GLsizei kArrayLayers = 192;
+    GLint maxArrayLayers           = 0;
+    glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &maxArrayLayers);
+    ANGLE_SKIP_TEST_IF(maxArrayLayers < kArrayLayers);
+
+    std::vector<GLColor> level0Data(kTexSize * kTexSize * kArrayLayers, GLColor::blue);
+
+    GLTexture mipTex;
+    glBindTexture(GL_TEXTURE_2D_ARRAY, mipTex);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, kMipLevels, GL_SRGB8_ALPHA8, kTexSize, kTexSize,
+                   kArrayLayers);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, kTexSize, kTexSize, kArrayLayers, GL_RGBA,
+                    GL_UNSIGNED_BYTE, level0Data.data());
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SRGB_DECODE_EXT, GL_SKIP_DECODE_EXT);
+    // Automatically define the rest of the mips.
+    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+    ASSERT_GL_NO_ERROR();
+
+    GLTexture fboTex;
+    glBindTexture(GL_TEXTURE_2D, fboTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+    GLFramebuffer fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTex, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    // Open a render pass before mipmap generation.  Add a sync object after the draw call
+    // to be waited on later.
+    ANGLE_GL_PROGRAM(greenProgram, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    glViewport(0, 0, 16, 16);
+
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    drawQuad(greenProgram, essl1_shaders::PositionAttrib(), 0.5f);
+    GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+
+    // Generating 3 mip levels across 192 layers opens 576 render passes, exceeding
+    // kMaxRenderPassCountPerCommandBuffer (128) and submitting mid-call.
+    glBindTexture(GL_TEXTURE_2D_ARRAY, mipTex);
+    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+
+    // Wait for the render pass before the mipmap generation to finish.
+    glClientWaitSync(sync, 0, 1'000'000'000);
+
+    // Delete mipTex while mipmap generation is in progress.
+    mipTex.reset();
+
+    // Verify the first render pass worked correctly
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
+    glDeleteSync(sync);
+    ASSERT_GL_NO_ERROR();
 }
 
 // SRGB override sample an immutable texture then dispatch

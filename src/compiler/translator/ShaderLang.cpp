@@ -4,10 +4,6 @@
 // found in the LICENSE file.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_libc_calls
-#endif
-
 //
 // Implement the top-level of interface to the compiler,
 // as defined in ShaderLang.h
@@ -36,7 +32,6 @@ namespace sh
 
 namespace
 {
-
 bool isInitialized = false;
 
 //
@@ -145,6 +140,9 @@ GLenum GetTessellationShaderTypeEnum(sh::TLayoutTessEvaluationType type)
 
 }  // anonymous namespace
 
+const char kUserVariableNamePrefix = 'u';
+const char kUserBlockNamePrefix    = 'b';
+
 //
 // Driver must call this first, once, before doing any other compiler operations.
 // Subsequent calls to this function are no-op.
@@ -183,7 +181,7 @@ bool Finalize()
 void InitBuiltInResources(ShBuiltInResources *resources)
 {
     // Make comparable.
-    memset(resources, 0, sizeof(*resources));
+    ANGLE_UNSAFE_TODO(memset(resources, 0, sizeof(*resources)));
 
     // Constants.
     resources->MaxVertexAttribs                    = 8;
@@ -232,7 +230,6 @@ void InitBuiltInResources(ShBuiltInResources *resources)
     resources->ANGLE_multi_draw                               = 0;
     resources->ANGLE_base_vertex_base_instance                = 0;
     resources->ANGLE_base_vertex_base_instance_shader_builtin = 0;
-    resources->WEBGL_video_texture                            = 0;
     resources->APPLE_clip_distance                            = 0;
     resources->OES_texture_cube_map_array                     = 0;
     resources->EXT_texture_cube_map_array                     = 0;
@@ -273,11 +270,15 @@ void InitBuiltInResources(ShBuiltInResources *resources)
     // Disable name hashing by default.
     resources->HashFunction = nullptr;
 
-    resources->UserVariableNamePrefix = kUserDefinedNamePrefix;
-
     resources->MaxExpressionComplexity = 256;
     resources->MaxStatementDepth       = 256;
-    resources->MaxCallStackDepth       = 256;
+    // Mesa ACO stores an instruction's definition span byte offset in a 16-bit integer,
+    // wrapping to zero when a phi instruction reaches 8,191 incoming predecessors.
+    // Use 4,096 (half of 8,192) as a conservative limit to leave headroom for fallthrough
+    // edges and downstream lowering (such as inlining or loop unrolling) that can add
+    // predecessors.
+    resources->MaxControlFlowMergeBranches = 4096u;
+    resources->MaxCallStackDepth           = 256;
     // Note: SPIR-V and MSL don't allow more than 255 parameters to a function.
     resources->MaxFunctionParameters = 255;
 
@@ -516,7 +517,7 @@ const std::map<std::string, std::string> *GetNameHashingMap(const ShHandle handl
 {
     TCompiler *compiler = GetCompilerFromHandle(handle);
     ASSERT(compiler);
-    return &(compiler->getNameMap());
+    return &(compiler->getNameMap().getInternalMap());
 }
 
 const std::vector<ShaderVariable> *GetUniforms(const ShHandle handle)
@@ -647,16 +648,6 @@ const std::vector<ShPixelLocalStorageLayout> *GetPixelLocalStorageLayouts(const 
     return &compiler->getPixelLocalStorageLayouts();
 }
 
-uint32_t GetShaderSpecConstUsageBits(const ShHandle handle)
-{
-    TCompiler *compiler = GetCompilerFromHandle(handle);
-    if (compiler == nullptr)
-    {
-        return 0;
-    }
-    return compiler->getSpecConstUsageBits().bits();
-}
-
 bool CheckVariablesWithinPackingLimits(int maxVectors, const std::vector<ShaderVariable> &variables)
 {
     return CheckVariablesInPackingLimits(maxVectors, variables);
@@ -775,6 +766,26 @@ uint8_t GetCullDistanceArraySize(const ShHandle handle)
     ASSERT(compiler);
 
     return compiler->getCullDistanceArraySize();
+}
+
+uint8_t GetInputClipDistanceArraySize(const ShHandle handle)
+{
+    ASSERT(handle);
+    TShHandleBase *base = static_cast<TShHandleBase *>(handle);
+    TCompiler *compiler = base->getAsCompiler();
+    ASSERT(compiler);
+
+    return compiler->getInputClipDistanceArraySize();
+}
+
+uint8_t GetInputCullDistanceArraySize(const ShHandle handle)
+{
+    ASSERT(handle);
+    TShHandleBase *base = static_cast<TShHandleBase *>(handle);
+    TCompiler *compiler = base->getAsCompiler();
+    ASSERT(compiler);
+
+    return compiler->getInputCullDistanceArraySize();
 }
 
 uint32_t GetMetadataFlags(const ShHandle handle)
@@ -910,11 +921,6 @@ uint32_t GetAdvancedBlendEquations(const ShHandle handle)
     return compiler->getAdvancedBlendEquations().bits();
 }
 
-// Can't prefix with just _ because then we might introduce a double underscore, which is not safe
-// in GLSL (ESSL 3.00.6 section 3.8: All identifiers containing a double underscore are reserved for
-// use by the underlying implementation). u is short for user-defined.
-const char kUserDefinedNamePrefix = 'u';
-
 const char *BlockLayoutTypeToString(BlockLayoutType type)
 {
     switch (type)
@@ -971,30 +977,30 @@ const char *InterpolationTypeToString(InterpolationType type)
 
 ShCompileOptions::ShCompileOptions()
 {
-    memset(this, 0, sizeof(*this));
+    ANGLE_UNSAFE_TODO(memset(this, 0, sizeof(*this)));
 }
 
 ShCompileOptions::ShCompileOptions(const ShCompileOptions &other)
 {
-    memcpy(this, &other, sizeof(*this));
+    ANGLE_UNSAFE_TODO(memcpy(this, &other, sizeof(*this)));
 }
 ShCompileOptions &ShCompileOptions::operator=(const ShCompileOptions &other)
 {
-    memcpy(this, &other, sizeof(*this));
+    ANGLE_UNSAFE_TODO(memcpy(this, &other, sizeof(*this)));
     return *this;
 }
 
 ShBuiltInResources::ShBuiltInResources()
 {
-    memset(this, 0, sizeof(*this));
+    ANGLE_UNSAFE_TODO(memset(this, 0, sizeof(*this)));
 }
 
 ShBuiltInResources::ShBuiltInResources(const ShBuiltInResources &other)
 {
-    memcpy(this, &other, sizeof(*this));
+    ANGLE_UNSAFE_TODO(memcpy(this, &other, sizeof(*this)));
 }
 ShBuiltInResources &ShBuiltInResources::operator=(const ShBuiltInResources &other)
 {
-    memcpy(this, &other, sizeof(*this));
+    ANGLE_UNSAFE_TODO(memcpy(this, &other, sizeof(*this)));
     return *this;
 }

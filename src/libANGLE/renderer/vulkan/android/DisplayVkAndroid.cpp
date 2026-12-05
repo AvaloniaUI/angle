@@ -7,18 +7,17 @@
 //    Implements the class methods for DisplayVkAndroid.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/vulkan/android/DisplayVkAndroid.h"
 
 #include <android/log.h>
 #include <android/native_window.h>
 #include <vulkan/vulkan.h>
+#include <cinttypes>
 
+#include "common/android_util.h"
 #include "common/angle_version_info.h"
-#include "common/system_utils.h"
+#include "common/string_utils.h"
+#include "common/unsafe_buffers.h"
 #include "libANGLE/renderer/driver_utils.h"
 #include "libANGLE/renderer/vulkan/android/HardwareBufferImageSiblingVkAndroid.h"
 #include "libANGLE/renderer/vulkan/android/WindowSurfaceVkAndroid.h"
@@ -27,6 +26,75 @@
 
 namespace rx
 {
+
+namespace
+{
+void CheckAndroidBlobcacheLimits()
+{
+    // Check whether the correct blobcache mode and limits are set
+
+    // https://android.googlesource.com/platform/frameworks/native/+/android16-release/opengl/libs/EGL/egl_cache.cpp#237
+    const AndroidBlobCacheProperties blobCacheProperties = GetAndroidBlobCacheProperties();
+    if (!blobCacheProperties.isMultifileEnabled())
+    {
+        __android_log_print(ANDROID_LOG_INFO, "ANGLE",
+                            "GL performance: HIGH: EGL blobcache multifile is not enabled.");
+
+        // None of the other checks matter if not enabled
+        return;
+    }
+
+    // Check the Android version to determine recommended size
+    std::string androidVersionReleaseStr;
+    int64_t androidVersionRelease = 0;
+
+    // Starting with Android 17, we've bumped up recommended to 128 MB
+    int64_t recommendedBlobcacheSize = 128 * 1024 * 1024;
+    if (angle::android::GetSystemProperty("ro.build.version.release", &androidVersionReleaseStr) &&
+        angle::StringToInt64(androidVersionReleaseStr, &androidVersionRelease) &&
+        androidVersionRelease < 17)
+    {
+        recommendedBlobcacheSize = 32 * 1024 * 1024;
+    }
+
+    // Then check the read-only property
+    // https://android.googlesource.com/platform/frameworks/native/+/android16-release/opengl/libs/EGL/egl_cache.cpp#254
+    if (blobCacheProperties.multifileLimit)
+    {
+        // The value is set, check against recommendation
+        const int64_t roBlobcacheMultifileLimit = *blobCacheProperties.multifileLimit;
+        if (roBlobcacheMultifileLimit < recommendedBlobcacheSize)
+        {
+            __android_log_print(ANDROID_LOG_INFO, "ANGLE",
+                                "GL performance: HIGH: EGL blobcache multifile size (%" PRId64
+                                ") is smaller than the recommended size (%" PRId64 ").",
+                                roBlobcacheMultifileLimit, recommendedBlobcacheSize);
+        }
+    }
+    else
+    {
+        // The value is not set at all
+        __android_log_print(
+            ANDROID_LOG_INFO, "ANGLE",
+            "GL performance: HIGH: EGL blobcache multifile size is not configured.");
+    }
+
+    // Check the debug limit, which overrides read-only
+    // https://android.googlesource.com/platform/frameworks/native/+/android16-release/opengl/libs/EGL/egl_cache.cpp#258
+    if (blobCacheProperties.debugMultifileLimit)
+    {
+        // The debug value is set, check it against recommendations too
+        const int64_t debugBlobcacheMultifileLimit = *blobCacheProperties.debugMultifileLimit;
+        if (debugBlobcacheMultifileLimit < recommendedBlobcacheSize)
+        {
+            __android_log_print(ANDROID_LOG_INFO, "ANGLE",
+                                "GL performance: HIGH: EGL blobcache multifile debug size (%" PRId64
+                                ") is smaller than the recommended size (%" PRId64 ").",
+                                debugBlobcacheMultifileLimit, recommendedBlobcacheSize);
+        }
+    }
+}
+}  // namespace
 
 DisplayVkAndroid::DisplayVkAndroid(const egl::DisplayState &state) : DisplayVk(state) {}
 
@@ -39,59 +107,8 @@ egl::Error DisplayVkAndroid::initialize(egl::Display *display)
     strstr << "Renderer (" << mRenderer->getRendererDescription() << ")";
     __android_log_print(ANDROID_LOG_INFO, "ANGLE", "%s", strstr.str().c_str());
 
-    // Ref:
-    // https://android.googlesource.com/platform/frameworks/native/+/android16-release/opengl/libs/EGL/egl_cache.cpp#237
-    bool roBlobcacheMultifileEnabled =
-        angle::GetEnvironmentVarOrAndroidProperty("", "ro.egl.blobcache.multifile") == "true";
-    bool debugBlobcacheMultifileEnabled =
-        angle::GetEnvironmentVarOrAndroidProperty("", "debug.egl.blobcache.multifile") == "true";
-    if (roBlobcacheMultifileEnabled || debugBlobcacheMultifileEnabled)
-    {
-        std::string androidVersionReleaseStr =
-            angle::GetEnvironmentVarOrAndroidProperty("", "ro.build.version.release");
-        size_t androidVersionRelease =
-            androidVersionReleaseStr.empty() ? 0 : std::stoul(androidVersionReleaseStr);
-        int recommendedBlobcacheSize = 128 * 1024 * 1024;
-        if (androidVersionRelease < 17)
-        {
-            recommendedBlobcacheSize = 32 * 1024 * 1024;
-        }
-        std::string roBlobcacheMultifileLimitStr =
-            angle::GetEnvironmentVarOrAndroidProperty("", "ro.egl.blobcache.multifile_limit");
-        int roBlobcacheMultifileLimit =
-            roBlobcacheMultifileLimitStr.empty() ? -1 : std::stoi(roBlobcacheMultifileLimitStr);
-        std::string debugBlobcacheMultifileLimitStr =
-            angle::GetEnvironmentVarOrAndroidProperty("", "debug.egl.blobcache.multifile_limit");
-        int debugBlobcacheMultifileLimit = debugBlobcacheMultifileLimitStr.empty()
-                                               ? -1
-                                               : std::stoi(debugBlobcacheMultifileLimitStr);
-        // Ref:
-        // https://android.googlesource.com/platform/frameworks/native/+/android16-release/opengl/libs/EGL/egl_cache.cpp#258
-        int blobcacheMultifileLimit = roBlobcacheMultifileLimit;
-        if (debugBlobcacheMultifileLimit >= 0)
-        {
-            blobcacheMultifileLimit = debugBlobcacheMultifileLimit;
-        }
-        if (blobcacheMultifileLimit == -1)
-        {
-            __android_log_print(
-                ANDROID_LOG_INFO, "ANGLE",
-                "GL performance: HIGH: EGL blobcache multifile size is not configured.");
-        }
-        else if (blobcacheMultifileLimit < recommendedBlobcacheSize)
-        {
-            __android_log_print(
-                ANDROID_LOG_INFO, "ANGLE",
-                "GL performance: HIGH: EGL blobcache multifile size (%d) is smaller "
-                "than the recommended size (%d).",
-                blobcacheMultifileLimit, recommendedBlobcacheSize);
-        }
-    }
-    else
-    {
-        __android_log_print(ANDROID_LOG_INFO, "ANGLE",
-                            "GL performance: HIGH: EGL blobcache multifile is not enabled.");
-    }
+    // Print some warnings if blobcache limits are inadequate
+    CheckAndroidBlobcacheLimits();
 
     return egl::NoError();
 }
@@ -124,7 +141,7 @@ egl::ConfigSet DisplayVkAndroid::generateConfigs()
 
     // Assume GL_RGB8 and GL_RGBA8 is always available.
     angle::FastVector<GLenum, 5> kColorFormats = {GL_RGBA8, GL_RGB8};
-    std::vector<GLenum> kDesiredColorFormats = {GL_RGB565, GL_RGB10_A2, GL_RGBA16F};
+    std::vector<GLenum> kDesiredColorFormats   = {GL_RGB565, GL_RGB10_A2, GL_RGBA16F};
     if (!getFeatures().supportsSurfacelessQueryExtension.enabled)
     {
         // Old path: Assume GL_RGB565 is available, as it is generally available on the devices
@@ -155,7 +172,8 @@ egl::ConfigSet DisplayVkAndroid::generateConfigs()
 
     std::vector<GLenum> depthStencilFormats(
         egl_vk::kConfigDepthStencilFormats,
-        egl_vk::kConfigDepthStencilFormats + ArraySize(egl_vk::kConfigDepthStencilFormats));
+        ANGLE_UNSAFE_TODO(egl_vk::kConfigDepthStencilFormats +
+                          ArraySize(egl_vk::kConfigDepthStencilFormats)));
 
     if (getCaps().stencil8)
     {
@@ -173,12 +191,14 @@ void DisplayVkAndroid::enableRecordableIfSupported(egl::Config *config)
 
     const bool isRGBA8888Config = (config->redSize == 8 && config->greenSize == 8 &&
                                    config->blueSize == 8 && config->alphaSize == 8);
-    const bool isRGB888Config   = (config->redSize == 8 && config->greenSize == 8 &&
-                                 config->blueSize == 8 && config->alphaSize == 0);
-    const bool isRGB10A2Config  = (config->redSize == 10 && config->greenSize == 10 &&
+    const bool isRGB888Config   = !getFeatures().disableRGB888RecordableBit.enabled &&
+                                  (config->redSize == 8 && config->greenSize == 8 &&
+                                   config->blueSize == 8 && config->alphaSize == 0);
+    const bool isRGB10A2Config = (config->redSize == 10 && config->greenSize == 10 &&
                                   config->blueSize == 10 && config->alphaSize == 2);
 
-    // enabled recordable only for RGBA8888, RGB888 and RGB10_A2 configs
+    // Enable recordable only for RGBA8888, RGB888, and RGB10_A2 configs, excluding RGB888 when
+    // disableRGB888RecordableBit is enabled.
     const EGLBoolean enableRecordableBit =
         (isRGBA8888Config || isRGB888Config || isRGB10A2Config) ? EGL_TRUE : EGL_FALSE;
 
@@ -205,7 +225,8 @@ egl::Error DisplayVkAndroid::validateImageClientBuffer(const gl::Context *contex
                 mRenderer, clientBuffer, attribs);
 
         default:
-            return DisplayVk::validateImageClientBuffer(context, target, clientBuffer, attribs);
+            return ThreadSafeDisplayVk::validateImageClientBuffer(context, target, clientBuffer,
+                                                                  attribs);
     }
 }
 

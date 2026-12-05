@@ -7,13 +7,10 @@
 //    Implements the class methods in MemoryTracking.h.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/vulkan/MemoryTracking.h"
 
 #include "common/debug.h"
+#include "common/span.h"
 #include "libANGLE/renderer/vulkan/vk_renderer.h"
 
 // Consts
@@ -155,37 +152,45 @@ void LogMemoryHeapStats(vk::Renderer *renderer, vk::MemoryLogSeverity severity)
         vk::AddToPNextChain(&memoryProperties, &memoryBudgetProperties);
     }
 
-    vkGetPhysicalDeviceMemoryProperties2(renderer->getPhysicalDevice(), &memoryProperties);
+    VK_CALL(vkGetPhysicalDeviceMemoryProperties2, renderer->getPhysicalDevice(), &memoryProperties);
+
+    const VkPhysicalDeviceMemoryProperties &properties = memoryProperties.memoryProperties;
+    const angle::Span<const VkMemoryHeap> memoryHeaps =
+        angle::Span(properties.memoryHeaps).first(properties.memoryHeapCount);
+    const angle::Span<const VkMemoryType> memoryTypes =
+        angle::Span(properties.memoryTypes).first(properties.memoryTypeCount);
 
     // Add memory heap information to the stream.
     outStream << "Memory heap info" << std::endl;
 
     outStream << std::endl << "* Available memory heaps:" << std::endl;
-    for (uint32_t i = 0; i < memoryProperties.memoryProperties.memoryHeapCount; i++)
+    for (uint32_t i = 0; i < memoryHeaps.size(); i++)
     {
-        outStream << std::dec << i
-                  << " | Heap size: " << memoryProperties.memoryProperties.memoryHeaps[i].size
-                  << " | Flags: 0x" << std::hex
-                  << memoryProperties.memoryProperties.memoryHeaps[i].flags << std::endl;
+        outStream << std::dec << i << " | Heap size: " << memoryHeaps[i].size << " | Flags: 0x"
+                  << std::hex << memoryHeaps[i].flags << std::endl;
     }
 
     if (renderer->getFeatures().supportsMemoryBudget.enabled)
     {
+        const angle::Span<const VkDeviceSize> heapBudgets =
+            angle::Span(memoryBudgetProperties.heapBudget).first(memoryHeaps.size());
+        const angle::Span<const VkDeviceSize> heapUsages =
+            angle::Span(memoryBudgetProperties.heapUsage).first(memoryHeaps.size());
+
         outStream << std::endl << "* Available memory budget and usage per heap:" << std::endl;
-        for (uint32_t i = 0; i < memoryProperties.memoryProperties.memoryHeapCount; i++)
+        for (uint32_t i = 0; i < memoryHeaps.size(); i++)
         {
-            outStream << std::dec << i << " | Heap budget: " << memoryBudgetProperties.heapBudget[i]
-                      << " | Heap usage: " << memoryBudgetProperties.heapUsage[i] << std::endl;
+            outStream << std::dec << i << " | Heap budget: " << heapBudgets[i]
+                      << " | Heap usage: " << heapUsages[i] << std::endl;
         }
     }
 
     outStream << std::endl << "* Available memory types:" << std::endl;
-    for (uint32_t i = 0; i < memoryProperties.memoryProperties.memoryTypeCount; i++)
+    for (uint32_t i = 0; i < memoryTypes.size(); i++)
     {
-        outStream << std::dec << i
-                  << " | Heap index: " << memoryProperties.memoryProperties.memoryTypes[i].heapIndex
-                  << " | Property flags: 0x" << std::hex
-                  << memoryProperties.memoryProperties.memoryTypes[i].propertyFlags << std::endl;
+        outStream << std::dec << i << " | Heap index: " << memoryTypes[i].heapIndex
+                  << " | Property flags: 0x" << std::hex << memoryTypes[i].propertyFlags
+                  << std::endl;
     }
 
     // Output the log stream based on the level of severity.

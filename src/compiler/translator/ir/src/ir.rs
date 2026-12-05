@@ -6,6 +6,7 @@
 
 use super::instruction;
 use super::reflection;
+use super::util;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
@@ -39,6 +40,42 @@ pub struct FunctionId {
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub struct TypeId {
     pub id: u32,
+}
+
+impl TypeId {
+    pub fn is_scalar(self) -> bool {
+        self.id <= TYPE_ID_YUV_CSC_STANDARD.id
+    }
+
+    pub fn is_vector(self) -> bool {
+        (TYPE_ID_VEC2.id..=TYPE_ID_BVEC4.id).contains(&self.id)
+    }
+
+    pub fn is_matrix(self) -> bool {
+        (TYPE_ID_MAT2.id..=TYPE_ID_MAT4.id).contains(&self.id)
+    }
+
+    pub fn get_vector_size(self) -> Option<u32> {
+        if self.is_vector() { Some((self.id - TYPE_ID_VEC2.id) % 3 + 2) } else { None }
+    }
+
+    // Given a matrix, vector or scalar type id, retrieves the scalar type of its components, or
+    // None for non-basic types (structs, arrays, images, pointers).
+    pub fn get_scalar_type(self) -> Option<TypeId> {
+        if self.is_scalar() {
+            Some(self)
+        } else if (TYPE_ID_VEC2.id..=TYPE_ID_VEC4.id).contains(&self.id) || self.is_matrix() {
+            Some(TYPE_ID_FLOAT)
+        } else if (TYPE_ID_IVEC2.id..=TYPE_ID_IVEC4.id).contains(&self.id) {
+            Some(TYPE_ID_INT)
+        } else if (TYPE_ID_UVEC2.id..=TYPE_ID_UVEC4.id).contains(&self.id) {
+            Some(TYPE_ID_UINT)
+        } else if (TYPE_ID_BVEC2.id..=TYPE_ID_BVEC4.id).contains(&self.id) {
+            Some(TYPE_ID_BOOL)
+        } else {
+            None
+        }
+    }
 }
 
 // Fixed enums for faster type lookup
@@ -75,7 +112,7 @@ pub const TYPE_ID_MAT3X4: TypeId = TypeId { id: 24 };
 pub const TYPE_ID_MAT4X2: TypeId = TypeId { id: 25 };
 pub const TYPE_ID_MAT4X3: TypeId = TypeId { id: 26 };
 pub const TYPE_ID_MAT4: TypeId = TypeId { id: 27 };
-const MAX_PREDEFINED_TYPE_ID: u32 = TYPE_ID_MAT4.id;
+pub const MAX_PREDEFINED_TYPE_ID: u32 = TYPE_ID_MAT4.id;
 
 // Fixed enums for bool constants to avoid tracking whether they are defined or not, plus other
 // constants for convenience.
@@ -85,45 +122,66 @@ pub const CONSTANT_ID_FALSE: ConstantId = ConstantId { id: 0 };
 pub const CONSTANT_ID_TRUE: ConstantId = ConstantId { id: 1 };
 pub const CONSTANT_ID_FLOAT_ZERO: ConstantId = ConstantId { id: 2 };
 pub const CONSTANT_ID_FLOAT_ONE: ConstantId = ConstantId { id: 3 };
-pub const CONSTANT_ID_INT_ZERO: ConstantId = ConstantId { id: 4 };
-pub const CONSTANT_ID_INT_ONE: ConstantId = ConstantId { id: 5 };
-pub const CONSTANT_ID_UINT_ZERO: ConstantId = ConstantId { id: 6 };
-pub const CONSTANT_ID_UINT_ONE: ConstantId = ConstantId { id: 7 };
-pub const CONSTANT_ID_YUV_CSC_ITU601: ConstantId = ConstantId { id: 8 };
-pub const CONSTANT_ID_YUV_CSC_ITU601_FULL_RANGE: ConstantId = ConstantId { id: 9 };
-pub const CONSTANT_ID_YUV_CSC_ITU709: ConstantId = ConstantId { id: 10 };
+pub const CONSTANT_ID_FLOAT_NEGATIVE_ONE: ConstantId = ConstantId { id: 4 };
+pub const CONSTANT_ID_FLOAT_HALF: ConstantId = ConstantId { id: 5 };
+pub const CONSTANT_ID_INT_ZERO: ConstantId = ConstantId { id: 6 };
+pub const CONSTANT_ID_INT_ONE: ConstantId = ConstantId { id: 7 };
+pub const CONSTANT_ID_UINT_ZERO: ConstantId = ConstantId { id: 8 };
+pub const CONSTANT_ID_UINT_ONE: ConstantId = ConstantId { id: 9 };
+pub const CONSTANT_ID_YUV_CSC_ITU601: ConstantId = ConstantId { id: 10 };
+pub const CONSTANT_ID_YUV_CSC_ITU601_FULL_RANGE: ConstantId = ConstantId { id: 11 };
+pub const CONSTANT_ID_YUV_CSC_ITU709: ConstantId = ConstantId { id: 12 };
 const MAX_PREDEFINED_CONSTANT_ID: u32 = CONSTANT_ID_YUV_CSC_ITU709.id;
 
 // Typed variant of the above constants.
 pub const TYPED_CONSTANT_ID_FALSE: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_FALSE, TYPE_ID_BOOL);
+    TypedId::from_constant_id(CONSTANT_ID_FALSE, TYPE_ID_BOOL, Precision::NotApplicable);
 pub const TYPED_CONSTANT_ID_TRUE: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_TRUE, TYPE_ID_BOOL);
+    TypedId::from_constant_id(CONSTANT_ID_TRUE, TYPE_ID_BOOL, Precision::NotApplicable);
 pub const TYPED_CONSTANT_ID_FLOAT_ZERO: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_FLOAT_ZERO, TYPE_ID_FLOAT);
+    TypedId::from_constant_id(CONSTANT_ID_FLOAT_ZERO, TYPE_ID_FLOAT, Precision::Low);
 pub const TYPED_CONSTANT_ID_FLOAT_ONE: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_FLOAT_ONE, TYPE_ID_FLOAT);
+    TypedId::from_constant_id(CONSTANT_ID_FLOAT_ONE, TYPE_ID_FLOAT, Precision::Low);
+pub const TYPED_CONSTANT_ID_FLOAT_NEGATIVE_ONE: TypedId =
+    TypedId::from_constant_id(CONSTANT_ID_FLOAT_NEGATIVE_ONE, TYPE_ID_FLOAT, Precision::Low);
+pub const TYPED_CONSTANT_ID_FLOAT_HALF: TypedId =
+    TypedId::from_constant_id(CONSTANT_ID_FLOAT_HALF, TYPE_ID_FLOAT, Precision::Low);
 pub const TYPED_CONSTANT_ID_INT_ZERO: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_INT_ZERO, TYPE_ID_INT);
+    TypedId::from_constant_id(CONSTANT_ID_INT_ZERO, TYPE_ID_INT, Precision::Low);
 pub const TYPED_CONSTANT_ID_INT_ONE: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_INT_ONE, TYPE_ID_INT);
+    TypedId::from_constant_id(CONSTANT_ID_INT_ONE, TYPE_ID_INT, Precision::Low);
 pub const TYPED_CONSTANT_ID_UINT_ZERO: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_UINT_ZERO, TYPE_ID_UINT);
+    TypedId::from_constant_id(CONSTANT_ID_UINT_ZERO, TYPE_ID_UINT, Precision::Low);
 pub const TYPED_CONSTANT_ID_UINT_ONE: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_UINT_ONE, TYPE_ID_UINT);
-pub const TYPED_CONSTANT_ID_YUV_CSC_ITU601: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_YUV_CSC_ITU601, TYPE_ID_YUV_CSC_STANDARD);
-pub const TYPED_CONSTANT_ID_YUV_CSC_ITU601_FULL_RANGE: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_YUV_CSC_ITU601_FULL_RANGE, TYPE_ID_YUV_CSC_STANDARD);
-pub const TYPED_CONSTANT_ID_YUV_CSC_ITU709: TypedId =
-    TypedId::from_constant_id(CONSTANT_ID_YUV_CSC_ITU709, TYPE_ID_YUV_CSC_STANDARD);
+    TypedId::from_constant_id(CONSTANT_ID_UINT_ONE, TYPE_ID_UINT, Precision::Low);
+pub const TYPED_CONSTANT_ID_YUV_CSC_ITU601: TypedId = TypedId::from_constant_id(
+    CONSTANT_ID_YUV_CSC_ITU601,
+    TYPE_ID_YUV_CSC_STANDARD,
+    Precision::NotApplicable,
+);
+pub const TYPED_CONSTANT_ID_YUV_CSC_ITU601_FULL_RANGE: TypedId = TypedId::from_constant_id(
+    CONSTANT_ID_YUV_CSC_ITU601_FULL_RANGE,
+    TYPE_ID_YUV_CSC_STANDARD,
+    Precision::NotApplicable,
+);
+pub const TYPED_CONSTANT_ID_YUV_CSC_ITU709: TypedId = TypedId::from_constant_id(
+    CONSTANT_ID_YUV_CSC_ITU709,
+    TYPE_ID_YUV_CSC_STANDARD,
+    Precision::NotApplicable,
+);
+
+// IR names are stored as raw bytes rather than `str`/`String` to avoid UTF-8 validation.  In
+// practice they contain ASCII identifiers (see `Name::new`).
+pub type IrStr = [u8];
+pub type IrString = Vec<u8>;
 
 // Prefixes used for symbols.
-pub const USER_SYMBOL_PREFIX: &str = "_u";
-pub const TEMP_VARIABLE_PREFIX: &str = "t";
-pub const TEMP_FUNCTION_PREFIX: &str = "f";
-pub const TEMP_STRUCT_PREFIX: &str = "s";
-pub const TEMP_STRUCT_FIELD_PREFIX: &str = "m";
+pub const USER_VARIABLE_PREFIX: &IrStr = b"_u";
+pub const USER_BLOCK_PREFIX: &IrStr = b"_b";
+pub const TEMP_VARIABLE_PREFIX: &IrStr = b"t";
+pub const TEMP_FUNCTION_PREFIX: &IrStr = b"f";
+pub const TEMP_STRUCT_PREFIX: &IrStr = b"s";
+pub const TEMP_STRUCT_FIELD_PREFIX: &IrStr = b"m";
 
 // An ID that can be referred to by an operand of an instruction.
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -203,8 +261,12 @@ impl TypedId {
         TypedId { id, type_id, precision }
     }
 
-    pub const fn from_constant_id(id: ConstantId, type_id: TypeId) -> TypedId {
-        TypedId { id: Id::new_constant(id), type_id, precision: Precision::NotApplicable }
+    pub const fn from_constant_id(
+        id: ConstantId,
+        type_id: TypeId,
+        precision: Precision,
+    ) -> TypedId {
+        TypedId { id: Id::new_constant(id), type_id, precision }
     }
     pub const fn from_typed_constant_id(constant_id: TypedConstantId) -> TypedId {
         TypedId {
@@ -230,8 +292,12 @@ impl TypedId {
         }
     }
 
-    pub const fn from_bool_variable_id(id: VariableId) -> TypedId {
-        Self::new(Id::new_variable(id), TYPE_ID_BOOL, Precision::NotApplicable)
+    pub fn from_bool_variable_id(ir_meta: &mut IRMeta, id: VariableId) -> TypedId {
+        Self::new(
+            Id::new_variable(id),
+            ir_meta.get_pointer_type_id(TYPE_ID_BOOL),
+            Precision::NotApplicable,
+        )
     }
 
     pub fn from_variable_id(ir_meta: &IRMeta, id: VariableId) -> TypedId {
@@ -479,7 +545,7 @@ pub enum BuiltInOpCode {
     TexelFetchOffset,
     Rgb2Yuv,
     Yuv2Rgb,
-    AtomicCompSwap,
+    AtomicCompSwap, // The first parameter is a pointer
     ImageStore,
     ImageLoad,
     ImageAtomicAdd,
@@ -518,6 +584,16 @@ pub enum BuiltInOpCode {
     InterpolateAtCenter,
     LoopForwardProgress,
     Saturate,
+
+    // WGSL built-ins.  These are implemented by helper functions written directly in the
+    // generated WGSL.
+    //
+    // Converts a value loaded from a uniform block field (or an element or field thereof) whose
+    // type was changed by `transform::wgsl::rewrite_uniform_layouts` (e.g. an array of bools
+    // stored as an array of u32s) back to the original type, which is the result type.  The
+    // original type is an array or struct.
+    //   %result = ConvertFromUniformLayout %value
+    ConvertFromUniformLayout,
     // TODO(http://anglebug.com/349994211): We could add one op for each internal function call
     // (EOpCallInternalRawFunction).  Won't be needed for SPIR-V, but maybe for others.  Ideally,
     // they should all be converted to something that can be represented in the IR instead, but
@@ -579,7 +655,8 @@ impl BuiltInOpCode {
             | BuiltInOpCode::SamplePosition
             | BuiltInOpCode::InterpolateAtCenter
             | BuiltInOpCode::LoopForwardProgress
-            | BuiltInOpCode::Saturate => false,
+            | BuiltInOpCode::Saturate
+            | BuiltInOpCode::ConvertFromUniformLayout => false,
         }
     }
 }
@@ -639,9 +716,9 @@ pub enum OpCode {
     // is true, that block jumps to the body of loop or the merge block otherwise.  For and
     // while loops can be distinguished by the presence of a "continue" block in Block.  The
     // body of the loop itself must terminate with `Continue` (if not otherwise terminated
-    // with `Break`, `Return` etc).  The continue block itself, if any, should also terminate
-    // with `Continue`, though that's immaterial (as there cannot be any other terminator).
-    //   Loop
+    // with `Break`, `Return`, `Discard`, etc).  The continue block itself, if any, should also
+    // terminate with `Continue`, though that's immaterial (as there cannot be any other
+    // terminator).   Loop
     Loop,
     // Similarly to `Loop`, marks the beginning of a do-loop.  Unlike `Loop`, the initial jump is
     // to the body of the do-while loop.  The body and condition blocks are similar to `Loop`.
@@ -738,7 +815,7 @@ pub enum OpCode {
     // Create a register alias for another id.  Produced by transformations, makes it possible to
     // make an existing register id use a different value (such as a constant, or another
     // pre-existing register id).
-    //   Alias %new %old
+    //  %new = Alias %old
     Alias(TypedId),
 
     // Call a function, optionally returning a result.
@@ -1335,6 +1412,59 @@ impl Block {
         self.block2.as_mut().map(|sub_block| transform(state, sub_block));
         self.case_blocks.iter_mut().for_each(|sub_block| transform(state, sub_block));
     }
+
+    // Appends `block`'s variables and instructions to this block and takes over its branch
+    // targets.  `self` must be the unterminated tail of its merge chain.
+    pub fn append_block(&mut self, mut block: Block) {
+        debug_assert!(block.input.is_none());
+        debug_assert!(!self.is_terminated());
+        self.variables.extend(std::mem::take(&mut block.variables));
+        self.instructions.extend(std::mem::take(&mut block.instructions));
+        self.inherit_branch_targets(&mut block);
+    }
+
+    pub fn inherit_branch_targets(&mut self, old_block: &mut Block) {
+        debug_assert!(self.merge_block.is_none());
+        debug_assert!(self.loop_condition.is_none());
+        debug_assert!(self.block1.is_none());
+        debug_assert!(self.block2.is_none());
+        debug_assert!(self.case_blocks.is_empty());
+
+        self.merge_block = old_block.merge_block.take();
+        self.loop_condition = old_block.loop_condition.take();
+        self.block1 = old_block.block1.take();
+        self.block2 = old_block.block2.take();
+        self.case_blocks = std::mem::take(&mut old_block.case_blocks);
+    }
+}
+
+impl instruction::InstructionContainer for &mut Block {
+    fn add_register(&mut self, register_id: RegisterId) {
+        self.get_merge_chain_last_block_mut().add_register_instruction(register_id);
+    }
+    fn add_typed_instruction(&mut self, inst: instruction::Result) -> TypedId {
+        let last = self.get_merge_chain_last_block_mut();
+        debug_assert!(!last.is_terminated());
+        last.add_typed_instruction(inst)
+    }
+    fn add_void_instruction(&mut self, inst: instruction::Result) {
+        let last = self.get_merge_chain_last_block_mut();
+        debug_assert!(!last.is_terminated());
+        last.add_instruction(inst);
+    }
+    fn declare(&mut self, variable_id: VariableId) {
+        self.get_merge_chain_last_block_mut().add_variable_declaration(variable_id);
+    }
+    fn add_block(&mut self, block: Block) {
+        self.get_merge_chain_last_block_mut().append_block(block);
+    }
+    // If the last transform is BlockInstruction::Register(register), returns `&mut register`.
+    fn get_last_instruction_result_register_mut(&mut self) -> Option<&mut RegisterId> {
+        self.instructions.last_mut().and_then(|instruction| match instruction {
+            BlockInstruction::Register(result) => Some(result),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -1485,37 +1615,75 @@ pub enum NameSource {
 }
 
 // A name associated with a variable, struct, struct field etc.
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(debug_assertions, derive(Debug))]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Name {
     // This is a slice into the shader source, a static name, or otherwise an empty string.  Either
     // way (including when it's received as a string from FFI), it lives for the duration of the
     // compilation, and so is considered 'static.
-    // TODO(http://anglebug.com/349994211): use [u8], BStr or std::ffi:CStr instead of str, Rust
-    // should never really access this, and having Unicode in the mix will either cause trouble or
-    // add binary size for no good reason.
-    pub name: &'static str,
+    //
+    // This should always be an ASCII string (see `Name::new`). Rust doesn't really care about the
+    // contents, and keeping it as bytes lets us avoid UTF-8 validation.
+    pub name: &'static IrStr,
+    // A suffix used for generated shader interface names, for example extracted samplers.  Having
+    // this be separate allows `name` to continue to be a `&'static` string instead of one that's
+    // built.  Like `name`, this should always be an ASCII string (see `Name::new`).
+    pub suffix: Option<IrString>,
     // Whether the name has any significance other than being debug info.  For example, it may be a
     // name that needs to be output exactly in text because the backend/driver looks for it.
     pub source: NameSource,
 }
 
+#[cfg(debug_assertions)]
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Name({:?}, \"{}\"", self.source, self.name.escape_ascii())?;
+        if let Some(suffix) = &self.suffix {
+            write!(f, ", suffix \"{}\"", suffix.escape_ascii())?;
+        }
+        write!(f, ")")
+    }
+}
+
 impl Name {
+    /// Create a new `Name` with the given fields.
+    fn new(name: &'static IrStr, suffix: Option<IrString>, source: NameSource) -> Name {
+        debug_assert!(name.is_ascii());
+        debug_assert!(suffix.iter().all(|suffix| suffix.is_ascii()));
+        Name { name, suffix, source }
+    }
     // Create a temp name, it is not important if the name is exactly preserved in the output (for
     // example, it's a temporary helper variable etc).  Duplicate names are allowed, and will be
-    // made distinguishable if generating text.  Temp names are optional, and might as well be "".
-    pub fn new_temp(name: &'static str) -> Name {
-        Name { name, source: NameSource::Temporary }
+    // made distinguishable if generating text.  Temp names are optional, and might as well be b"".
+    pub fn new_temp(name: &'static IrStr) -> Name {
+        Self::new(name, None, NameSource::Temporary)
     }
     // A name that must be preserved in some predictable form in the output.  This is useful for
     // backends that reference this name directly, such as with OpenGL.
-    pub fn new_interface(name: &'static str) -> Name {
-        Name { name, source: NameSource::ShaderInterface }
+    pub fn new_interface(name: &'static IrStr) -> Name {
+        Self::new(name, None, NameSource::ShaderInterface)
     }
     // A name that must be preserved exactly in the output, for example `main`, or ANGLE internal
-    // interface variables.
-    pub fn new_exact(name: &'static str) -> Name {
-        Name { name, source: NameSource::Internal }
+    // interface variables.  Avoid prefixes that can be added to user symbols, so that there cannot
+    // be collisions between them.
+    fn verify_no_user_prefix(name: &'static IrStr) {
+        debug_assert!(!name.starts_with(USER_VARIABLE_PREFIX));
+        debug_assert!(!name.starts_with(USER_BLOCK_PREFIX));
+        debug_assert!(!name.starts_with(TEMP_VARIABLE_PREFIX));
+        debug_assert!(!name.starts_with(TEMP_FUNCTION_PREFIX));
+        debug_assert!(!name.starts_with(TEMP_STRUCT_PREFIX));
+    }
+    pub fn new_exact(name: &'static IrStr) -> Name {
+        Self::verify_no_user_prefix(name);
+        Self::new(name, None, NameSource::Internal)
+    }
+    pub fn new_exact_struct_field(name: &'static IrStr) -> Name {
+        // Same as new_exact(), but without a prefix check.  A struct field can have any name (for
+        // example the `far` field of `gl_DepthRangeParameters`)
+        Self::new(name, None, NameSource::Internal)
+    }
+    pub fn new_exact_with_suffix(name: &'static IrStr, suffix: IrString) -> Name {
+        Self::verify_no_user_prefix(name);
+        Self::new(name, Some(suffix), NameSource::Internal)
     }
 }
 
@@ -1534,6 +1702,7 @@ pub struct Variable {
     pub name: Name,
     pub type_id: TypeId,
     pub precision: Precision,
+    pub precise: bool,
     pub decorations: Decorations,
     pub built_in: Option<BuiltIn>,
     pub initializer: Option<ConstantId>,
@@ -1549,6 +1718,7 @@ impl Variable {
         name: Name,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
         decorations: Decorations,
         built_in: Option<BuiltIn>,
         initializer: Option<ConstantId>,
@@ -1558,6 +1728,7 @@ impl Variable {
             name,
             type_id,
             precision,
+            precise,
             decorations,
             built_in,
             initializer,
@@ -1571,11 +1742,12 @@ impl Variable {
     // Const variables are only created during parse.  They are replaced by constants and never
     // referenced, and only serve the purpose of holding the assigned precision to the constant.
     // That precision affects the precision of operations they are involved in.
-    pub fn new_const(name: Name, type_id: TypeId, precision: Precision) -> Variable {
+    pub fn new_const(name: Name, type_id: TypeId, precision: Precision, precise: bool) -> Variable {
         Variable {
             name,
             type_id,
             precision,
+            precise,
             decorations: Decorations::new_none(),
             built_in: None,
             initializer: None,
@@ -1589,14 +1761,14 @@ impl Variable {
     pub fn is_built_in(&self) -> bool {
         self.built_in.is_some()
     }
+
     pub fn is_interface_variable(&self) -> bool {
-        let is_interface_variable = self.is_built_in() || !self.decorations.decorations.is_empty();
-        debug_assert!(!is_interface_variable || self.scope == VariableScope::Global);
-        is_interface_variable
+        self.scope == VariableScope::Global
+            && (self.is_built_in() || !self.decorations.decorations.is_empty())
     }
 }
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub enum BuiltIn {
     // The BuiltIn enum value X corresponds to gl_X in GLSL.
@@ -1685,23 +1857,26 @@ pub struct Function {
     pub params: Vec<FunctionParam>,
     pub return_type_id: TypeId,
     pub return_precision: Precision,
+    pub return_precise: bool,
     pub return_decorations: Decorations,
 }
 
 impl Function {
     pub fn new(
-        name: &'static str,
+        name: &'static IrStr,
         params: Vec<FunctionParam>,
         return_type_id: TypeId,
         return_precision: Precision,
+        return_precise: bool,
         return_decorations: Decorations,
     ) -> Function {
         Function {
             // Keep the exact name for main() only
-            name: if name == "main" { Name::new_exact(name) } else { Name::new_temp(name) },
+            name: if name == b"main" { Name::new_exact(name) } else { Name::new_temp(name) },
             params,
             return_type_id,
             return_precision,
+            return_precise,
             return_decorations,
         }
     }
@@ -1722,9 +1897,16 @@ pub enum ShaderType {
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub enum Precision {
     NotApplicable,
+    Unassigned,
     Low,
     Medium,
     High,
+}
+
+impl Precision {
+    pub fn is_assigned(&self) -> bool {
+        *self != Precision::NotApplicable && *self != Precision::Unassigned
+    }
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -1822,7 +2004,6 @@ pub enum EmulatedMultiDraw {
 pub enum Decoration {
     // Corresponding to GLSL qualifiers with the same name
     Invariant,
-    Precise,
     Smooth,
     Flat,
     NoPerspective,
@@ -1899,12 +2080,6 @@ impl Decorations {
             self.decorations.push(Decoration::Invariant);
         }
     }
-    pub fn add_precise(&mut self) {
-        if !self.has(Decoration::Precise) {
-            self.decorations.push(Decoration::Precise);
-        }
-    }
-
     pub fn has(&self, query: Decoration) -> bool {
         self.decorations.contains(&query)
     }
@@ -1982,8 +2157,6 @@ pub enum ImageDimension {
     External,
     // For GL_EXT_YUV_target
     ExternalY2Y,
-    // For WebGL_video_texture
-    Video,
     // For ANGLE_shader_pixel_local_storage
     PixelLocal,
     // For subpass inputs
@@ -2001,12 +2174,15 @@ pub struct ImageType {
 }
 
 // A field of a struct or interface block.
+#[derive(Clone)]
 #[cfg_attr(debug_assertions, derive(Debug))]
 pub struct Field {
     pub name: Name,
     pub type_id: TypeId,
     pub precision: Precision,
+    pub precise: bool,
     pub decorations: Decorations,
+    pub built_in: Option<BuiltIn>,
     // Reflection info.  Tracking is only needed for fields of nameless interface blocks.
     pub is_static_use: bool,
 }
@@ -2016,9 +2192,11 @@ impl Field {
         name: Name,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
         decorations: Decorations,
+        built_in: Option<BuiltIn>,
     ) -> Field {
-        Field { name, type_id, precision, decorations, is_static_use: false }
+        Field { name, type_id, precision, precise, decorations, built_in, is_static_use: false }
     }
 }
 
@@ -2197,6 +2375,9 @@ impl Type {
     pub fn is_pixel_local_storage_plane(&self) -> bool {
         matches!(self, Type::Image(_, ImageType { dimension: ImageDimension::PixelLocal, .. }))
     }
+    pub fn is_opaque(&self) -> bool {
+        matches!(self, Type::Image(..) | Type::Scalar(BasicType::AtomicCounter))
+    }
 
     pub fn is_array(&self) -> bool {
         matches!(self, Type::Array(..))
@@ -2248,6 +2429,37 @@ impl Type {
     }
     pub fn is_struct_containing_samplers(&self, ir_meta: &IRMeta) -> bool {
         self.is_struct() && self.is_struct_containing_samplers_helper(ir_meta)
+    }
+    pub fn is_struct_containing_only_samplers(&self, ir_meta: &IRMeta) -> bool {
+        if let Type::Struct(_, fields, StructSpecialization::Struct) = self {
+            // The parser puts samplers and struct-with-only-samplers at the end of the struct, so
+            // if the first element is either of those, then the whole struct has only samplers.
+            fields
+                .first()
+                .map(|field| {
+                    let type_id = ir_meta.get_base_element_type(field.type_id);
+                    let type_info = ir_meta.get_type(type_id);
+                    type_info.is_sampled_image()
+                        || type_info.is_struct_containing_only_samplers(ir_meta)
+                })
+                .unwrap_or(true)
+        } else {
+            false
+        }
+    }
+
+    pub fn is_matrix_packing_applicable(&self, ir_meta: &IRMeta) -> bool {
+        // Matrix can be nested within structs or arrays.
+        match self {
+            &Type::Array(element_type_id, _) | &Type::UnsizedArray(element_type_id) => {
+                ir_meta.get_type(element_type_id).is_matrix_packing_applicable(ir_meta)
+            }
+            &Type::Struct(_, ref fields, StructSpecialization::Struct) => fields
+                .iter()
+                .any(|field| ir_meta.get_type(field.type_id).is_matrix_packing_applicable(ir_meta)),
+            &Type::Matrix(..) => true,
+            _ => false,
+        }
     }
 
     pub fn is_pointer(&self) -> bool {
@@ -2413,6 +2625,19 @@ impl AdvancedBlendEquations {
     }
 }
 
+#[cfg_attr(debug_assertions, derive(Debug))]
+pub struct FieldsUsedWithTexelFetch {
+    // If subfields is empty, this variable/field is itself a sampler that is statically used with
+    // `texelFetch`.  Otherwise, the subfields are used with `texelFetch`.
+    pub subfields: HashMap<u32, FieldsUsedWithTexelFetch>,
+}
+
+impl FieldsUsedWithTexelFetch {
+    fn new() -> FieldsUsedWithTexelFetch {
+        FieldsUsedWithTexelFetch { subfields: HashMap::new() }
+    }
+}
+
 // The entire IR.  At a high level, the IR is:
 //
 // - A set of types
@@ -2500,6 +2725,8 @@ pub struct IRMeta {
     variables_pending_zero_initialization: HashSet<VariableId>,
     // Shader reflection info
     reflection_info: reflection::Info,
+    uses_secondary_frag_data: bool,
+    samplers_used_with_texel_fetch: HashMap<VariableId, FieldsUsedWithTexelFetch>,
 }
 
 impl IRMeta {
@@ -2572,6 +2799,10 @@ impl IRMeta {
             Constant::new_float(0.0),
             // Corresponding to CONSTANT_ID_FLOAT_ONE
             Constant::new_float(1.0),
+            // Corresponding to CONSTANT_ID_FLOAT_NEGATIVE_ONE
+            Constant::new_float(-1.0),
+            // Corresponding to CONSTANT_ID_FLOAT_HALF
+            Constant::new_float(0.5),
             // Corresponding to CONSTANT_ID_INT_ZERO
             Constant::new_int(0),
             // Corresponding to CONSTANT_ID_INT_ONE
@@ -2608,6 +2839,8 @@ impl IRMeta {
         let float_constant_map = HashMap::from([
             (0.0_f32.to_bits(), CONSTANT_ID_FLOAT_ZERO),
             (1.0_f32.to_bits(), CONSTANT_ID_FLOAT_ONE),
+            ((-1.0_f32).to_bits(), CONSTANT_ID_FLOAT_NEGATIVE_ONE),
+            (0.5_f32.to_bits(), CONSTANT_ID_FLOAT_HALF),
         ]);
         let int_constant_map = HashMap::from([(0, CONSTANT_ID_INT_ZERO), (1, CONSTANT_ID_INT_ONE)]);
         let uint_constant_map =
@@ -2645,6 +2878,8 @@ impl IRMeta {
             per_vertex_out_is_redeclared: false,
             variables_pending_zero_initialization: HashSet::new(),
             reflection_info: reflection::Info::new(),
+            uses_secondary_frag_data: false,
+            samplers_used_with_texel_fetch: HashMap::new(),
         }
     }
 
@@ -2910,8 +3145,10 @@ impl IRMeta {
             Self::add_constant_and_get_id(&mut self.constants, Constant::new_float(value))
         })
     }
-    pub fn get_constant_float_typed(&mut self, value: f32) -> TypedId {
-        TypedId::from_constant_id(self.get_constant_float(value), TYPE_ID_FLOAT)
+    pub fn get_constant_float_typed(&mut self, value: f32, precision: Precision) -> TypedId {
+        // `float` needs a precision
+        debug_assert!(precision != Precision::NotApplicable);
+        TypedId::from_constant_id(self.get_constant_float(value), TYPE_ID_FLOAT, precision)
     }
 
     pub fn get_constant_int(&mut self, value: i32) -> ConstantId {
@@ -2920,15 +3157,26 @@ impl IRMeta {
             Self::add_constant_and_get_id(&mut self.constants, Constant::new_int(value))
         })
     }
-    pub fn get_constant_int_typed(&mut self, value: i32) -> TypedId {
-        TypedId::from_constant_id(self.get_constant_int(value), TYPE_ID_INT)
+    pub fn get_constant_int_typed(&mut self, value: i32, precision: Precision) -> TypedId {
+        // `int` needs a precision
+        debug_assert!(precision != Precision::NotApplicable);
+        TypedId::from_constant_id(self.get_constant_int(value), TYPE_ID_INT, precision)
     }
-    pub fn get_constant_ivec4_typed(&mut self, r: i32, g: i32, b: i32, a: i32) -> TypedId {
+    pub fn get_constant_ivec4_typed(
+        &mut self,
+        r: i32,
+        g: i32,
+        b: i32,
+        a: i32,
+        precision: Precision,
+    ) -> TypedId {
+        // `ivec4` needs a precision
+        debug_assert!(precision != Precision::NotApplicable);
         let r = self.get_constant_int(r);
         let g = self.get_constant_int(g);
         let b = self.get_constant_int(b);
         let a = self.get_constant_int(a);
-        self.get_constant_composite_typed(TYPE_ID_IVEC4, vec![r, g, b, a])
+        self.get_constant_composite_typed(TYPE_ID_IVEC4, vec![r, g, b, a], precision)
     }
 
     pub fn get_constant_uint(&mut self, value: u32) -> ConstantId {
@@ -2937,15 +3185,26 @@ impl IRMeta {
             Self::add_constant_and_get_id(&mut self.constants, Constant::new_uint(value))
         })
     }
-    pub fn get_constant_uint_typed(&mut self, value: u32) -> TypedId {
-        TypedId::from_constant_id(self.get_constant_uint(value), TYPE_ID_UINT)
+    pub fn get_constant_uint_typed(&mut self, value: u32, precision: Precision) -> TypedId {
+        // `uint` needs a precision
+        debug_assert!(precision != Precision::NotApplicable);
+        TypedId::from_constant_id(self.get_constant_uint(value), TYPE_ID_UINT, precision)
     }
-    pub fn get_constant_uvec4_typed(&mut self, r: u32, g: u32, b: u32, a: u32) -> TypedId {
+    pub fn get_constant_uvec4_typed(
+        &mut self,
+        r: u32,
+        g: u32,
+        b: u32,
+        a: u32,
+        precision: Precision,
+    ) -> TypedId {
+        // `uvec4` needs a precision
+        debug_assert!(precision != Precision::NotApplicable);
         let r = self.get_constant_uint(r);
         let g = self.get_constant_uint(g);
         let b = self.get_constant_uint(b);
         let a = self.get_constant_uint(a);
-        self.get_constant_composite_typed(TYPE_ID_UVEC4, vec![r, g, b, a])
+        self.get_constant_composite_typed(TYPE_ID_UVEC4, vec![r, g, b, a], precision)
     }
 
     pub fn get_constant_yuv_csc_standard(&mut self, value: YuvCscStandard) -> ConstantId {
@@ -2955,10 +3214,17 @@ impl IRMeta {
             YuvCscStandard::Itu709 => CONSTANT_ID_YUV_CSC_ITU709,
         }
     }
-    pub fn get_constant_yuv_csc_standard_typed(&mut self, value: YuvCscStandard) -> TypedId {
+    pub fn get_constant_yuv_csc_standard_typed(
+        &mut self,
+        value: YuvCscStandard,
+        precision: Precision,
+    ) -> TypedId {
+        // `yuv_csc_standard` does not need a precision
+        debug_assert!(precision == Precision::NotApplicable);
         TypedId::from_constant_id(
             self.get_constant_yuv_csc_standard(value),
             TYPE_ID_YUV_CSC_STANDARD,
+            precision,
         )
     }
 
@@ -2966,8 +3232,11 @@ impl IRMeta {
         // Bool constants are predefined
         if value { CONSTANT_ID_TRUE } else { CONSTANT_ID_FALSE }
     }
-    pub fn get_constant_bool_typed(&mut self, value: bool) -> TypedId {
-        TypedId::from_constant_id(self.get_constant_bool(value), TYPE_ID_BOOL)
+    pub fn get_constant_bool_typed(&mut self, value: bool, precision: Precision) -> TypedId {
+        // `bool` does not need a precision
+        debug_assert!(precision == Precision::NotApplicable);
+
+        TypedId::from_constant_id(self.get_constant_bool(value), TYPE_ID_BOOL, precision)
     }
 
     pub fn get_constant_composite(
@@ -2987,8 +3256,19 @@ impl IRMeta {
         &mut self,
         type_id: TypeId,
         components: Vec<ConstantId>,
+        precision: Precision,
     ) -> TypedId {
-        TypedId::from_constant_id(self.get_constant_composite(type_id, components), type_id)
+        if util::is_precision_applicable_to_type(self, type_id) {
+            debug_assert!(precision != Precision::NotApplicable)
+        } else {
+            debug_assert!(precision == Precision::NotApplicable);
+        }
+
+        TypedId::from_constant_id(
+            self.get_constant_composite(type_id, components),
+            type_id,
+            precision,
+        )
     }
 
     pub fn dead_code_eliminate_variable(&mut self, id: VariableId) {
@@ -3110,8 +3390,13 @@ impl IRMeta {
             }
         }
     }
-    pub fn get_constant_null_typed(&mut self, type_id: TypeId) -> TypedId {
-        TypedId::from_constant_id(self.get_constant_null(type_id), type_id)
+    pub fn get_constant_null_typed(&mut self, type_id: TypeId, precision: Precision) -> TypedId {
+        if util::is_precision_applicable_to_type(self, type_id) {
+            debug_assert!(precision != Precision::NotApplicable)
+        } else {
+            debug_assert!(precision == Precision::NotApplicable);
+        }
+        TypedId::from_constant_id(self.get_constant_null(type_id), type_id, precision)
     }
 
     pub fn add_variable(&mut self, variable: Variable) -> VariableId {
@@ -3122,6 +3407,7 @@ impl IRMeta {
         name: Name,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
         decorations: Decorations,
         built_in: Option<BuiltIn>,
         initializer: Option<ConstantId>,
@@ -3135,8 +3421,16 @@ impl IRMeta {
         } else {
             self.get_pointer_type_id(type_id)
         };
-        let var =
-            Variable::new(name, type_id, precision, decorations, built_in, initializer, scope);
+        let var = Variable::new(
+            name,
+            type_id,
+            precision,
+            precise,
+            decorations,
+            built_in,
+            initializer,
+            scope,
+        );
         let variable_id = self.add_variable(var);
 
         if scope == VariableScope::Global {
@@ -3152,11 +3446,12 @@ impl IRMeta {
         name: Name,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
     ) -> VariableId {
         // Automatically turn the type into a pointer
         debug_assert!(!self.get_type(type_id).is_pointer());
         let type_id = self.get_pointer_type_id(type_id);
-        let var = Variable::new_const(name, type_id, precision);
+        let var = Variable::new_const(name, type_id, precision, precise);
         // No need to add the variable to any scope, because they are always replaced by their
         // constant value in the IR.
         self.add_variable(var)
@@ -3174,6 +3469,7 @@ impl IRMeta {
             name,
             type_id,
             precision,
+            false,
             Decorations::new_none(),
             None,
             initializer,
@@ -3193,9 +3489,10 @@ impl IRMeta {
         built_in: BuiltIn,
     ) -> (VariableId, TypedId) {
         self.declare_variable(
-            Name::new_exact(""),
+            Name::new_exact(b""),
             type_id,
             precision,
+            false,
             Decorations::new_none(),
             Some(built_in),
             None,
@@ -3228,18 +3525,20 @@ impl IRMeta {
     // variable is replaced with the global variable and a new id is assigned to the interface
     // variable and returned.  This way, the shader does not need to be modified except for
     // possibly writing to the cache variable at the start of shader and reading from it at the
-    // end.
+    // end.  If requested, the original variable's type is overridden with a given type.
     pub fn declare_cached_global_for_variable(
         &mut self,
         variable_id: VariableId,
-        cache_name: &'static str,
+        cache_name: &'static IrStr,
+        original_variable_type_override: Option<TypeId>,
     ) -> (VariableId, TypedId) {
         let variable = self.get_variable_mut(variable_id);
 
         // Replace the variable with a private global.
         let original_name = std::mem::replace(&mut variable.name, Name::new_temp(cache_name));
-        let type_id = variable.type_id;
+        let type_id = original_variable_type_override.unwrap_or(variable.type_id);
         let precision = variable.precision;
+        let precise = variable.precise;
         let original_decorations =
             std::mem::replace(&mut variable.decorations, Decorations::new_none());
         let original_built_in = std::mem::take(&mut variable.built_in);
@@ -3254,6 +3553,7 @@ impl IRMeta {
             original_name,
             type_id,
             precision,
+            precise,
             original_decorations,
             original_built_in,
             None,
@@ -3406,6 +3706,40 @@ impl IRMeta {
         type_info.get_element_type_id().unwrap()
     }
 
+    // Given an array type, retrieves its base element.
+    pub fn get_base_element_type(&self, type_id: TypeId) -> TypeId {
+        debug_assert!(!self.get_type(type_id).is_pointer());
+
+        let mut type_id = type_id;
+        while let Type::Array(element_id, _) | Type::UnsizedArray(element_id) =
+            self.get_type(type_id)
+        {
+            type_id = *element_id;
+        }
+
+        type_id
+    }
+
+    // For some transformations, it matters if some built-in is statically used, even if it's
+    // dead-code eliminated.  Calculate that before DCE.
+    pub fn cache_built_in_static_use_before_dce(&mut self) {
+        self.uses_secondary_frag_data =
+            self.get_built_in_variable(BuiltIn::SecondaryFragDataEXT).is_some();
+    }
+    pub fn uses_secondary_frag_data(&self) -> bool {
+        self.uses_secondary_frag_data
+    }
+
+    pub fn mark_texel_fetch_use(&mut self, variable_id: VariableId, fields: &[u32]) {
+        let mut subfields = self
+            .samplers_used_with_texel_fetch
+            .entry(variable_id)
+            .or_insert(FieldsUsedWithTexelFetch::new());
+        for &field in fields {
+            subfields = subfields.subfields.entry(field).or_insert(FieldsUsedWithTexelFetch::new());
+        }
+    }
+
     pub fn take_reflection_info(&mut self) -> reflection::Info {
         std::mem::replace(&mut self.reflection_info, reflection::Info::new())
     }
@@ -3425,14 +3759,10 @@ impl IR {
         IR { meta: IRMeta::new(shader_type), function_entries: Vec::with_capacity(20) }
     }
 
-    pub fn add_function(&mut self, function: Function) -> FunctionId {
-        let new_id = self.meta.add_function(function);
-        debug_assert!(new_id.id as usize == self.function_entries.len());
-        self.function_entries.push(None);
-        new_id
-    }
-
     pub fn set_function_entry(&mut self, id: FunctionId, entry: Block) {
+        if id.id as usize >= self.function_entries.len() {
+            self.function_entries.resize_with(id.id as usize + 1, || None);
+        }
         debug_assert!(self.function_entries[id.id as usize].is_none());
         self.function_entries[id.id as usize] = Some(entry);
     }
@@ -3466,16 +3796,20 @@ impl IR {
         options: &reflection::Options,
         active_interface_variables: &HashSet<VariableId>,
     ) {
-        self.meta.reflection_info =
-            reflection::collect_info(self, options, active_interface_variables);
+        self.meta.reflection_info = reflection::collect_info(
+            self,
+            options,
+            active_interface_variables,
+            &self.meta.samplers_used_with_texel_fetch,
+        );
     }
 }
 
 // Helper macro to run validation on the IR
 macro_rules! validate {
-    ($ir:expr) => {
+    ($ir:expr, $previous_operation:expr) => {
         #[cfg(debug_assertions)]
-        $crate::validator::validate($ir);
+        $crate::validator::validate($ir, $previous_operation);
     };
 }
 pub(crate) use validate;

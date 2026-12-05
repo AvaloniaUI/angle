@@ -16,6 +16,7 @@
 #include "compiler/translator/tree_util/FindSymbolNode.h"
 #include "compiler/translator/tree_util/IntermNode_util.h"
 #include "compiler/translator/tree_util/IntermTraverse.h"
+#include "compiler/translator/tree_util/ReplaceVariable.h"
 #include "compiler/translator/util.h"
 
 namespace sh
@@ -26,11 +27,9 @@ namespace
 
 bool IsNamelessStruct(const TType &type)
 {
-    // There are two kinds of nameless structs that need to be handled here.  When SymbolType is
-    // Empty, it's a struct that can take a temporary name.  When the struct is "nameless", it
-    // _must_ stay without a name (because it's part of the shader's interface).
-    return type.getStruct() != nullptr &&
-           (type.getStruct()->symbolType() == SymbolType::Empty || type.getStruct()->isNameless());
+    // Some nameless structs are given a temporary name, but when the SymbolType is Empty, the
+    // struct _must_ stay without a name (because it's part of the shader's interface).
+    return type.getStruct() != nullptr && type.getStruct()->symbolType() == SymbolType::Empty;
 }
 
 void AddArrayZeroInitSequence(const TIntermTyped *initializedNode,
@@ -72,7 +71,18 @@ void AddZeroInitSequence(const TIntermTyped *initializedNode,
         const TFieldList &fieldList           = interfaceBlock.fields();
         for (size_t fieldIndex = 0; fieldIndex < fieldList.size(); ++fieldIndex)
         {
-            const TField &field         = *fieldList[fieldIndex];
+            const TField &field = *fieldList[fieldIndex];
+
+            // Only gl_Position is initialized. The other gl_PerVertex members may require an
+            // extension the shader hasn't enabled, and writing them would mark them as
+            // active/used.
+            if (field.type()->getQualifier() == EvqPointSize ||
+                field.type()->getQualifier() == EvqClipDistance ||
+                field.type()->getQualifier() == EvqCullDistance)
+            {
+                continue;
+            }
+
             TIntermTyped *fieldIndexRef = CreateIndexNode(static_cast<int>(fieldIndex));
             TIntermTyped *fieldReference =
                 new TIntermBinary(TOperator::EOpIndexDirectInterfaceBlock,
@@ -185,6 +195,8 @@ void InsertInitCode(TCompiler *compiler,
                     const TExtensionBehavior &extensionBehavior,
                     bool canUseLoopsToInitialize)
 {
+    const bool secondaryFragDataUsed = symbolTable->isSecondaryFragDataUsed();
+
     TIntermSequence *mainBody = FindMainBody(root)->getSequence();
     for (const TVariable *var : variables)
     {
@@ -214,10 +226,13 @@ void InsertInitCode(TCompiler *compiler,
 
         initializedSymbol = new TIntermSymbol(var);
         if (qualifier == EvqFragData &&
-            !IsExtensionEnabled(extensionBehavior, TExtension::EXT_draw_buffers))
+            (!IsExtensionEnabled(extensionBehavior, TExtension::EXT_draw_buffers) ||
+             secondaryFragDataUsed))
         {
             // If GL_EXT_draw_buffers is disabled, only the 0th index of gl_FragData can be
-            // written to.
+            // written to.  Same with if dual source blending is used.  Note that
+            // MaxDualSourceDrawBuffers is never larger than 1.
+            ASSERT(compiler->getBuiltInResources().MaxDualSourceDrawBuffers <= 1);
             initializedSymbol =
                 new TIntermBinary(EOpIndexDirect, initializedSymbol, CreateIndexNode(0));
         }
@@ -299,6 +314,8 @@ class InitializeLocalsTraverser final : public TIntermTraverser
   protected:
     bool visitDeclaration(Visit visit, TIntermDeclaration *node) override
     {
+        // SeparateDeclarations must have already been run
+        ASSERT(node->getSequence()->size() <= 1);
         for (TIntermNode *declarator : *node->getSequence())
         {
             if (!mInGlobalScope && !declarator->getAsBinaryNode())
@@ -423,6 +440,103 @@ class InitializeLocalsTraverser final : public TIntermTraverser
     angle::HashMap<const TFunction *, TFunction *> mFunctionsToReplace;
 };
 
+class ExtractSwitchVariablesTraverser final : public TIntermTraverser
+{
+  public:
+    ExtractSwitchVariablesTraverser(TSymbolTable *symbolTable)
+        : TIntermTraverser(true, false, false, symbolTable)
+    {}
+
+    bool finalize(TCompiler *compiler, TIntermBlock *root)
+    {
+        if (!updateTree(compiler, root))
+        {
+            return false;
+        }
+        return mExtractedVariables.empty() || ReplaceVariables(compiler, root, mExtractedVariables);
+    }
+
+  protected:
+    bool visitSwitch(Visit visit, TIntermSwitch *node) override
+    {
+        TIntermSequence &statements = *node->getStatementList()->getSequence();
+        TIntermSequence replacement;
+        TIntermSequence declarations;
+
+        // Take all the declarations directly inside the switch.  If there is an existing
+        // initializer, leave it in as an assignment instead.  The variable declaration will be
+        // uninitialized, but InitializeUninitializedLocals will follow up and initialize it.
+        for (TIntermNode *statement : statements)
+        {
+            TIntermDeclaration *decl = statement->getAsDeclarationNode();
+            if (decl != nullptr && !decl->getSequence()->empty())
+            {
+                extractVariable(decl, &replacement, &declarations);
+            }
+            else
+            {
+                replacement.push_back(statement);
+            }
+        }
+
+        if (!declarations.empty())
+        {
+            node->getStatementList()->replaceAllChildren(std::move(replacement));
+
+            // Replace the switch with itself preceded by the extracted declarations.
+            declarations.push_back(node);
+            mMultiReplacements.emplace_back(getParentNode()->getAsBlock(), node,
+                                            std::move(declarations));
+        }
+
+        return true;
+    }
+
+  private:
+    void extractVariable(TIntermDeclaration *decl,
+                         TIntermSequence *switchStatements,
+                         TIntermSequence *extractedDeclarations)
+    {
+        // SeparateDeclarations must have already been run
+        ASSERT(decl->getSequence()->size() == 1);
+        TIntermNode *declarator = (*decl->getSequence())[0];
+
+        TIntermSymbol *symbolNode = declarator->getAsSymbolNode();
+        TIntermTyped *initializer = nullptr;
+        if (symbolNode == nullptr)
+        {
+            TIntermBinary *initNode = declarator->getAsBinaryNode();
+            ASSERT(initNode != nullptr && initNode->getOp() == EOpInitialize);
+            symbolNode  = initNode->getLeft()->getAsSymbolNode();
+            initializer = initNode->getRight();
+        }
+
+        ASSERT(symbolNode != nullptr);
+
+        // Declare a replacement temp variable; can't use the original because multiple variables
+        // with the same name might end up in the same scope.  This declaration should not have an
+        // initializer, otherwise side effects in the initializer may get duplicated.
+        TIntermDeclaration *newDecl = nullptr;
+        TVariable *newVar =
+            DeclareTempVariable(mSymbolTable, &symbolNode->getType(), EvqTemporary, &newDecl);
+
+        TIntermDeclaration *initializerLessDeclaration = new TIntermDeclaration();
+        initializerLessDeclaration->appendDeclarator(symbolNode);
+        extractedDeclarations->push_back(initializerLessDeclaration);
+
+        // If there was an initializer, turn the existing declaration into an assignment.
+        if (initializer != nullptr)
+        {
+            switchStatements->push_back(
+                new TIntermBinary(EOpAssign, symbolNode->deepCopy(), initializer));
+        }
+
+        // Finally, schedule the variable to be replaced by the new temp variable.
+        mExtractedVariables[symbolNode->uniqueId()] = new TIntermSymbol(newVar);
+    }
+
+    VariableReplacementMap mExtractedVariables;
+};
 }  // namespace
 
 void CreateInitCode(const TIntermTyped *initializedSymbol,
@@ -439,6 +553,28 @@ bool InitializeUninitializedLocals(TCompiler *compiler,
                                    bool canUseLoopsToInitialize,
                                    TSymbolTable *symbolTable)
 {
+    // In a prepass, extract all switch variables and declare them before the switch.  In a
+    // shader like this:
+    //
+    //     switch (one)
+    //     {
+    //     case 0:
+    //         float initializer_wont_execute = ...;
+    //         break;
+    //     case 1:
+    //         output = initializer_wont_execute;
+    //         break;
+    //     }
+    //
+    // The initializer of |initializer_wont_execute| will never execute.  The variable needs to be
+    // pulled out of the switch so that it's always initialized by this function.
+    ExtractSwitchVariablesTraverser extractSwitchVariables(symbolTable);
+    root->traverse(&extractSwitchVariables);
+    if (!extractSwitchVariables.finalize(compiler, root))
+    {
+        return false;
+    }
+
     InitializeLocalsTraverser traverser(shaderVersion, symbolTable, canUseLoopsToInitialize);
     traverser.collectUnnamedOutFunctions(*root);
     root->traverse(&traverser);

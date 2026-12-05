@@ -7,18 +7,18 @@
 //   Helper functions for capture and replay of traces.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_libc_calls
-#endif
-
 #include "frame_capture_test_utils.h"
+#include "common/unsafe_buffers.h"
 
 #include "common/frame_capture_utils.h"
+#include "common/span.h"
 #include "common/string_utils.h"
 
 #include <rapidjson/document.h>
 #include <rapidjson/istreamwrapper.h>
+#include <algorithm>
 #include <fstream>
+#include <string_view>
 
 namespace angle
 {
@@ -121,7 +121,7 @@ void SaveDebugFile(const std::string &outputDir,
     std::ostringstream path;
     path << outputDir << "/" << baseFileName << suffix;
     FILE *fp = fopen(path.str().c_str(), "wb");
-    fwrite(data.data(), 1, data.size(), fp);
+    ANGLE_UNSAFE_TODO(fwrite(data.data(), 1, data.size(), fp));
     fclose(fp);
 }
 }  // namespace
@@ -163,6 +163,10 @@ bool LoadTraceInfoFromJSON(const std::string &traceName,
                            const std::string &traceJsonPath,
                            TraceInfo *traceInfoOut)
 {
+    Span nameOut(traceInfoOut->name);
+    std::ranges::fill(nameOut, '\0');
+    nameOut.copy_prefix_from(Span(traceName).first(std::min(traceName.size(), nameOut.size() - 1)));
+
     rapidjson::Document doc;
     if (!LoadJSONFromFile(traceJsonPath, &doc))
     {
@@ -176,7 +180,6 @@ bool LoadTraceInfoFromJSON(const std::string &traceName,
 
     const rapidjson::Document::Object &meta = doc["TraceMetadata"].GetObj();
 
-    strncpy(traceInfoOut->name, traceName.c_str(), kTraceInfoMaxNameLen);
     traceInfoOut->frameEnd               = meta["FrameEnd"].GetInt();
     traceInfoOut->frameStart             = meta["FrameStart"].GetInt();
     traceInfoOut->isBinaryDataCompressed = meta["IsBinaryDataCompressed"].GetBool();
@@ -202,20 +205,20 @@ bool LoadTraceInfoFromJSON(const std::string &traceName,
         traceInfoOut->configAlphaBits        = meta["ConfigAlphaBits"].GetInt();
         traceInfoOut->configDepthBits        = meta["ConfigDepthBits"].GetInt();
         traceInfoOut->configStencilBits      = meta["ConfigStencilBits"].GetInt();
+        traceInfoOut->isRobustAccessEnabled  = meta.HasMember("IsRobustAccessEnabled")
+                                                   ? meta["IsRobustAccessEnabled"].GetBool()
+                                                   : false;
         traceInfoOut->areClientArraysEnabled = meta["AreClientArraysEnabled"].GetBool();
         traceInfoOut->isBindGeneratesResourcesEnabled =
             meta["IsBindGeneratesResourcesEnabled"].GetBool();
         traceInfoOut->isWebGLCompatibilityEnabled = meta["IsWebGLCompatibilityEnabled"].GetBool();
+        traceInfoOut->isHardenedContextEnabled    = meta.HasMember("IsHardenedContextEnabled")
+                                                        ? meta["IsHardenedContextEnabled"].GetBool()
+                                                        : false;
         traceInfoOut->isRobustResourceInitEnabled = meta["IsRobustResourceInitEnabled"].GetBool();
 
-        if (meta.HasMember("AreExtensionsEnabled"))
-        {
-            traceInfoOut->areExtensionsEnabled = meta["AreExtensionsEnabled"].GetBool();
-        }
-        else
-        {
-            traceInfoOut->areExtensionsEnabled = true;
-        }
+        traceInfoOut->areExtensionsEnabled =
+            meta.HasMember("AreExtensionsEnabled") ? meta["AreExtensionsEnabled"].GetBool() : true;
     }
     else
     {
@@ -370,7 +373,7 @@ uint8_t *TraceLibrary::LoadBinaryData(const char *fileName)
     FILE *fp = fopen(pathBuffer.str().c_str(), "rb");
     if (fp == 0)
     {
-        fprintf(stderr, "Error loading binary data file: %s\n", fileName);
+        std::cerr << "Error loading binary data file: " << fileName << "\n";
         exit(1);
     }
     fseek(fp, 0, SEEK_END);
@@ -379,14 +382,14 @@ uint8_t *TraceLibrary::LoadBinaryData(const char *fileName)
 
     if (mTraceInfo.isBinaryDataCompressed)
     {
-        if (!strstr(fileName, ".gz"))
+        if (std::string_view(fileName).find(".gz") == std::string_view::npos)
         {
             fprintf(stderr, "Filename does not end in .gz");
             exit(1);
         }
 
         std::vector<uint8_t> compressedData(size);
-        size_t bytesRead = fread(compressedData.data(), 1, size, fp);
+        size_t bytesRead = ANGLE_UNSAFE_TODO(fread(compressedData.data(), 1, size, fp));
         if (bytesRead != static_cast<size_t>(size))
         {
             std::cerr << "Failed to read binary data: " << bytesRead << " != " << size << "\n";
@@ -412,32 +415,16 @@ uint8_t *TraceLibrary::LoadBinaryData(const char *fileName)
     }
     else
     {
-        if (!strstr(fileName, ".angledata"))
+        if (std::string_view(fileName).find(".angledata") == std::string_view::npos)
         {
             fprintf(stderr, "Filename does not end in .angledata");
             exit(1);
         }
         mBinaryData.resize(size + 1);
-        (void)fread(mBinaryData.data(), 1, size, fp);
+        (void)ANGLE_UNSAFE_TODO(fread(mBinaryData.data(), 1, size, fp));
     }
     fclose(fp);
 
     return mBinaryData.data();
-}
-
-FrameCaptureBinaryData *TraceLibrary::ConfigureBinaryDataLoader(const char *fileName)
-{
-    std::ostringstream pathBuffer;
-    pathBuffer << mBinaryDataDir << "/" << fileName;
-
-    FrameCaptureBinaryData *binaryData = new FrameCaptureBinaryData;
-
-    binaryData->configureBinaryDataLoader(
-        mTraceInfo.isBinaryDataCompressed, mTraceInfo.binaryBlockCount,
-        static_cast<size_t>(mTraceInfo.binaryBlockSize),
-        static_cast<size_t>(mTraceInfo.binaryResidentSize),
-        static_cast<size_t>(mTraceInfo.binaryIndexOffset), pathBuffer.str());
-
-    return binaryData;
 }
 }  // namespace angle

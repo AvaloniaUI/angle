@@ -52,7 +52,6 @@ function generate_Android_bp_file() {
             # Disable all backends except Vulkan
             "angle_enable_vulkan = true"
             "angle_enable_gl = false"
-            "angle_enable_d3d9 = false"
             "angle_enable_d3d11 = false"
             "angle_enable_null = false"
             "angle_enable_metal = false"
@@ -79,6 +78,12 @@ function generate_Android_bp_file() {
             "build_angle_end2end_tests_library = true"
             "build_angle_trace_tests = false"
 
+            # Link with Perfetto Static Library
+            "angle_enable_perfetto = true"
+
+            # Log OpenGLES errors as errors in release builds
+            "angle_always_log_gles_errors = true"
+
             # This has no effect in Android.bp file, but is listed here to make the point.
             # The actual flags are added in generate_android_bp.py file.
             # Enable link time optimization.
@@ -89,7 +94,7 @@ function generate_Android_bp_file() {
             # "angle_ir = true"
         )
 
-        if [[ "$1" == "--enableApiTrace" ]]; then
+        if [[ "$ENABLE_API_TRACE" == "true" ]]; then
             gn_args=(
                 "${gn_args[@]}"
                 "angle_enable_trace = true"
@@ -111,7 +116,7 @@ function generate_Android_bp_file() {
         gn desc ${GN_OUTPUT_DIRECTORY} --format=json "*" > ${GN_OUTPUT_DIRECTORY}/desc.$abi.json
     done
 
-    python3 scripts/generate_android_bp.py \
+    vpython3 scripts/generate_android_bp.py \
         --gn_json_arm=${GN_OUTPUT_DIRECTORY}/desc.arm.json \
         --gn_json_arm64=${GN_OUTPUT_DIRECTORY}/desc.arm64.json \
         --gn_json_x86=${GN_OUTPUT_DIRECTORY}/desc.x86.json \
@@ -130,13 +135,109 @@ function generate_angle_commit_file() {
     # variable is set to {rolling_to} git hash, and that can be used by below
     # script commit_id.py as the ANGLE_COMMIT_HASH written to the angle_commit.h.
     # See b/348044346.
-    python3 src/commit_id.py \
+    vpython3 src/commit_id.py \
         gen \
         angle_commit.h
 }
 
-if [[ "$1" == "--genAndroidBp" ]];then
-    generate_Android_bp_file "$2"
+function print_help() {
+    echo "Usage: roll_aosp.sh [options]
+
+Generate Android.bp for compiling current ANGLE code in Android repo
+
+Options:
+  -h, --help                 Show this help message and exit
+  --genAndroidBp             Only test Android.bp generation without rolling deps. This should only be done in upstream chromium ANGLE checkout for testing purposes
+  --enableApiTrace           Enable API tracing in the generated Android.bp
+  --cleanGitSubmodules=true|false Clean up git submodules at the end (default to true when inside Android repo)
+
+It is allowed to pass multiple options to the script, for example:
+  roll_aosp.sh --enableApiTrace --cleanGitSubmodules=true"
+}
+
+# Check if we are inside an Android repo
+is_in_android_repo() {
+    if [[ -n "$ANDROID_BUILD_TOP" && -d "$ANDROID_BUILD_TOP/.repo" ]]; then
+        return 0
+    fi
+    if [[ -d "../../.repo" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# throw an error if ANGLE_UPSTREAM_HASH is not set (b/348044346)
+if [[ -z "${ANGLE_UPSTREAM_HASH}" ]]; then
+    echo "ANGLE_UPSTREAM_HASH environment variable is not set. Please run command 'export ANGLE_UPSTREAM_HASH=\"{git_hash}\"' before running roll_aosp.sh.
+{git_hash} should be the git hash of the most recent ANGLE commit in upstream that current repo has already rolled in."
+    exit 1
+fi
+
+CLEAN_GIT_SUBMODULES=false
+if is_in_android_repo; then
+    CLEAN_GIT_SUBMODULES=true
+fi
+
+CLEAN_GIT_SUBMODULES_EXPLICITLY_SET=false
+GEN_ANDROID_BP=false
+ENABLE_API_TRACE=false
+
+if [[ $# -eq 1 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+    print_help
+    exit 0
+fi
+
+for arg in "$@"; do
+    case "$arg" in
+        --cleanGitSubmodules)
+            if [[ "$CLEAN_GIT_SUBMODULES_EXPLICITLY_SET" == "true" ]]; then
+                echo "Error: --cleanGitSubmodules specified more than once."
+                exit 1
+            fi
+            echo "Error: --cleanGitSubmodules requires a value (e.g. --cleanGitSubmodules=true or --cleanGitSubmodules=false)"
+            echo ""
+            print_help
+            exit 1
+            ;;
+        --cleanGitSubmodules=*)
+            if [[ "$CLEAN_GIT_SUBMODULES_EXPLICITLY_SET" == "true" ]]; then
+                echo "Error: --cleanGitSubmodules specified more than once."
+                exit 1
+            fi
+            CLEAN_GIT_SUBMODULES_EXPLICITLY_SET=true
+            val="${arg#*=}"
+            if [[ "$val" == "true" ]]; then
+                CLEAN_GIT_SUBMODULES=true
+            elif [[ "$val" == "false" ]]; then
+                CLEAN_GIT_SUBMODULES=false
+            else
+                echo "Error: Invalid value '$val' for --cleanGitSubmodules. Must be true or false."
+                echo ""
+                print_help
+                exit 1
+            fi
+            ;;
+        --genAndroidBp)
+            GEN_ANDROID_BP=true
+            ;;
+        --enableApiTrace)
+            ENABLE_API_TRACE=true
+            ;;
+        -h|--help)
+            print_help
+            ;;
+        *)
+            echo "Error: Unknown option '$arg'"
+            echo ""
+            print_help
+            exit 1
+            ;;
+    esac
+done
+
+
+if [[ "$GEN_ANDROID_BP" == "true" ]]; then
+    generate_Android_bp_file
     exit 0
 fi
 
@@ -195,12 +296,10 @@ delete_after_codegen_paths=(
    "third_party/android_sdk"
    "third_party/android_system_sdk"
    "third_party/android_toolchain"
-   "third_party/bazel"
    "third_party/clspv/gn"
    "third_party/colorama"
    "third_party/jdk/current"  # subdirs only to keep third_party/jdk/BUILD.gn (not pulled by gclient as it comes from ANGLE repo)
    "third_party/llvm-build"
-   "third_party/proguard"
    "third_party/r8"
    "third_party/rust"
    "third_party/rust-toolchain"
@@ -240,7 +339,7 @@ find third_party -wholename "*/_gclient_*" -delete
 rm -rf "third_party/zlib"
 
 # Sync all of ANGLE's deps so that 'gn gen' works
-python3 scripts/bootstrap.py
+vpython3 scripts/bootstrap.py
 gclient sync --reset --force --delete_unversioned_trees
 
 # Delete outdir to ensure a clean gn run.
@@ -264,6 +363,7 @@ done
 # Delete the .git files in each dep so that it can be copied to this repo. Some deps like jsoncpp
 # have multiple layers of deps so delete everything before adding them.
 for dep in "${copy_to_aosp_paths[@]}"; do
+   git rm -rf --cached --ignore-unmatch "$dep"
    rm -rf "$dep"/.git
 done
 
@@ -277,3 +377,20 @@ done
 
 # Done with depot_tools
 rm -rf $DEPOT_TOOLS_DIR
+
+# Clean git submodules
+# This should only be performed when roll_aosp.sh is ran in
+# android_repo/external/angle.
+if [[ "$CLEAN_GIT_SUBMODULES" == "true" ]]; then
+    # delete submodules
+    # first save the submodules dir to a list
+    files=$(git ls-files -s | awk '/^160000/ { print $4; }')
+    for f in $files
+    do
+        # remove the submodules from git:
+        git rm -f --cached $f
+        # remove the submodules from disk:
+        echo "remove $f from disk"
+        rm -rf $f
+    done
+fi

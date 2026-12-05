@@ -133,7 +133,6 @@ class Renderer11 : public RendererD3D
 
     int getMajorShaderModel() const override;
     int getMinorShaderModel() const override;
-    std::string getShaderModelSuffix() const override;
 
     // Pixel operations
     angle::Result copyImage2D(const gl::Context *context,
@@ -251,13 +250,11 @@ class Renderer11 : public RendererD3D
                                            GLsizei width,
                                            GLsizei height,
                                            int levels,
-                                           const std::string &label,
-                                           bool hintLevelZeroOnly) override;
+                                           const std::string &label) override;
     TextureStorage *createTextureStorageCube(GLenum internalformat,
                                              BindFlags bindFlags,
                                              int size,
                                              int levels,
-                                             bool hintLevelZeroOnly,
                                              const std::string &label) override;
     TextureStorage *createTextureStorage3D(GLenum internalformat,
                                            BindFlags bindFlags,
@@ -413,10 +410,6 @@ class Renderer11 : public RendererD3D
     // Necessary hack for default framebuffers in D3D.
     FramebufferImpl *createDefaultFramebuffer(const gl::FramebufferState &state) override;
 
-    angle::Result getScratchMemoryBuffer(Context11 *context11,
-                                         size_t requestedSize,
-                                         angle::MemoryBuffer **bufferOut);
-
     gl::Version getMaxSupportedESVersion() const override;
     gl::Version getMaxConformantESVersion() const override;
 
@@ -450,25 +443,14 @@ class Renderer11 : public RendererD3D
         return mResourceManager11.allocate(context, this, nullptr, initData, resourceOut);
     }
 
-    template <typename DescT>
-    angle::Result allocateTexture(d3d::Context *context,
-                                  const DescT &desc,
-                                  const d3d11::Format &format,
-                                  TextureHelper11 *textureOut)
-    {
-        return allocateTexture(context, desc, format, nullptr, textureOut);
-    }
-
     angle::Result allocateTexture(d3d::Context *context,
                                   const D3D11_TEXTURE2D_DESC &desc,
                                   const d3d11::Format &format,
-                                  const D3D11_SUBRESOURCE_DATA *initData,
                                   TextureHelper11 *textureOut);
 
     angle::Result allocateTexture(d3d::Context *context,
                                   const D3D11_TEXTURE3D_DESC &desc,
                                   const d3d11::Format &format,
-                                  const D3D11_SUBRESOURCE_DATA *initData,
                                   TextureHelper11 *textureOut);
 
     angle::Result clearRenderTarget(const gl::Context *context,
@@ -612,8 +594,6 @@ class Renderer11 : public RendererD3D
     angle::ComPtr<ID3D11Debug> mDebug;
 
     std::vector<GLuint> mScratchIndexDataBuffer;
-
-    angle::ScratchBuffer mScratchMemoryBuffer;
 
     DebugAnnotatorContext11 mAnnotatorContext;
 

@@ -14,6 +14,7 @@
 #include "libANGLE/BlobCache.h"
 #include "libANGLE/Context.h"
 #include "libANGLE/Display.h"
+#include "libANGLE/LoggingAnnotator.h"
 #include "libANGLE/renderer/vulkan/BufferVk.h"
 #include "libANGLE/renderer/vulkan/ContextVk.h"
 #include "libANGLE/renderer/vulkan/DeviceVk.h"
@@ -31,6 +32,8 @@ namespace rx
 
 namespace
 {
+constexpr uint32_t kDisplayVkScratchBufferLifetime = 1000u;
+
 // Query surface format and colorspace support.
 void GetSupportedFormatColorspaces(VkPhysicalDevice physicalDevice,
                                    const angle::FeaturesVk &featuresVk,
@@ -53,16 +56,16 @@ void GetSupportedFormatColorspaces(VkPhysicalDevice physicalDevice,
         uint32_t surfaceFormatCount = 0;
 
         // Query the count first
-        VkResult result = vkGetPhysicalDeviceSurfaceFormats2KHR(physicalDevice, &surfaceInfo2,
-                                                                &surfaceFormatCount, nullptr);
+        VkResult result = VK_CALL(vkGetPhysicalDeviceSurfaceFormats2KHR, physicalDevice,
+                                  &surfaceInfo2, &surfaceFormatCount, nullptr);
         ASSERT(result == VK_SUCCESS);
         ASSERT(surfaceFormatCount > 0);
 
         // Query the VkSurfaceFormat2KHR list
         std::vector<VkSurfaceFormat2KHR> surfaceFormats2(surfaceFormatCount,
                                                          kSurfaceFormat2Initializer);
-        result = vkGetPhysicalDeviceSurfaceFormats2KHR(physicalDevice, &surfaceInfo2,
-                                                       &surfaceFormatCount, surfaceFormats2.data());
+        result = VK_CALL(vkGetPhysicalDeviceSurfaceFormats2KHR, physicalDevice, &surfaceInfo2,
+                         &surfaceFormatCount, surfaceFormats2.data());
         ASSERT(result == VK_SUCCESS);
 
         *surfaceFormatsOut = std::move(surfaceFormats2);
@@ -71,14 +74,14 @@ void GetSupportedFormatColorspaces(VkPhysicalDevice physicalDevice,
     {
         uint32_t surfaceFormatCount = 0;
         // Query the count first
-        VkResult result = vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface,
-                                                               &surfaceFormatCount, nullptr);
+        VkResult result = VK_CALL(vkGetPhysicalDeviceSurfaceFormatsKHR, physicalDevice, surface,
+                                  &surfaceFormatCount, nullptr);
         ASSERT(result == VK_SUCCESS);
 
         // Query the VkSurfaceFormatKHR list
         std::vector<VkSurfaceFormatKHR> surfaceFormats(surfaceFormatCount);
-        result = vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &surfaceFormatCount,
-                                                      surfaceFormats.data());
+        result = VK_CALL(vkGetPhysicalDeviceSurfaceFormatsKHR, physicalDevice, surface,
+                         &surfaceFormatCount, surfaceFormats.data());
         ASSERT(result == VK_SUCCESS);
 
         // Copy over data from std::vector<VkSurfaceFormatKHR> to std::vector<VkSurfaceFormat2KHR>
@@ -135,7 +138,7 @@ angle::vk::ICD ChooseICDFromAttribs(const egl::AttributeMap &attribs)
     return angle::vk::ICD::Default;
 }
 
-void InstallDebugAnnotator(egl::Display *display, vk::Renderer *renderer)
+void InstallDebugAnnotator(vk::Renderer *renderer)
 {
     bool installedAnnotator = false;
 
@@ -145,17 +148,15 @@ void InstallDebugAnnotator(egl::Display *display, vk::Renderer *renderer)
 
     if (!installedAnnotator)
     {
-        std::unique_lock<angle::SimpleMutex> lock(gl::GetDebugMutex());
-        display->setGlobalDebugAnnotator();
+        angle::SetGlobalDebugAnnotator();
     }
 }
 }  // namespace
 
 DisplayVk::DisplayVk(const egl::DisplayState &state)
     : DisplayImpl(state),
-      vk::ErrorContext(new vk::Renderer()),
-      mScratchBuffer(1000u),
-      mSupportedColorspaceFormatsMap{}
+      ThreadSafeDisplayVk(new vk::Renderer()),
+      mScratchBuffer(kDisplayVkScratchBufferLifetime)
 {}
 
 DisplayVk::~DisplayVk()
@@ -174,10 +175,10 @@ egl::Error DisplayVk::initialize(egl::Display *display)
         static_cast<uint32_t>(attribs.get(EGL_PLATFORM_ANGLE_DEVICE_ID_HIGH_ANGLE, 0));
     const uint32_t preferredDeviceId =
         static_cast<uint32_t>(attribs.get(EGL_PLATFORM_ANGLE_DEVICE_ID_LOW_ANGLE, 0));
-    const uint8_t *preferredDeviceUuid = reinterpret_cast<const uint8_t *>(
-        attribs.get(EGL_PLATFORM_ANGLE_VULKAN_DEVICE_UUID_ANGLE, 0));
-    const uint8_t *preferredDriverUuid = reinterpret_cast<const uint8_t *>(
-        attribs.get(EGL_PLATFORM_ANGLE_VULKAN_DRIVER_UUID_ANGLE, 0));
+    const uint8_t *preferredDeviceUuid =
+        mState.vulkanDeviceUUID.has_value() ? mState.vulkanDeviceUUID->data() : nullptr;
+    const uint8_t *preferredDriverUuid =
+        mState.vulkanDriverUUID.has_value() ? mState.vulkanDriverUUID->data() : nullptr;
     const VkDriverId preferredDriverId =
         static_cast<VkDriverId>(attribs.get(EGL_PLATFORM_ANGLE_VULKAN_DRIVER_ID_ANGLE, 0));
 
@@ -189,7 +190,7 @@ egl::Error DisplayVk::initialize(egl::Display *display)
 
     mDeviceQueueIndex = mRenderer->getDeviceQueueIndex(egl::ContextPriority::Medium);
 
-    InstallDebugAnnotator(display, mRenderer);
+    InstallDebugAnnotator(mRenderer);
 
     // Query and cache supported surface format and colorspace for later use.
     initSupportedSurfaceFormatColorspaces();
@@ -204,21 +205,20 @@ void DisplayVk::terminate()
     mRenderer->onDestroy(this);
 }
 
-egl::Error DisplayVk::makeCurrent(egl::Display *display,
-                                  egl::Surface * /*drawSurface*/,
-                                  egl::Surface * /*readSurface*/,
-                                  gl::Context * /*context*/)
+egl::Error ThreadSafeDisplayVk::makeCurrent(egl::Surface * /*drawSurface*/,
+                                            egl::Surface * /*readSurface*/,
+                                            gl::Context * /*context*/)
 {
-    InstallDebugAnnotator(display, mRenderer);
+    InstallDebugAnnotator(mRenderer);
     return egl::NoError();
 }
 
-bool DisplayVk::testDeviceLost()
+bool ThreadSafeDisplayVk::testDeviceLost()
 {
     return mRenderer->isDeviceLost();
 }
 
-egl::Error DisplayVk::restoreLostDevice(const egl::Display *display)
+egl::Error ThreadSafeDisplayVk::restoreLostDevice(const egl::ThreadSafeDisplay *display)
 {
     // A vulkan device cannot be restored, the entire renderer would have to be re-created along
     // with any other EGL objects that reference it.
@@ -319,7 +319,7 @@ ShareGroupImpl *DisplayVk::createShareGroup(const egl::ShareGroupState &state)
     return new ShareGroupVk(state, mRenderer);
 }
 
-bool DisplayVk::isConfigFormatSupported(VkFormat format) const
+bool ThreadSafeDisplayVk::isConfigFormatSupported(VkFormat format) const
 {
     // Requires VK_GOOGLE_surfaceless_query extension to be supported.
     ASSERT(mRenderer->getFeatures().supportsSurfacelessQueryExtension.enabled);
@@ -338,9 +338,9 @@ bool DisplayVk::isConfigFormatSupported(VkFormat format) const
     return false;
 }
 
-bool DisplayVk::isSurfaceFormatColorspacePairSupported(VkSurfaceKHR surface,
-                                                       VkFormat format,
-                                                       VkColorSpaceKHR colorspace) const
+bool ThreadSafeDisplayVk::isSurfaceFormatColorspacePairSupported(VkSurfaceKHR surface,
+                                                                 VkFormat format,
+                                                                 VkColorSpaceKHR colorspace) const
 {
     if (mSupportedColorspaceFormatsMap.size() > 0)
     {
@@ -376,12 +376,12 @@ bool DisplayVk::isSurfaceFormatColorspacePairSupported(VkSurfaceKHR surface,
     return false;
 }
 
-bool DisplayVk::isColorspaceSupported(VkColorSpaceKHR colorspace) const
+bool ThreadSafeDisplayVk::isColorspaceSupported(VkColorSpaceKHR colorspace) const
 {
     return mSupportedColorspaceFormatsMap.count(colorspace) > 0;
 }
 
-void DisplayVk::initSupportedSurfaceFormatColorspaces()
+void ThreadSafeDisplayVk::initSupportedSurfaceFormatColorspaces()
 {
     const angle::FeaturesVk &featuresVk = mRenderer->getFeatures();
     if (featuresVk.supportsSurfacelessQueryExtension.enabled &&
@@ -420,15 +420,7 @@ ContextImpl *DisplayVk::createContext(const gl::State &state,
     return new ContextVk(state, errorSet, mRenderer);
 }
 
-StreamProducerImpl *DisplayVk::createStreamProducerD3DTexture(
-    egl::Stream::ConsumerType consumerType,
-    const egl::AttributeMap &attribs)
-{
-    UNIMPLEMENTED();
-    return static_cast<StreamProducerImpl *>(0);
-}
-
-EGLSyncImpl *DisplayVk::createSync()
+EGLSyncImpl *ThreadSafeDisplayVk::createSync()
 {
     return new EGLSyncVk();
 }
@@ -443,10 +435,10 @@ gl::Version DisplayVk::getMaxConformantESVersion() const
     return mRenderer->getMaxConformantESVersion();
 }
 
-egl::Error DisplayVk::validateImageClientBuffer(const gl::Context *context,
-                                                EGLenum target,
-                                                EGLClientBuffer clientBuffer,
-                                                const egl::AttributeMap &attribs) const
+egl::Error ThreadSafeDisplayVk::validateImageClientBuffer(const gl::Context *context,
+                                                          EGLenum target,
+                                                          EGLClientBuffer clientBuffer,
+                                                          const egl::AttributeMap &attribs) const
 {
     switch (target)
     {
@@ -494,7 +486,8 @@ egl::Error DisplayVk::validateImageClientBuffer(const gl::Context *context,
             return egl::NoError();
         }
         default:
-            return DisplayImpl::validateImageClientBuffer(context, target, clientBuffer, attribs);
+            return ThreadSafeDisplayImpl::validateImageClientBuffer(context, target, clientBuffer,
+                                                                    attribs);
     }
 }
 
@@ -535,12 +528,11 @@ void DisplayVk::generateExtensions(egl::DisplayExtensions *outExtensions) const
     outExtensions->glTexture2DImage      = true;
     outExtensions->glTextureCubemapImage = true;
     outExtensions->glTexture3DImage      = getFeatures().supportsSampler2dViewOf3d.enabled;
-    outExtensions->glRenderbufferImage = true;
+    outExtensions->glRenderbufferImage   = true;
     outExtensions->imageNativeBuffer     = getFeatures().supportsAndroidHardwareBuffer.enabled;
-    outExtensions->surfacelessContext = true;
-    outExtensions->glColorspace       = true;
-    outExtensions->imageGlColorspace =
-        outExtensions->glColorspace && getFeatures().supportsImageFormatList.enabled;
+    outExtensions->surfacelessContext    = true;
+    outExtensions->glColorspace          = true;
+    outExtensions->imageGlColorspace     = outExtensions->glColorspace;
 
 #if defined(ANGLE_PLATFORM_ANDROID)
     outExtensions->getNativeClientBufferANDROID = true;
@@ -553,14 +545,6 @@ void DisplayVk::generateExtensions(egl::DisplayExtensions *outExtensions) const
     outExtensions->frontBufferAutoRefreshANDROID =
         getFeatures().supportsSwapchainMaintenance1.enabled;
 #endif  // defined(ANGLE_PLATFORM_ANDROID)
-
-    // EGL_EXT_image_dma_buf_import is only exposed if EGL_EXT_image_dma_buf_import_modifiers can
-    // also be exposed.  The Vulkan extensions that support these EGL extensions are not split in
-    // the same way; both Vulkan extensions are needed for EGL_EXT_image_dma_buf_import, and with
-    // both Vulkan extensions, EGL_EXT_image_dma_buf_import_modifiers is also supportable.
-    outExtensions->imageDmaBufImportEXT = getFeatures().supportsExternalMemoryDmaBuf.enabled &&
-                                          getFeatures().supportsImageDrmFormatModifier.enabled;
-    outExtensions->imageDmaBufImportModifiersEXT = outExtensions->imageDmaBufImportEXT;
 
     // Disable context priority when non-zero memory init is enabled. This enforces a queue order.
     outExtensions->contextPriority = !getFeatures().allocateNonZeroMemory.enabled;
@@ -619,8 +603,7 @@ void DisplayVk::generateExtensions(egl::DisplayExtensions *outExtensions) const
     outExtensions->surfaceCompressionEXT =
         getFeatures().supportsImageCompressionControlSwapchain.enabled;
 
-    outExtensions->contextPriorityRealtimeNV = (getFeatures().supportsGlobalPriority.enabled &&
-                                                getFeatures().supportsGlobalPriorityQuery.enabled);
+    outExtensions->contextPriorityRealtimeNV = getFeatures().supportsGlobalPriority.enabled;
 }
 
 void DisplayVk::generateCaps(egl::Caps *outCaps) const
@@ -634,10 +617,10 @@ const char *DisplayVk::getWSILayer() const
     return nullptr;
 }
 
-void DisplayVk::handleError(VkResult result,
-                            const char *file,
-                            const char *function,
-                            unsigned int line)
+void ThreadSafeDisplayVk::handleError(VkResult result,
+                                      const char *file,
+                                      const char *function,
+                                      unsigned int line)
 {
     ASSERT(result != VK_SUCCESS);
 
@@ -674,7 +657,23 @@ void DisplayVk::putBlob(const angle::BlobCacheKey &key, const angle::MemoryBuffe
 
 bool DisplayVk::getBlob(const angle::BlobCacheKey &key, angle::BlobCacheValue *valueOut)
 {
-    return getBlobCache()->get(nullptr, &mScratchBuffer, key, valueOut);
+    // Note: The value handed back is a view into the scratch buffer, not a copy.  This is why the
+    // scratch buffer is per thread.
+    angle::ScratchBuffer *scratchBuffer = nullptr;
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mBlobScratchBuffersMutex);
+        scratchBuffer =
+            &mBlobScratchBuffers
+                 .try_emplace(std::this_thread::get_id(), kDisplayVkScratchBufferLifetime)
+                 .first->second;
+    }
+
+    return getBlobCache()->get(nullptr, scratchBuffer, key, valueOut);
+}
+
+bool DisplayVk::getBlobSize(const angle::BlobCacheKey &key, size_t *sizeOut)
+{
+    return getBlobCache()->getSize(nullptr, key, sizeOut);
 }
 
 std::shared_ptr<angle::WaitableEvent> DisplayVk::postMultiThreadWorkerTask(
@@ -698,11 +697,11 @@ void DisplayVk::unlockVulkanQueue()
     mRenderer->unlockVulkanQueueForExternalAccess();
 }
 
-egl::Error DisplayVk::querySupportedCompressionRates(const egl::Config *configuration,
-                                                     const egl::AttributeMap &attributes,
-                                                     EGLint *rates,
-                                                     EGLint rate_size,
-                                                     EGLint *num_rates) const
+egl::Error ThreadSafeDisplayVk::querySupportedCompressionRates(const egl::Config *configuration,
+                                                               const egl::AttributeMap &attributes,
+                                                               EGLint *rates,
+                                                               EGLint rate_size,
+                                                               EGLint *num_rates) const
 {
     ASSERT(mRenderer->getFeatures().supportsImageCompressionControl.enabled);
     ASSERT(mRenderer->getFeatures().supportsImageCompressionControlSwapchain.enabled);
@@ -728,8 +727,8 @@ egl::Error DisplayVk::querySupportedCompressionRates(const egl::Config *configur
     imageFormatInfo.type   = VK_IMAGE_TYPE_2D;
     imageFormatInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     imageFormatInfo.usage  = vk::kImageUsageTransferBits | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 
     VkImageCompressionPropertiesEXT compressionProperties = {};
     compressionProperties.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT;
@@ -738,8 +737,9 @@ egl::Error DisplayVk::querySupportedCompressionRates(const egl::Config *configur
     imageFormatProperties2.sType                    = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
     imageFormatProperties2.pNext                    = &compressionProperties;
 
-    VkResult result = vkGetPhysicalDeviceImageFormatProperties2(
-        mRenderer->getPhysicalDevice(), &imageFormatInfo, &imageFormatProperties2);
+    VkResult result =
+        VK_CALL(vkGetPhysicalDeviceImageFormatProperties2, mRenderer->getPhysicalDevice(),
+                &imageFormatInfo, &imageFormatProperties2);
 
     if (result == VK_ERROR_FORMAT_NOT_SUPPORTED)
     {

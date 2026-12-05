@@ -194,7 +194,6 @@ bool IsPlatformAvailable(const CompilerParameters &param)
     switch (param.output)
     {
         case SH_HLSL_4_1_OUTPUT:
-        case SH_HLSL_3_0_OUTPUT:
         {
             angle::PoolAllocator allocator;
             InitializePoolIndex();
@@ -266,8 +265,6 @@ CompilerPerfTest::CompilerPerfTest()
 
 void CompilerPerfTest::SetUp()
 {
-    ANGLEPerfTest::SetUp();
-
     InitializePoolIndex();
     SetGlobalPoolAllocator(&mAllocator);
 
@@ -281,6 +278,9 @@ void CompilerPerfTest::SetUp()
     }
 
     setTestShader(params.shaderSource);
+
+    // Runs warmup if enabled
+    ANGLEPerfTest::SetUp();
 }
 
 void CompilerPerfTest::TearDown()

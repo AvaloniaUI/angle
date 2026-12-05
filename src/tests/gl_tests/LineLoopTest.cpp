@@ -4,10 +4,9 @@
 // found in the LICENSE file.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
+#include <array>
 
+#include "common/span.h"
 #include "test_utils/ANGLETest.h"
 
 #include "test_utils/gl_raii.h"
@@ -49,7 +48,7 @@ class LineLoopTest : public ANGLETest<>
 
     void checkPixels()
     {
-        std::vector<GLubyte> pixels(getWindowWidth() * getWindowHeight() * 4);
+        std::vector<GLColor> pixels(getWindowWidth() * getWindowHeight());
         glReadPixels(0, 0, getWindowWidth(), getWindowHeight(), GL_RGBA, GL_UNSIGNED_BYTE,
                      &pixels[0]);
 
@@ -59,11 +58,11 @@ class LineLoopTest : public ANGLETest<>
         {
             for (int x = 0; x < getWindowWidth(); x++)
             {
-                const GLubyte *pixel = &pixels[0] + ((y * getWindowWidth() + x) * 4);
+                const GLColor &pixel = pixels[y * getWindowWidth() + x];
 
-                EXPECT_EQ(pixel[0], 0) << "Failed at " << x << ", " << y << std::endl;
-                EXPECT_EQ(pixel[1], pixel[2]) << "Failed at " << x << ", " << y << std::endl;
-                ASSERT_EQ(pixel[3], 255) << "Failed at " << x << ", " << y << std::endl;
+                EXPECT_EQ(pixel.R, 0) << "Failed at " << x << ", " << y << std::endl;
+                EXPECT_EQ(pixel.G, pixel.B) << "Failed at " << x << ", " << y << std::endl;
+                ASSERT_EQ(pixel.A, 255) << "Failed at " << x << ", " << y << std::endl;
             }
         }
     }
@@ -198,8 +197,8 @@ TEST_P(LineLoopTest, LineLoopUByteIndicesBlend)
     // This doesn't occur on Windows 10 (Version 1511) though.
     ignoreD3D11SDKLayersWarnings();
 
-    static const GLubyte indices[] = {0, 7, 6, 9, 8, 0};
-    runTestBlend(GL_UNSIGNED_BYTE, 0, indices + 1);
+    static const std::array<GLubyte, 6> indices = {0, 7, 6, 9, 8, 0};
+    runTestBlend(GL_UNSIGNED_BYTE, 0, &indices[1]);
 }
 
 // Line loop test that draws a loop and a strip, blends the colors, and checks they're correct. No
@@ -209,8 +208,8 @@ TEST_P(LineLoopTest, LineLoopUShortIndicesBlend)
     // http://anglebug.com/42265165: Disable D3D11 SDK Layers warnings checks.
     ignoreD3D11SDKLayersWarnings();
 
-    static const GLushort indices[] = {0, 7, 6, 9, 8, 0};
-    runTestBlend(GL_UNSIGNED_SHORT, 0, indices + 1);
+    static const std::array<GLushort, 6> indices = {0, 7, 6, 9, 8, 0};
+    runTestBlend(GL_UNSIGNED_SHORT, 0, &indices[1]);
 }
 
 // Line loop test that draws a loop and a strip, blends the colors, and checks they're correct. No
@@ -225,8 +224,8 @@ TEST_P(LineLoopTest, LineLoopUIntIndicesBlend)
     // http://anglebug.com/42265165: Disable D3D11 SDK Layers warnings checks.
     ignoreD3D11SDKLayersWarnings();
 
-    static const GLuint indices[] = {0, 7, 6, 9, 8, 0};
-    runTestBlend(GL_UNSIGNED_INT, 0, indices + 1);
+    static const std::array<GLuint, 6> indices = {0, 7, 6, 9, 8, 0};
+    runTestBlend(GL_UNSIGNED_INT, 0, &indices[1]);
 }
 
 // Line loop test that draws a loop and a strip, blends the colors, and checks they're correct.
@@ -291,8 +290,8 @@ TEST_P(LineLoopTest, LineLoopUByteIndicesNoBlend)
     // This doesn't occur on Windows 10 (Version 1511) though.
     ignoreD3D11SDKLayersWarnings();
 
-    static const GLubyte indices[] = {0, 7, 6, 9, 8, 0};
-    runTestNoBlend(GL_UNSIGNED_BYTE, 0, indices + 1);
+    static const std::array<GLubyte, 6> indices = {0, 7, 6, 9, 8, 0};
+    runTestNoBlend(GL_UNSIGNED_BYTE, 0, &indices[1]);
 }
 
 // Line loop test that draws a loop, reads it, then a strip, reads it, and confirms the pixels are
@@ -302,8 +301,8 @@ TEST_P(LineLoopTest, LineLoopUShortIndicesNoBlend)
     // http://anglebug.com/42265165: Disable D3D11 SDK Layers warnings checks.
     ignoreD3D11SDKLayersWarnings();
 
-    static const GLushort indices[] = {0, 7, 6, 9, 8, 0};
-    runTestNoBlend(GL_UNSIGNED_SHORT, 0, indices + 1);
+    static const std::array<GLushort, 6> indices = {0, 7, 6, 9, 8, 0};
+    runTestNoBlend(GL_UNSIGNED_SHORT, 0, &indices[1]);
 }
 
 // Line loop test that draws a loop, reads it, then a strip, reads it, and confirms the pixels are
@@ -318,8 +317,8 @@ TEST_P(LineLoopTest, LineLoopUIntIndicesNoBlend)
     // http://anglebug.com/42265165: Disable D3D11 SDK Layers warnings checks.
     ignoreD3D11SDKLayersWarnings();
 
-    static const GLuint indices[] = {0, 7, 6, 9, 8, 0};
-    runTestNoBlend(GL_UNSIGNED_INT, 0, indices + 1);
+    static const std::array<GLuint, 6> indices = {0, 7, 6, 9, 8, 0};
+    runTestNoBlend(GL_UNSIGNED_INT, 0, &indices[1]);
 }
 
 // Line loop test that draws a loop, reads it, then a strip, reads it, and confirms the pixels are
@@ -461,7 +460,166 @@ TEST_P(LineLoopTest, SimpleDrawArrays)
 }
 
 class LineLoopTestES3 : public LineLoopTest
-{};
+{
+  protected:
+    void runTestInstanced(std::function<void(void)> definePositionBuffer,
+                          std::function<void(void)> defineColorBuffer,
+                          std::function<void(void)> draw)
+    {
+        // http://anglebug.com/42265165: Disable D3D11 SDK Layers warnings checks.
+        ignoreD3D11SDKLayersWarnings();
+
+        constexpr char kVS[] = R"(#version 300 es
+    precision mediump float;
+    in vec2 position;
+    in vec2 colorIn;
+    out vec2 color;
+    void main()
+    {
+        gl_Position = vec4(position, 0, 1);
+        if ((gl_InstanceID / 2) % 2 == 1)
+        {
+            gl_Position.y += 1.0;
+        }
+        if (gl_InstanceID % 2 == 1)
+        {
+            gl_Position.x += 1.0;
+        }
+        color = colorIn;
+    })";
+
+        constexpr char kFS[] = R"(#version 300 es
+    precision mediump float;
+    in vec2 color;
+    out vec4 colorOut;
+    void main()
+    {
+        colorOut = vec4(color, 0, 1);
+    })";
+
+        ANGLE_GL_PROGRAM(program, kVS, kFS);
+        glUseProgram(program);
+
+        const GLint posLoc = glGetAttribLocation(program, "position");
+        const GLint colLoc = glGetAttribLocation(program, "colorIn");
+
+        // Draw 4 squares.  With a divisor of 2 on color, 2 of them will be one color, two the
+        // other.
+
+        GLBuffer position;
+        glBindBuffer(GL_ARRAY_BUFFER, position);
+        definePositionBuffer();
+        glEnableVertexAttribArray(posLoc);
+        glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+
+        GLBuffer color;
+        glBindBuffer(GL_ARRAY_BUFFER, color);
+        defineColorBuffer();
+        glEnableVertexAttribArray(colLoc);
+        glVertexAttribPointer(colLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        glVertexAttribDivisor(colLoc, 2);
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        draw();
+
+        // Verify pixels.  The result looks like the following:
+        //
+        //      +-----------------------+
+        //      |                       |
+        //      |   +----+     +----+   |
+        //      |   |    |     |    |   |  <-- two red squares
+        //      |   |    |     |    |   |
+        //      |   +----+     +----+   |
+        //      |                       |
+        //      |                       |
+        //      |   +----+     +----+   |
+        //      |   |    |     |    |   |  <-- two green squares
+        //      |   |    |     |    |   |
+        //      |   +----+     +----+   |
+        //      |                       |
+        //      +-----------------------+
+        //            |
+        //            V
+        //  Black inside and outside the squares
+        //
+        const int w = getWindowWidth();
+        const int h = getWindowHeight();
+        // Don't check too close to the lines to account for precision issues.  This is the margin
+        // from the middle of the lines.
+        const int m = 2;
+        const GLColor green(51, 153, 0, 255);
+
+        // Left of squares
+        EXPECT_PIXEL_RECT_EQ(0, 0, w / 8 - m, h, GLColor::black);
+        // Between squares
+        EXPECT_PIXEL_RECT_EQ(w / 2 - w / 8 + m, 0, w / 4 - m * 2, h, GLColor::black);
+        // Right of squares
+        EXPECT_PIXEL_RECT_EQ(w - w / 8 + m, 0, w / 8 - m, h, GLColor::black);
+
+        // Above squares
+        EXPECT_PIXEL_RECT_EQ(0, 0, w, h / 8 - m, GLColor::black);
+        // Between squares
+        EXPECT_PIXEL_RECT_EQ(0, h / 2 - h / 8 + m, w, h / 4 - m * 2, GLColor::black);
+        // Below squares
+        EXPECT_PIXEL_RECT_EQ(0, h - h / 8 + m, w, h / 8 - m, GLColor::black);
+
+        // Check the lines of the squares, leaving a margin for precision errors.
+        std::vector<GLColor> result(w * h);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, result.data());
+
+        auto checkHorizontalLine = [&result, w](int x, int y, int width, GLColor expect) {
+            for (int c = 0; c < width; ++c)
+            {
+                if (result[y * w + x + c] != expect)
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto checkVerticalLine = [&result, w](int x, int y, int height, GLColor expect) {
+            for (int r = 0; r < height; ++r)
+            {
+                if (result[(y + r) * w + x] != expect)
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        for (int x : {w / 8, w / 2 - w / 8, w / 2 + w / 8, w - w / 8})
+        {
+            const int y      = h / 8 + m;
+            const int length = h / 4 - m * 2;
+            // The line may not exactly land on |x|, check around it too, one of them should be
+            // non-black.
+            EXPECT_TRUE(checkVerticalLine(x - 1, y, length, GLColor::red) ^
+                        checkVerticalLine(x, y, length, GLColor::red) ^
+                        checkVerticalLine(x + 1, y, length, GLColor::red));
+            EXPECT_TRUE(checkVerticalLine(x - 1, h / 2 + y, length, green) ^
+                        checkVerticalLine(x, h / 2 + y, length, green) ^
+                        checkVerticalLine(x + 1, h / 2 + y, length, green));
+        }
+        for (int y : {h / 8, h / 2 - h / 8, h / 2 + h / 8, h - h / 8})
+        {
+            const int x          = w / 8 + m;
+            const int length     = w / 4 - m * 2;
+            const GLColor expect = y < h / 2 ? GLColor::red : green;
+            EXPECT_PIXEL_RECT_EQ(x, y, length, 1, expect);
+            EXPECT_PIXEL_RECT_EQ(w / 2 + x, y, length, 1, expect);
+
+            EXPECT_TRUE(checkHorizontalLine(x, y - 1, length, expect) ^
+                        checkHorizontalLine(x, y, length, expect) ^
+                        checkHorizontalLine(x, y + 1, length, expect));
+            EXPECT_TRUE(checkHorizontalLine(w / 2 + x, y - 1, length, expect) ^
+                        checkHorizontalLine(w / 2 + x, y, length, expect) ^
+                        checkHorizontalLine(w / 2 + x, y + 1, length, expect));
+        }
+
+        ASSERT_GL_NO_ERROR();
+    }
+};
 
 // Test that uploading data to buffer that's in use then using it for line loop elements works.
 TEST_P(LineLoopTestES3, UseAsUBOThenUpdateThenLineLoopUByteIndexBuffer)
@@ -485,6 +643,163 @@ TEST_P(LineLoopTestES3, UseAsUBOThenUpdateThenLineLoopUByteIndexBuffer)
 
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
+}
+
+// Test glDrawArraysInstanced with a line loop and a non-zero divisor.
+TEST_P(LineLoopTestES3, LineLoopDrawArraysInstanced)
+{
+    const int w        = getWindowWidth();
+    const int h        = getWindowHeight();
+    const float left   = static_cast<float>(w / 8) / (w - 1) * 2.0 - 1.0;
+    const float right  = static_cast<float>(w / 2 - w / 8) / (w - 1) * 2.0 - 1.0;
+    const float top    = static_cast<float>(h / 8) / (h - 1) * 2.0 - 1.0;
+    const float bottom = static_cast<float>(h / 2 - h / 8) / (h - 1) * 2.0 - 1.0;
+
+    const GLfloat kPositions[] = {
+        // Top left.  Instances 1 and 3 shift this square to the right.  Instances 2 and 3 shift it
+        // down.
+        left, top, left, bottom, right, bottom, right, top,
+    };
+    constexpr GLfloat kColors[] = {
+        // Top
+        1.0f,
+        0.0f,
+        // Bottom
+        0.2f,
+        0.6f,
+    };
+    runTestInstanced(
+        [&kPositions]() {
+            glBufferData(GL_ARRAY_BUFFER, sizeof(kPositions), kPositions, GL_STATIC_DRAW);
+        },
+        [&kColors]() { glBufferData(GL_ARRAY_BUFFER, sizeof(kColors), kColors, GL_STATIC_DRAW); },
+        []() { glDrawArraysInstanced(GL_LINE_LOOP, 0, 4, 4); });
+}
+
+// Test glDrawArraysInstancedBaseInstance with a line loop and a non-zero divisor.
+TEST_P(LineLoopTestES3, LineLoopDrawArraysInstancedBaseInstance)
+{
+    const bool hasEXT   = IsGLExtensionEnabled("GL_EXT_base_instance");
+    const bool hasANGLE = IsGLExtensionEnabled("GL_ANGLE_base_vertex_base_instance");
+    ANGLE_SKIP_TEST_IF(!hasEXT && !hasANGLE);
+
+    const int w        = getWindowWidth();
+    const int h        = getWindowHeight();
+    const float left   = static_cast<float>(w / 8) / (w - 1) * 2.0 - 1.0;
+    const float right  = static_cast<float>(w / 2 - w / 8) / (w - 1) * 2.0 - 1.0;
+    const float top    = static_cast<float>(h / 8) / (h - 1) * 2.0 - 1.0;
+    const float bottom = static_cast<float>(h / 2 - h / 8) / (h - 1) * 2.0 - 1.0;
+
+    const GLfloat kPositions[] = {
+        // Top left.  Instances 1 and 3 shift this square to the right.  Instances 2 and 3 shift it
+        // down.
+        left, top, left, bottom, right, bottom, right, top,
+    };
+    constexpr GLfloat kColors[] = {
+        // 5 unused attributes, skipped by base instance
+        // clang-format off
+        0.1f, 0.2f,
+        0.3f, 0.4f,
+        0.5f, 0.6f,
+        0.7f, 0.8f,
+        0.9f, 0.95f,
+        // Top
+        1.0f, 0.0f,
+        // Bottom
+        0.2f, 0.6f,
+        // clang-format on
+    };
+    runTestInstanced(
+        [&kPositions]() {
+            glBufferData(GL_ARRAY_BUFFER, sizeof(kPositions), kPositions, GL_STATIC_DRAW);
+        },
+        [&kColors]() { glBufferData(GL_ARRAY_BUFFER, sizeof(kColors), kColors, GL_STATIC_DRAW); },
+        [hasEXT]() {
+            if (hasEXT)
+            {
+                glDrawArraysInstancedBaseInstanceEXT(GL_LINE_LOOP, 0, 4, 4, 5);
+            }
+            else
+            {
+                glDrawArraysInstancedBaseInstanceANGLE(GL_LINE_LOOP, 0, 4, 4, 5);
+            }
+        });
+}
+
+// Test glDrawElementsInstancedBaseVertexBaseInstance with a line loop and a non-zero divisor.
+TEST_P(LineLoopTestES3, LineLoopDrawElementsInstancedBaseVertexBaseInstance)
+{
+    const bool hasEXT   = IsGLExtensionEnabled("GL_EXT_base_instance");
+    const bool hasANGLE = IsGLExtensionEnabled("GL_ANGLE_base_vertex_base_instance");
+    ANGLE_SKIP_TEST_IF(!hasEXT && !hasANGLE);
+
+    const int w        = getWindowWidth();
+    const int h        = getWindowHeight();
+    const float left   = static_cast<float>(w / 8) / (w - 1) * 2.0 - 1.0;
+    const float right  = static_cast<float>(w / 2 - w / 8) / (w - 1) * 2.0 - 1.0;
+    const float top    = static_cast<float>(h / 8) / (h - 1) * 2.0 - 1.0;
+    const float bottom = static_cast<float>(h / 2 - h / 8) / (h - 1) * 2.0 - 1.0;
+
+    const GLfloat kPositions[] = {
+        // 5 unused vertices, skipped by base vertex
+        // clang-format off
+        0.1f, 0.4f,
+        0.3f, 0.6f,
+        0.5f, 0.8f,
+        0.7f, 0.6f,
+        0.9f, 0.4f,
+        // Top left.  Instances 1 and 3 shift this square to the right.  Instances 2 and 3 shift it
+        // down.  The 2nd and 3rd vertices are swapped, but are reordered by the index buffer.
+        left, top, right, bottom, left, bottom, right, top,
+        // clang-format on
+    };
+    constexpr GLfloat kColors[] = {
+        // 9 unused attributes, skipped by base instance.
+        // clang-format off
+        0.1f, 0.2f,
+        0.3f, 0.4f,
+        0.5f, 0.6f,
+        0.7f, 0.8f,
+        0.9f, 0.95f,
+        0.85f, 0.75f,
+        0.65f, 0.55f,
+        0.45f, 0.35f,
+        0.25f, 0.15f,
+        // Top
+        1.0f, 0.0f,
+        // Bottom
+        0.2f, 0.6f,
+        // clang-format on
+    };
+    constexpr GLint kIndices[] = {
+        // The square
+        2,
+        1,
+        3,
+        0,
+    };
+
+    GLBuffer index;
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(kIndices), kIndices, GL_STATIC_DRAW);
+
+    runTestInstanced(
+        [&kPositions]() {
+            glBufferData(GL_ARRAY_BUFFER, sizeof(kPositions), kPositions, GL_STATIC_DRAW);
+        },
+        [&kColors]() { glBufferData(GL_ARRAY_BUFFER, sizeof(kColors), kColors, GL_STATIC_DRAW); },
+        [hasEXT]() {
+            if (hasEXT)
+            {
+                glDrawElementsInstancedBaseVertexBaseInstanceEXT(GL_LINE_LOOP, 4, GL_UNSIGNED_INT,
+                                                                 nullptr, 4, 5, 9);
+            }
+            else
+            {
+                glDrawElementsInstancedBaseVertexBaseInstanceANGLE(GL_LINE_LOOP, 4, GL_UNSIGNED_INT,
+                                                                   nullptr, 4, 5, 9);
+            }
+        });
 }
 
 // Test that uploading data to buffer that's in use then using it for line loop elements works.
@@ -646,14 +961,14 @@ void main()
     ASSERT_GL_NO_ERROR();
 
     // clang-format off
-    constexpr GLfloat vertices[] = {
+    constexpr auto vertices = std::to_array<GLfloat>({
         0.1, 0.1, -0.1, 0.1, -0.1, -0.1, 0.1, -0.1,
         0.1, 0.1, -0.1, 0.1, -0.1, -0.1, 0.1, -0.1,
         0.1, 0.1, -0.1, 0.1, -0.1, -0.1, 0.1, -0.1,
         0.1, 0.1, -0.1, 0.1, -0.1, -0.1, 0.1, -0.1,
-    };
+    });
 
-    constexpr GLfloat transform[] = {
+    constexpr auto transform = std::to_array<GLfloat>({
         // first loop transform
         0, 0, 9,
         0, 0, 9,
@@ -674,7 +989,7 @@ void main()
         -0.8, -0.5, 1,
         -0.8, -0.5, 1,
         -0.8, -0.5, 1,
-    };
+    });
 
     constexpr GLushort lineloopAsStripIndices[] = {
         // first strip
@@ -712,8 +1027,8 @@ void main()
 
     for (int loop = 0; loop < 4; ++loop)
     {
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, vertices + 8 * loop);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, transform + 12 * loop);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, &vertices[8 * loop]);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, &transform[12 * loop]);
 
         glDrawElements(GL_LINE_STRIP, 5, GL_UNSIGNED_SHORT, lineloopAsStripIndices);
     }
@@ -733,12 +1048,12 @@ void main()
                  lineloopWithRestartIndices, GL_STATIC_DRAW);
 
     glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer[0]);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
     glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer[1]);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(transform), transform, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(transform), transform.data(), GL_STATIC_DRAW);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);
 
@@ -830,14 +1145,14 @@ void main()
     ASSERT_GL_NO_ERROR();
 
     // clang-format off
-    constexpr GLfloat vertices[] = {
+    constexpr auto vertices = std::to_array<GLfloat>({
         0.1, 0.1, -0.1, 0.1, -0.1, -0.1, 0.1, -0.1,
         0.4, 0.1, -0.5, 0.1, -0.6, -0.1, 0.7, -0.1,
         0.8, 0.1, -0.9, 0.1, -1.0, -0.1, 1.1, -0.1,
         0.1, 0.1, -0.1, 0.1, -0.1, -0.1, 0.1, -0.1,
-    };
+    });
 
-    constexpr GLfloat transform[] = {
+    constexpr auto transform = std::to_array<GLfloat>({
         // first loop transform
         0, 0, 9,
         0, 0, 9,
@@ -858,7 +1173,7 @@ void main()
         -0.8, -0.5, 1,
         -0.8, -0.5, 1,
         -0.8, -0.5, 1,
-    };
+    });
 
     constexpr GLushort lineloopAsStripIndices[] = {
         // first strip
@@ -893,8 +1208,8 @@ void main()
 
     for (int loop = 1; loop < 3; ++loop)
     {
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, vertices + 8 * loop);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, transform + 12 * loop);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, &vertices[8 * loop]);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, &transform[12 * loop]);
 
         glDrawElements(GL_LINE_STRIP, 5, GL_UNSIGNED_SHORT, lineloopAsStripIndices);
     }
@@ -914,19 +1229,18 @@ void main()
                  lineloopWithRestartIndices, GL_STATIC_DRAW);
 
     glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer[0]);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
 
     glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer[1]);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(transform), transform, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(transform), transform.data(), GL_STATIC_DRAW);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);
 
     // For xfb
-    const GLfloat expected[16] = {0.4, -0.5, -0.5, -0.6, -0.6, 0.7, 0.7, 0.4,
-                                  0.8, -0.9, -0.9, -1.0, -1.0, 1.1, 1.1, 0.8};
-    unsigned expected_count    = sizeof(expected) / sizeof(expected[0]);
+    const std::array<GLfloat, 16> expected = {0.4, -0.5, -0.5, -0.6, -0.6, 0.7, 0.7, 0.4,
+                                              0.8, -0.9, -0.9, -1.0, -1.0, 1.1, 1.1, 0.8};
     GLuint xfbBuffer;
     glGenBuffers(1, &xfbBuffer);
     glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfbBuffer);
@@ -955,18 +1269,10 @@ void main()
         }
     }
 
-    GLfloat *mappedBufferData = nullptr;
     glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfbBuffer);
-    mappedBufferData = (GLfloat *)glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0,
-                                                   sizeof(expected), GL_MAP_READ_BIT);
-    if (mappedBufferData != nullptr)
-    {
-        for (unsigned j = 0; j < expected_count; j++)
-        {
-            EXPECT_EQ(mappedBufferData[j], expected[j])
-                << "Expected pixel at " << j << " to be " << expected[j] << std::endl;
-        }
-    }
+    auto mappedBufferData = MapBufferRange<const GLfloat>(GL_TRANSFORM_FEEDBACK_BUFFER, 0,
+                                                          sizeof(expected), GL_MAP_READ_BIT);
+    EXPECT_EQ(Span(expected), mappedBufferData);
 
     ASSERT_GL_NO_ERROR();
 }
@@ -1366,7 +1672,7 @@ TEST_P(LineLoopIndirectTest, IndirectAndElementDrawsShareIndexBuffer)
     glBindVertexArray(0);
 
     // Check pixels.
-    std::vector<GLubyte> pixels(getWindowWidth() * getWindowHeight() * 4);
+    std::vector<GLColor> pixels(getWindowWidth() * getWindowHeight());
     glReadPixels(0, 0, getWindowWidth(), getWindowHeight(), GL_RGBA, GL_UNSIGNED_BYTE, &pixels[0]);
     ASSERT_GL_NO_ERROR();
 
@@ -1374,19 +1680,19 @@ TEST_P(LineLoopIndirectTest, IndirectAndElementDrawsShareIndexBuffer)
     {
         for (int x = 0; x < getWindowWidth() / 2; x++)
         {
-            const GLubyte *pixel = &pixels[0] + ((y * getWindowWidth() + x) * 4);
+            const GLColor &pixel = pixels[y * getWindowWidth() + x];
 
-            EXPECT_TRUE(pixel[0] == pixel[2]) << "Failed at " << x << ", " << y << std::endl;
-            EXPECT_TRUE(pixel[1] == 0) << "Failed at " << x << ", " << y << std::endl;
-            ASSERT_EQ(pixel[3], 255) << "Failed at " << x << ", " << y << std::endl;
+            EXPECT_TRUE(pixel.R == pixel.B) << "Failed at " << x << ", " << y << std::endl;
+            EXPECT_TRUE(pixel.G == 0) << "Failed at " << x << ", " << y << std::endl;
+            ASSERT_EQ(pixel.A, 255) << "Failed at " << x << ", " << y << std::endl;
         }
         for (int x = getWindowWidth() / 2; x < getWindowWidth(); x++)
         {
-            const GLubyte *pixel = &pixels[0] + ((y * getWindowWidth() + x) * 4);
+            const GLColor &pixel = pixels[y * getWindowWidth() + x];
 
-            EXPECT_TRUE(pixel[0] == 0) << "Failed at " << x << ", " << y << std::endl;
-            EXPECT_TRUE(pixel[1] == pixel[2]) << "Failed at " << x << ", " << y << std::endl;
-            ASSERT_EQ(pixel[3], 255) << "Failed at " << x << ", " << y << std::endl;
+            EXPECT_TRUE(pixel.R == 0) << "Failed at " << x << ", " << y << std::endl;
+            EXPECT_TRUE(pixel.G == pixel.B) << "Failed at " << x << ", " << y << std::endl;
+            ASSERT_EQ(pixel.A, 255) << "Failed at " << x << ", " << y << std::endl;
         }
     }
 }
@@ -1449,8 +1755,8 @@ void main()
 
     std::vector<GLfloat> initialData(expected.size(), 0.0);
     glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfbBuffer);
-    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, expected.size() * sizeof(GLfloat),
-                 initialData.data(), GL_STATIC_READ);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, Span(expected).size_bytes(), initialData.data(),
+                 GL_STATIC_READ);
     glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, xfbBuffer);
     ASSERT_GL_NO_ERROR();
 
@@ -1481,13 +1787,10 @@ void main()
 
     glEndTransformFeedback();
     glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfbBuffer);
-    GLfloat *mapped = (GLfloat *)glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0,
-                                                  expected.size() * sizeof(float), GL_MAP_READ_BIT);
+    auto mapped = MapBufferRange<const GLfloat>(GL_TRANSFORM_FEEDBACK_BUFFER, 0,
+                                                Span(expected).size_bytes(), GL_MAP_READ_BIT);
     ASSERT_GL_NO_ERROR();
-    for (size_t i = 0; i < expected.size(); i++)
-    {
-        EXPECT_EQ(mapped[i], expected[i]);
-    }
+    EXPECT_EQ(Span(expected), mapped);
 }
 ANGLE_INSTANTIATE_TEST_ES2_AND(LineLoopTest,
                                ES2_OPENGLES().enable(Feature::ForcePassthroughShaders));

@@ -8,15 +8,14 @@
 // display on which graphics are drawn. Implements EGLDisplay.
 // [EGL 1.4] section 2.1.2 page 3.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/Display.h"
+#include "common/unsafe_buffers.h"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include <EGL/eglext.h>
@@ -39,6 +38,7 @@
 #include "libANGLE/EGLSync.h"
 #include "libANGLE/ErrorStrings.h"
 #include "libANGLE/Image.h"
+#include "libANGLE/LoggingAnnotator.h"
 #include "libANGLE/ResourceManager.h"
 #include "libANGLE/Stream.h"
 #include "libANGLE/Surface.h"
@@ -47,15 +47,24 @@
 #include "libANGLE/histogram_macros.h"
 #include "libANGLE/renderer/DeviceImpl.h"
 #include "libANGLE/renderer/DisplayImpl.h"
+#include "libANGLE/renderer/EGLReusableSync.h"
 #include "libANGLE/renderer/ImageImpl.h"
 #include "libANGLE/trace.h"
+
+#if defined(ANGLE_USE_PERFETTO)
+#    include <perfetto/tracing/tracing.h>
+#endif
+
+#if defined(ANGLE_USE_X11) || defined(ANGLE_USE_WAYLAND)
+#    include "common/linux/window_system.h"
+#endif
 
 #if defined(ANGLE_PLATFORM_APPLE)
 #    include <dispatch/dispatch.h>
 #    include "common/tls.h"
 #endif
 
-#if defined(ANGLE_ENABLE_D3D9) || defined(ANGLE_ENABLE_D3D11)
+#if defined(ANGLE_ENABLE_D3D11)
 #    include "libANGLE/renderer/d3d/DisplayD3D.h"
 #endif
 
@@ -97,10 +106,51 @@ namespace egl
 
 namespace
 {
+#if defined(ANGLE_USE_PERFETTO)
+#    if defined(ANGLE_PLATFORM_ANDROID) && PERFETTO_BUILDFLAG(PERFETTO_IPC)
+bool isPerfettoTraceEnabledOnAndroid()
+{
+    std::string debugAngleEnablePerfetto;
+    return angle::android::GetSystemProperty("debug.angle.perfetto_trace.enabled",
+                                             &debugAngleEnablePerfetto) &&
+           debugAngleEnablePerfetto == "1";
+}
+#    endif  // defined(ANGLE_PLATFORM_ANDROID) && PERFETTO_BUILDFLAG(PERFETTO_IPC)
+
+void MaybeInitializePerfetto()
+{
+    // TrackEvent::Register() can only be done after Perfetto itself has been
+    // initialized (typically by the embedder).
+    // Android process doesn't initialize Perfetto by default, so we will
+    // initialize it with perfetto::kSystemBackend when:
+    // 1) debug.angle.perfetto_trace.enabled is set to 1.
+    // 2) PERFETTO_IPC is defined.
+    static std::once_flag sInitOnce;
+    std::call_once(sInitOnce, []() {
+#    if defined(ANGLE_PLATFORM_ANDROID) && PERFETTO_BUILDFLAG(PERFETTO_IPC)
+        if (!perfetto::Tracing::IsInitialized() && isPerfettoTraceEnabledOnAndroid())
+        {
+            perfetto::TracingInitArgs args;
+            args.backends = perfetto::kSystemBackend;
+            perfetto::Tracing::Initialize(args);
+        }
+#    endif  // defined(ANGLE_PLATFORM_ANDROID) && PERFETTO_BUILDFLAG(PERFETTO_IPC)
+        // If Perfetto is already initialized, register ANGLE's categories now.
+        if (perfetto::Tracing::IsInitialized())
+        {
+            angle_tracing::TrackEvent::Register();
+        }
+    });
+}
+#endif  // defined(ANGLE_USE_PERFETTO)
+
 struct TLSData
 {
     angle::UnlockedTailCall unlockedTailCall;
     Error errorScratchSpace;
+#if defined(ANGLE_ENABLE_ASSERTS)
+    uint32_t displayRefCount = 0;
+#endif
 
     TLSData();
 };
@@ -163,12 +213,47 @@ size_t EGLStringArrayHash(const char **ary)
     size_t hash = 0;
     if (ary != nullptr)
     {
-        for (; *ary != nullptr; ary++)
+        for (; *ary != nullptr; ANGLE_UNSAFE_TODO(ary++))
         {
             hash ^= std::hash<std::string>{}(std::string(*ary));
         }
     }
     return hash;
+}
+
+// EGL_PLATFORM_ANGLE_VULKAN_DEVICE_UUID_ANGLE and
+// EGL_PLATFORM_ANGLE_VULKAN_DRIVER_UUID_ANGLE are pointers to kVulkanUUIDSize
+// bytes rather than values, so everything that outlives eglGetPlatformDisplay
+// holds a copy of the pointed-to bytes.  Keying the display map on the pointer
+// itself would both separate displays that requested the same device through
+// different buffers and alias displays whose buffers happened to be reused at
+// the same address.
+//
+// An absent attribute yields an all-zero UUID, matching the convention used for
+// the other attributes in the key.
+VulkanUUID EGLAttribToVulkanUUID(EGLAttrib attrib)
+{
+    VulkanUUID uuid = {};
+    if (attrib != 0)
+    {
+        // SAFETY: the extension requires the attribute to point to
+        // kVulkanUUIDSize bytes, which is exactly the size of `uuid`.
+        ANGLE_UNSAFE_BUFFERS(
+            memcpy(uuid.data(), reinterpret_cast<const uint8_t *>(attrib), kVulkanUUIDSize));
+    }
+    return uuid;
+}
+
+// DisplayState keeps an absent attribute distinct from a UUID value, because
+// the Vulkan backend matches a physical device by UUID only when one was
+// actually requested.
+std::optional<VulkanUUID> EGLAttribToOptionalVulkanUUID(EGLAttrib attrib)
+{
+    if (attrib == 0)
+    {
+        return std::nullopt;
+    }
+    return EGLAttribToVulkanUUID(attrib);
 }
 
 struct ANGLEPlatformDisplay
@@ -185,6 +270,11 @@ struct ANGLEPlatformDisplay
                          EGLAttrib deviceIdHigh,
                          EGLAttrib deviceIdLow,
                          EGLAttrib displayKey,
+                         EGLAttrib nativePlatformType,
+                         EGLAttrib x11VisualID,
+                         EGLAttrib vulkanDeviceUUID,
+                         EGLAttrib vulkanDriverUUID,
+                         EGLAttrib vulkanDriverID,
                          EGLAttrib enabledFeatureOverrides,
                          EGLAttrib disabledFeatureOverrides,
                          EGLAttrib disableAllNonOverriddenFeatures)
@@ -194,6 +284,11 @@ struct ANGLEPlatformDisplay
           deviceIdHigh(deviceIdHigh),
           deviceIdLow(deviceIdLow),
           displayKey(displayKey),
+          nativePlatformType(nativePlatformType),
+          x11VisualID(x11VisualID),
+          vulkanDeviceUUID(EGLAttribToVulkanUUID(vulkanDeviceUUID)),
+          vulkanDriverUUID(EGLAttribToVulkanUUID(vulkanDriverUUID)),
+          vulkanDriverID(vulkanDriverID),
           disableAllNonOverriddenFeatures(static_cast<bool>(disableAllNonOverriddenFeatures))
     {
         enabledFeatureOverridesHash =
@@ -205,7 +300,8 @@ struct ANGLEPlatformDisplay
     auto tie() const
     {
         return std::tie(nativeDisplayType, powerPreference, platformANGLEType, deviceIdHigh,
-                        deviceIdLow, displayKey, enabledFeatureOverridesHash,
+                        deviceIdLow, displayKey, nativePlatformType, x11VisualID, vulkanDeviceUUID,
+                        vulkanDriverUUID, vulkanDriverID, enabledFeatureOverridesHash,
                         disabledFeatureOverridesHash, disableAllNonOverriddenFeatures);
     }
 
@@ -215,6 +311,11 @@ struct ANGLEPlatformDisplay
     EGLAttrib deviceIdHigh{0};
     EGLAttrib deviceIdLow{0};
     EGLAttrib displayKey{0};
+    EGLAttrib nativePlatformType{0};
+    EGLAttrib x11VisualID{0};
+    VulkanUUID vulkanDeviceUUID{};
+    VulkanUUID vulkanDriverUUID{};
+    EGLAttrib vulkanDriverID{0};
     size_t enabledFeatureOverridesHash;
     size_t disabledFeatureOverridesHash;
     bool disableAllNonOverriddenFeatures;
@@ -225,21 +326,97 @@ inline bool operator==(const ANGLEPlatformDisplay &a, const ANGLEPlatformDisplay
     return a.tie() == b.tie();
 }
 
-static angle::SimpleMutex *DevicePlatformDisplayMapMutex()
+template <typename Key, size_t N>
+class PlatformDisplayMap : angle::NonCopyable
 {
-    static angle::base::NoDestructor<angle::SimpleMutex> devicePlatformDisplayMapMutex;
-    return devicePlatformDisplayMapMutex.get();
-}
+  public:
+    PlatformDisplayMap() = default;
 
-static angle::SimpleMutex *ANGLEPlatformDisplayMapMutex()
-{
-    static angle::base::NoDestructor<angle::SimpleMutex> anglePlatformDisplayMapMutex;
-    return anglePlatformDisplayMapMutex.get();
-}
+    Display *get(const Key &key)
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mMutex);
+        auto iter = mDisplays.find(key);
+        return (iter != mDisplays.end()) ? iter->second : nullptr;
+    }
+
+    template <typename CreateDisplayFunc>
+    Display *getOrInsert(const Key &key, CreateDisplayFunc createDisplayFunc)
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mMutex);
+        auto iter = mDisplays.find(key);
+        if (iter != mDisplays.end())
+        {
+            return iter->second;
+        }
+
+        Display *display = createDisplayFunc();
+        if (display != nullptr)
+        {
+            mDisplays.insert(std::make_pair(key, display));
+        }
+        return display;
+    }
+
+    Display *getDisplayFromDevice(Device *device)
+    {
+        // A display created through the ANGLE platform only ever uses the Device that it created
+        // itself, so the owner of the Device identifies the display.  This avoids reading the
+        // mDevice of the displays in the map, which other threads may concurrently modify in
+        // Display::initialize() and Display::terminate().  Devices created with
+        // eglCreateDeviceANGLE() have no owning display.
+        Display *owningDisplay = device->getOwningDisplay();
+        return owningDisplay != nullptr && contains(owningDisplay) ? owningDisplay : nullptr;
+    }
+
+    // Erasing by identity spares the caller of getOrInsert() from having to
+    // reproduce the key later.  Some of the attributes a key is built from are
+    // pointers into memory the application owns, which it is free to release
+    // once eglGetPlatformDisplay has returned.
+    void eraseDisplay(const Display *display)
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mMutex);
+        for (auto iter = mDisplays.begin(); iter != mDisplays.end(); ++iter)
+        {
+            if (iter->second == display)
+            {
+                mDisplays.erase(iter);
+                return;
+            }
+        }
+    }
+
+    void erase(const Key &key)
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mMutex);
+        auto iter = mDisplays.find(key);
+        if (iter != mDisplays.end())
+        {
+            mDisplays.erase(iter);
+        }
+    }
+
+    bool contains(const egl::Display *display) const
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mMutex);
+        for (const auto &displayPair : mDisplays)
+        {
+            if (displayPair.second == display)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+  private:
+    angle::FlatUnorderedMap<Key, Display *, N> mDisplays;
+    mutable angle::SimpleMutex mMutex;
+};
 
 static constexpr size_t kANGLEPlatformDisplayMapSize = 9;
-typedef angle::FlatUnorderedMap<ANGLEPlatformDisplay, Display *, kANGLEPlatformDisplayMapSize>
-    ANGLEPlatformDisplayMap;
+using ANGLEPlatformDisplayMap =
+    PlatformDisplayMap<ANGLEPlatformDisplay, kANGLEPlatformDisplayMapSize>;
+
 static ANGLEPlatformDisplayMap *GetANGLEPlatformDisplayMap()
 {
     static angle::base::NoDestructor<ANGLEPlatformDisplayMap> displays;
@@ -247,8 +424,8 @@ static ANGLEPlatformDisplayMap *GetANGLEPlatformDisplayMap()
 }
 
 static constexpr size_t kDevicePlatformDisplayMapSize = 8;
-typedef angle::FlatUnorderedMap<Device *, Display *, kDevicePlatformDisplayMapSize>
-    DevicePlatformDisplayMap;
+using DevicePlatformDisplayMap = PlatformDisplayMap<Device *, kDevicePlatformDisplayMapSize>;
+
 static DevicePlatformDisplayMap *GetDevicePlatformDisplayMap()
 {
     static angle::base::NoDestructor<DevicePlatformDisplayMap> displays;
@@ -263,19 +440,6 @@ rx::DisplayImpl *CreateDisplayFromDevice(Device *eglDevice, const DisplayState &
     if (eglDevice->getExtensions().deviceD3D11)
     {
         impl = new rx::DisplayD3D(state);
-    }
-#endif
-
-#if defined(ANGLE_ENABLE_D3D9)
-    if (eglDevice->getExtensions().deviceD3D9)
-    {
-        // Currently the only way to get EGLDeviceEXT representing a D3D9 device
-        // is to retrieve one from an already-existing EGLDisplay.
-        // When eglGetPlatformDisplayEXT is called with a D3D9 EGLDeviceEXT,
-        // the already-existing display should be returned.
-        // Therefore this codepath to create a new display from the device
-        // should never be hit.
-        UNREACHABLE();
     }
 #endif
 
@@ -336,8 +500,6 @@ EGLAttrib GetDisplayTypeFromEnvironment()
 #endif
 #if defined(ANGLE_ENABLE_D3D11)
     return EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE;
-#elif defined(ANGLE_ENABLE_D3D9)
-    return EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE;
 #elif defined(ANGLE_ENABLE_VULKAN) && defined(ANGLE_PLATFORM_ANDROID)
     return EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE;
 #elif defined(ANGLE_ENABLE_OPENGL)
@@ -377,19 +539,47 @@ EGLAttrib GetDeviceTypeFromEnvironment()
 
 EGLAttrib GetPlatformTypeFromEnvironment()
 {
-#if defined(ANGLE_USE_OZONE)
+#if defined(ANGLE_USE_X11) || defined(ANGLE_USE_WAYLAND)
+    // Reached when the caller supplied no native platform type, as EGL 1.4
+    // eglGetDisplay() cannot. Delegate to the shared policy so this implicit
+    // choice agrees with the util window layer (common/linux/window_system.h).
+#    if defined(ANGLE_USE_X11)
+    constexpr bool kX11Compiled = true;
+#    else
+    constexpr bool kX11Compiled = false;
+#    endif
+#    if defined(ANGLE_USE_WAYLAND)
+    constexpr bool kWaylandCompiled = true;
+#    else
+    constexpr bool kWaylandCompiled = false;
+#    endif
+    switch (angle::ChoosePreferredWindowSystem(kX11Compiled, kWaylandCompiled,
+                                               angle::GetWindowSystemFromEnvironment()))
+    {
+        case angle::WindowSystem::X11:
+            return EGL_PLATFORM_X11_EXT;
+        case angle::WindowSystem::Wayland:
+            return EGL_PLATFORM_WAYLAND_EXT;
+        case angle::WindowSystem::Unspecified:
+            break;
+    }
     return 0;
-#elif defined(ANGLE_USE_X11)
-    return EGL_PLATFORM_X11_EXT;
-#elif defined(ANGLE_USE_WAYLAND)
-    return EGL_PLATFORM_WAYLAND_EXT;
 #elif defined(ANGLE_USE_VULKAN_DISPLAY) && defined(ANGLE_VULKAN_DISPLAY_MODE_SIMPLE)
     return EGL_PLATFORM_VULKAN_DISPLAY_MODE_SIMPLE_ANGLE;
 #elif defined(ANGLE_USE_VULKAN_DISPLAY) && defined(ANGLE_VULKAN_DISPLAY_MODE_HEADLESS)
     return EGL_PLATFORM_VULKAN_DISPLAY_MODE_HEADLESS_ANGLE;
 #else
     return 0;
-#endif  // defined(ANGLE_USE_OZONE)
+#endif
+}
+
+EGLAttrib GetPlatformTypeFromAttribs(EGLenum platform, const AttributeMap &attribMap)
+{
+    if (platform == EGL_PLATFORM_ANGLE_ANGLE)
+    {
+        return attribMap.get(EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, 0);
+    }
+    return platform;
 }
 
 rx::DisplayImpl *CreateDisplayFromAttribs(EGLAttrib displayType,
@@ -406,9 +596,8 @@ rx::DisplayImpl *CreateDisplayFromAttribs(EGLAttrib displayType,
             UNREACHABLE();
             break;
 
-        case EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE:
         case EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE:
-#if defined(ANGLE_ENABLE_D3D9) || defined(ANGLE_ENABLE_D3D11)
+#if defined(ANGLE_ENABLE_D3D11)
             impl = new rx::DisplayD3D(state);
             break;
 #else
@@ -449,6 +638,13 @@ rx::DisplayImpl *CreateDisplayFromAttribs(EGLAttrib displayType,
             if (platformType == EGL_PLATFORM_X11_EXT)
             {
                 impl = rx::CreateGLXDisplay(state);
+                break;
+            }
+#        endif
+#        if defined(ANGLE_USE_WAYLAND)
+            if (platformType == EGL_PLATFORM_WAYLAND_EXT)
+            {
+                impl = new rx::DisplayEGL(state);
                 break;
             }
 #        endif
@@ -502,6 +698,13 @@ rx::DisplayImpl *CreateDisplayFromAttribs(EGLAttrib displayType,
                 if (platformType == EGL_PLATFORM_X11_EXT)
                 {
                     impl = rx::CreateGLXDisplay(state);
+                    break;
+                }
+#        endif
+#        if defined(ANGLE_USE_WAYLAND)
+                if (platformType == EGL_PLATFORM_WAYLAND_EXT)
+                {
+                    impl = new rx::DisplayEGL(state);
                     break;
                 }
 #        endif
@@ -669,7 +872,7 @@ const std::vector<std::string> EGLStringArrayToStringVector(const char **ary)
     std::vector<std::string> vec;
     if (ary != nullptr)
     {
-        for (; *ary != nullptr; ary++)
+        for (; *ary != nullptr; ANGLE_UNSAFE_TODO(ary++))
         {
             vec.push_back(std::string(*ary));
         }
@@ -712,7 +915,201 @@ void UpdateAttribsFromEnvironment(AttributeMap &attribMap)
 
 static constexpr uint32_t kScratchBufferLifetime = 64u;
 
+class [[nodiscard]] ScopedResetThreadContextOnError : angle::NonCopyable
+{
+  public:
+    ScopedResetThreadContextOnError(Thread *thread, bool resetOnError)
+        : mThread(thread), mResetOnError(resetOnError)
+    {}
+
+    ~ScopedResetThreadContextOnError()
+    {
+        if (mResetOnError)
+        {
+            mThread->setCurrent(nullptr);
+        }
+    }
+
+    // No error, so reset won't happen
+    void success() { mResetOnError = false; }
+
+  private:
+    Thread *mThread;
+    bool mResetOnError;
+};
+
+template <typename T>
+std::string GenerateExtensionsString(const T &extensions)
+{
+    std::vector<std::string> extensionsVector = extensions.getStrings();
+
+    std::ostringstream stream;
+    std::copy(extensionsVector.begin(), extensionsVector.end(),
+              std::ostream_iterator<std::string>(stream, " "));
+    return stream.str();
+}
+
 }  // anonymous namespace
+
+SyncSet::SyncSet() : mHandleAllocator(gl::IMPLEMENTATION_MAX_OBJECT_HANDLES) {}
+
+SyncSet::~SyncSet()
+{
+    clearPools();
+}
+
+Error SyncSet::createSync(const ThreadSafeDisplay *display,
+                          const gl::Context *currentContext,
+                          EGLenum type,
+                          const AttributeMap &attribs,
+                          Sync **outSync)
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    SyncID id;
+    if (!mHandleAllocator.allocate(&id.value))
+    {
+        return Error(EGL_BAD_ALLOC, gl::err::kHandleExhaustion);
+    }
+
+    std::unique_ptr<Sync> sync;
+
+    SyncPool &pool = mSyncPools[type];
+    if (!pool.empty())
+    {
+        sync = std::move(pool.back());
+        pool.pop_back();
+    }
+    else
+    {
+        sync.reset(new Sync(display->getImplementation(), type));
+    }
+
+    Error err = sync->initialize(display, currentContext, id, attribs);
+    if (err.isError())
+    {
+        mHandleAllocator.release(id.value);
+        sync->onDestroy(display);
+        return err;
+    }
+
+    // The sync is now owned by the sync map.
+    sync->addRef();
+    *outSync = sync.release();
+    mSyncMap.insert(std::pair(id.value, *outSync));
+
+    return NoError();
+}
+
+ScopedSyncRef SyncSet::getSync(ThreadSafeDisplay *display, SyncID syncID) const
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    auto iter = mSyncMap.find(syncID.value);
+    if (iter != mSyncMap.end())
+    {
+        return ScopedSyncRef(display, iter->second);
+    }
+    return ScopedSyncRef();
+}
+
+Sync *SyncSet::removeSync(SyncID syncID)
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    auto iter = mSyncMap.find(syncID.value);
+    if (iter == mSyncMap.end())
+    {
+        return nullptr;
+    }
+
+    mHandleAllocator.release(syncID.value);
+    Sync *sync = iter->second;
+    mSyncMap.erase(iter);
+    return sync;
+}
+
+void SyncSet::releaseSync(const ThreadSafeDisplay *display, Sync *sync)
+{
+    if (sync == nullptr)
+    {
+        return;
+    }
+    if (sync->releaseRef())
+    {
+        releaseSyncImpl(display, sync);
+    }
+}
+
+void SyncSet::releaseSyncImpl(const ThreadSafeDisplay *display, Sync *sync)
+{
+    std::unique_ptr<Sync> uniqueSync(sync);
+    uniqueSync->onDestroy(display);
+
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    SyncPool &pool = mSyncPools[uniqueSync->getType()];
+    if (pool.size() < kMaxSyncPoolSizePerType)
+    {
+        pool.push_back(std::move(uniqueSync));
+    }
+}
+
+void SyncSet::invalidateAllSyncs()
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    mInvalidSyncMap.insert(mSyncMap.begin(), mSyncMap.end());
+    mSyncMap.clear();
+}
+
+void SyncSet::destroyAllInvalidSyncs(Display *display)
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    while (!mInvalidSyncMap.empty())
+    {
+        auto iter = mInvalidSyncMap.begin();
+        mHandleAllocator.release(iter->first);
+        Sync *sync = iter->second;
+        mInvalidSyncMap.erase(iter);
+
+        if (sync->releaseRef())
+        {
+            sync->onDestroy(display);
+            delete sync;
+        }
+    }
+}
+
+void SyncSet::clearPools()
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    mSyncPools.clear();
+}
+
+// ScratchBuffers implementation:
+angle::ScratchBuffer ScratchBuffers::requestScratchBuffer()
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    if (!mScratchBuffers.empty())
+    {
+        angle::ScratchBuffer buffer = std::move(mScratchBuffers.back());
+        mScratchBuffers.pop_back();
+        return buffer;
+    }
+
+    return angle::ScratchBuffer(kScratchBufferLifetime);
+}
+
+void ScratchBuffers::returnScratchBuffer(angle::ScratchBuffer scratchBuffer)
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    mScratchBuffers.push_back(std::move(scratchBuffer));
+}
+
+void ScratchBuffers::tick()
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    for (angle::ScratchBuffer &scratchBuffer : mScratchBuffers)
+    {
+        scratchBuffer.tick();
+    }
+}
 
 // DisplayState
 DisplayState::DisplayState(EGLNativeDisplayType nativeDisplayId)
@@ -727,20 +1124,253 @@ DisplayState::~DisplayState() {}
 
 void DisplayState::notifyDeviceLost() const
 {
-    if (deviceLost)
-    {
-        return;
-    }
+    // Notify all contexts and surfaces that the device has been lost. This needs to be protected by
+    // contextMap lock so that it is set atomically. This is the only place it gets set to true.
+    contextMap.notifyDeviceLost(&deviceLost);
+}
 
+// ThreadSafeDisplay implementation:
+void ThreadSafeDisplay::setLabel(EGLLabelKHR label)
+{
+    mState.label.store(label, std::memory_order_relaxed);
+}
+
+EGLLabelKHR ThreadSafeDisplay::getLabel() const
+{
+    return mState.label.load(std::memory_order_relaxed);
+}
+
+bool ThreadSafeDisplay::isInitialized() const
+{
+    return (mRefCount.load(std::memory_order_acquire) & kInitializedBit) != 0;
+}
+
+bool ThreadSafeDisplay::isTerminating() const
+{
+    return (mRefCount.load(std::memory_order_acquire) & kTerminatingBit) != 0;
+}
+
+bool ThreadSafeDisplay::isInitializedAndNotTerminating() const
+{
+    // A single load ensures the initialized and terminating bits are observed as a consistent
+    // pair.  With two separate atomics, a reader could load an already-stale initialized flag and
+    // then observe the terminating bit after terminate() cleared it, reporting a state that never
+    // existed.
+    constexpr uint32_t kMask = kInitializedBit | kTerminatingBit;
+    return (mRefCount.load(std::memory_order_acquire) & kMask) == kInitializedBit;
+}
+
+void ThreadSafeDisplay::setInitialized()
+{
+    // Read-modify-write rather than a plain store: the reference count bits in the same word may
+    // be concurrently modified by other threads.
+    mRefCount.fetch_or(kInitializedBit, std::memory_order_release);
+}
+
+void ThreadSafeDisplay::setUninitialized()
+{
+    mRefCount.fetch_and(~kInitializedBit, std::memory_order_release);
+}
+
+bool ThreadSafeDisplay::isDeviceLost() const
+{
+    ASSERT(isInitialized());
+    return mState.deviceLost.load(std::memory_order_relaxed);
+}
+
+ScopedSyncRef ThreadSafeDisplay::getSync(egl::SyncID syncID) const
+{
+    // Looking up a sync does not modify the display, but the returned ScopedSyncRef releases the
+    // sync through ThreadSafeDisplay::releaseSync(), which does.
+    return mSyncSet.getSync(const_cast<ThreadSafeDisplay *>(this), syncID);
+}
+
+bool ThreadSafeDisplay::isValidSync(SyncID syncID) const
+{
+    return getSync(syncID).get() != nullptr;
+}
+
+ScopedSurfaceRef ThreadSafeDisplay::getSurfaceRef(egl::SurfaceID surfaceID) const
+{
+    return mState.surfaceMap.getSurfaceRef(this, surfaceID);
+}
+
+ScopedSurfaceLockAndRef ThreadSafeDisplay::getSurface(egl::SurfaceID surfaceID) const
+{
+    return mState.surfaceMap.getSurface(this, surfaceID);
+}
+
+Error ThreadSafeDisplay::destroySurfaceImpl(Surface *surface)
+{
+    if (surface->getType() == EGL_WINDOW_BIT)
     {
-        std::lock_guard<angle::SimpleMutex> lock(contextMapMutex);
-        for (auto context = contextMap.begin(); context != contextMap.end(); context++)
+        WindowSurfaceMap *windowSurfaces = GetWindowSurfaces();
+        ASSERT(windowSurfaces);
+
+        bool surfaceRemoved = false;
+        for (WindowSurfaceMap::iterator iter = windowSurfaces->begin();
+             iter != windowSurfaces->end(); iter++)
         {
-            context->second->markContextLost(gl::GraphicsResetStatus::UnknownContextReset);
+            if (iter->second == surface)
+            {
+                windowSurfaces->erase(iter);
+                surfaceRemoved = true;
+                break;
+            }
         }
+
+        ASSERT(surfaceRemoved);
     }
 
-    deviceLost = true;
+    ANGLE_TRY(surface->releaseRef(this));
+    return NoError();
+}
+
+Error ThreadSafeDisplay::destroySurface(Surface *surface)
+{
+    bool surfaceFound = mState.surfaceMap.erase(surface->id());
+    ASSERT(surfaceFound);
+    return destroySurfaceImpl(surface);
+}
+
+ScopedImageRef ThreadSafeDisplay::getImageRef(egl::ImageID imageID) const
+{
+    return mState.imageMap.getImageRef(this, imageID);
+}
+
+Error ThreadSafeDisplay::validateImageClientBuffer(const gl::Context *context,
+                                                   EGLenum target,
+                                                   EGLClientBuffer clientBuffer,
+                                                   const egl::AttributeMap &attribs) const
+{
+    return mThreadSafeImpl->validateImageClientBuffer(context, target, clientBuffer, attribs);
+}
+
+Image *ThreadSafeDisplay::removeImage(egl::ImageID imageID)
+{
+    return mState.imageMap.removeImage(imageID);
+}
+
+void ThreadSafeDisplay::releaseImage(Image *image) const
+{
+    if (image != nullptr && image->releaseRef())
+    {
+        // Need AddRefLock because there may be ContextMutex destruction.
+        ScopedContextMutexAddRefLock lock(image->getContextMutex());
+        image->destroy(this);
+    }
+}
+
+void ThreadSafeDisplay::releaseImageHandle(egl::ImageID imageID) const
+{
+    mState.imageMap.releaseHandle(imageID);
+}
+
+Error ThreadSafeDisplay::createStream(const AttributeMap &attribs, Stream **outStream)
+{
+    ASSERT(isInitialized());
+    ASSERT(outStream != nullptr);
+
+    Stream *stream = new Stream(this, attribs);
+
+    // Hand the handle out before publishing the stream: once it is in the set, another thread
+    // may remove and destroy it.
+    *outStream = stream;
+    mStreamSet.insert(stream);
+
+    return NoError();
+}
+
+ScopedStreamRef ThreadSafeDisplay::getStreamRef(Stream *stream) const
+{
+    return mStreamSet.getStreamRef(this, stream);
+}
+
+Stream *ThreadSafeDisplay::removeStream(Stream *stream)
+{
+    return mStreamSet.removeStream(stream);
+}
+
+void ThreadSafeDisplay::releaseStream(Stream *stream) const
+{
+    if (stream != nullptr && stream->releaseRef())
+    {
+        // Need AddRefLock because there may be ContextMutex destruction.
+        ScopedContextMutexAddRefLock lock(stream->getContextMutex());
+        stream->destroy(this);
+    }
+}
+
+void ThreadSafeDisplay::releaseSync(Sync *sync)
+{
+    mSyncSet.releaseSync(this, sync);
+}
+
+Sync *ThreadSafeDisplay::removeSync(egl::SyncID syncID)
+{
+    return mSyncSet.removeSync(syncID);
+}
+
+Error ThreadSafeDisplay::createSync(const gl::Context *currentContext,
+                                    EGLenum type,
+                                    const AttributeMap &attribs,
+                                    Sync **outSync)
+{
+    ASSERT(isInitialized());
+
+    if (mThreadSafeImpl->testDeviceLost())
+    {
+        ANGLE_TRY(restoreLostDevice());
+    }
+
+    return mSyncSet.createSync(this, currentContext, type, attribs, outSync);
+}
+
+Error ThreadSafeDisplay::restoreLostDevice() const
+{
+    // If reset notifications have been requested, application must delete all contexts first
+    if (mState.contextMap.isResetNotificationEnabled())
+    {
+        return egl::Error(EGL_CONTEXT_LOST);
+    }
+    return mThreadSafeImpl->restoreLostDevice(this);
+}
+
+bool ThreadSafeDisplay::isValidContext(const gl::ContextID contextID) const
+{
+    return mState.contextMap.find(contextID) != nullptr;
+}
+
+ScopedContextRef ThreadSafeDisplay::getContextRef(gl::ContextID contextID) const
+{
+    // Looking up a context does not modify the display, but the returned ScopedContextRef releases
+    // the context through ThreadSafeDisplay::releaseContextRef(), which may.
+    return mState.contextMap.getContextRef(const_cast<ThreadSafeDisplay *>(this), contextID);
+}
+
+Error ThreadSafeDisplay::releaseContextRef(gl::Context *context)
+{
+    if (!mState.contextMap.releaseRef(context))
+    {
+        return NoError();
+    }
+
+    // That was the last reference to a destroyed context, which is therefore not current on any
+    // thread.  The context was removed from the context map, so no other thread can access it
+    // anymore.
+    // Need AddRefLock because there may be ContextMutex destruction.
+    ScopedContextMutexAddRefLock lock(context->getContextMutex());
+    return destroyContextImpl(context);
+}
+
+void ThreadSafeDisplay::runPendingInternalCleanup() const
+{
+    if (mPendingInternalCleanup.exchange(false, std::memory_order_acq_rel))
+    {
+        Display *display = const_cast<Display *>(static_cast<const Display *>(this));
+        ScopedDisplayLockAndRef lockAndRef(*display);
+        (void)display->terminate(nullptr, Display::TerminateReason::InternalCleanup);
+    }
 }
 
 // Note that ANGLE support on Ozone platform is limited. Our preferred support Matrix for
@@ -787,72 +1417,48 @@ Display *Display::GetDisplayFromNativeDisplay(EGLenum platform,
     AttributeMap updatedAttribMap(attribMap);
     UpdateAttribsFromEnvironment(updatedAttribMap);
 
-    EGLAttrib powerPreference =
+    const EGLAttrib powerPreference =
         updatedAttribMap.get(EGL_POWER_PREFERENCE_ANGLE, EGL_LOW_POWER_ANGLE);
-    EGLAttrib platformANGLEType =
+    const EGLAttrib platformANGLEType =
         updatedAttribMap.get(EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_DEFAULT_ANGLE);
-    EGLAttrib deviceIdHigh = updatedAttribMap.get(EGL_PLATFORM_ANGLE_DEVICE_ID_HIGH_ANGLE, 0);
-    EGLAttrib deviceIdLow  = updatedAttribMap.get(EGL_PLATFORM_ANGLE_DEVICE_ID_LOW_ANGLE, 0);
-    EGLAttrib displayKey   = updatedAttribMap.get(EGL_PLATFORM_ANGLE_DISPLAY_KEY_ANGLE, 0);
-    EGLAttrib enabledFeatureOverrides =
+    const EGLAttrib deviceIdHigh = updatedAttribMap.get(EGL_PLATFORM_ANGLE_DEVICE_ID_HIGH_ANGLE, 0);
+    const EGLAttrib deviceIdLow  = updatedAttribMap.get(EGL_PLATFORM_ANGLE_DEVICE_ID_LOW_ANGLE, 0);
+    const EGLAttrib displayKey   = updatedAttribMap.get(EGL_PLATFORM_ANGLE_DISPLAY_KEY_ANGLE, 0);
+    const EGLAttrib enabledFeatureOverrides =
         updatedAttribMap.get(EGL_FEATURE_OVERRIDES_ENABLED_ANGLE, 0);
-    EGLAttrib disabledFeatureOverrides =
+    const EGLAttrib disabledFeatureOverrides =
         updatedAttribMap.get(EGL_FEATURE_OVERRIDES_DISABLED_ANGLE, 0);
-    EGLAttrib disableAllNonOverriddenFeatures =
+    const EGLAttrib disableAllNonOverriddenFeatures =
         updatedAttribMap.get(EGL_FEATURE_ALL_DISABLED_ANGLE, 0);
-    ANGLEPlatformDisplay combinedDisplayKey(
+    const EGLAttrib nativePlatformType = GetPlatformTypeFromAttribs(platform, updatedAttribMap);
+    const EGLAttrib x11VisualID        = updatedAttribMap.get(EGL_X11_VISUAL_ID_ANGLE, 0);
+    const EGLAttrib vulkanDeviceUUID =
+        updatedAttribMap.get(EGL_PLATFORM_ANGLE_VULKAN_DEVICE_UUID_ANGLE, 0);
+    const EGLAttrib vulkanDriverUUID =
+        updatedAttribMap.get(EGL_PLATFORM_ANGLE_VULKAN_DRIVER_UUID_ANGLE, 0);
+    const EGLAttrib vulkanDriverID =
+        updatedAttribMap.get(EGL_PLATFORM_ANGLE_VULKAN_DRIVER_ID_ANGLE, 0);
+    const ANGLEPlatformDisplay combinedDisplayKey(
         nativeDisplay, powerPreference, platformANGLEType, deviceIdHigh, deviceIdLow, displayKey,
+        nativePlatformType, x11VisualID, vulkanDeviceUUID, vulkanDriverUUID, vulkanDriverID,
         enabledFeatureOverrides, disabledFeatureOverrides, disableAllNonOverriddenFeatures);
 
-    {
-        std::lock_guard<angle::SimpleMutex> lock(*ANGLEPlatformDisplayMapMutex());
-
-        ANGLEPlatformDisplayMap *displays = GetANGLEPlatformDisplayMap();
-        const auto &iter                  = displays->find(combinedDisplayKey);
-
-        if (iter != displays->end())
-        {
-            display = iter->second;
-        }
-
-        if (display == nullptr)
-        {
-            // Validate the native display
+    display = GetANGLEPlatformDisplayMap()->getOrInsert(
+        combinedDisplayKey, [platform, nativeDisplay]() -> Display * {
             if (!Display::isValidNativeDisplay(nativeDisplay))
             {
                 return nullptr;
             }
-
-            display = new Display(platform, nativeDisplay, nullptr);
-            displays->insert(std::make_pair(combinedDisplayKey, display));
-        }
+            return new Display(platform, nativeDisplay, nullptr);
+        });
+    if (display == nullptr)
+    {
+        return nullptr;
     }
     // Apply new attributes if the display is not initialized yet.
-    if (!display->isInitialized())
+    if (!display->initFromNativeDisplay(updatedAttribMap, nativePlatformType))
     {
-        display->setAttributes(updatedAttribMap);
-
-        EGLAttrib displayType  = display->mAttributeMap.get(EGL_PLATFORM_ANGLE_TYPE_ANGLE);
-        EGLAttrib deviceType   = display->mAttributeMap.get(EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE);
-        EGLAttrib platformType = platform;
-        if (platform == EGL_PLATFORM_ANGLE_ANGLE)
-        {
-            platformType =
-                display->mAttributeMap.get(EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE);
-        }
-        rx::DisplayImpl *impl =
-            CreateDisplayFromAttribs(displayType, deviceType, platformType, display->getState());
-        if (impl == nullptr)
-        {
-            // No valid display implementation for these attributes
-            return nullptr;
-        }
-
-#if defined(ANGLE_USE_ANDROID_TLS_SLOT)
-        angle::gUseAndroidOpenGLTlsSlot = displayType == EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE;
-#endif  // defined(ANGLE_PLATFORM_ANDROID)
-
-        display->setupDisplayPlatform(impl);
+        return nullptr;
     }
 
     return display;
@@ -861,17 +1467,7 @@ Display *Display::GetDisplayFromNativeDisplay(EGLenum platform,
 // static
 Display *Display::GetExistingDisplayFromNativeDisplay(EGLNativeDisplayType nativeDisplay)
 {
-    std::lock_guard<angle::SimpleMutex> lock(*ANGLEPlatformDisplayMapMutex());
-    ANGLEPlatformDisplayMap *displays = GetANGLEPlatformDisplayMap();
-    const auto &iter                  = displays->find(nativeDisplay);
-
-    // Check that there is a matching display
-    if (iter == displays->end())
-    {
-        return nullptr;
-    }
-
-    return iter->second;
+    return GetANGLEPlatformDisplayMap()->get(nativeDisplay);
 }
 
 // static
@@ -883,83 +1479,35 @@ Display *Display::GetDisplayFromDevice(Device *device, const AttributeMap &attri
 
     {
         // First see if this eglDevice is in use by a Display created using ANGLE platform
-        std::lock_guard<angle::SimpleMutex> lock(*ANGLEPlatformDisplayMapMutex());
-        ANGLEPlatformDisplayMap *anglePlatformDisplays = GetANGLEPlatformDisplayMap();
-        for (auto &displayMapEntry : *anglePlatformDisplays)
-        {
-            egl::Display *iterDisplay = displayMapEntry.second;
-            if (iterDisplay->getDevice() == device)
-            {
-                display = iterDisplay;
-            }
-        }
+        display = GetANGLEPlatformDisplayMap()->getDisplayFromDevice(device);
     }
 
     if (display == nullptr)
     {
         // Next see if this eglDevice is in use by a Display created using the DEVICE platform
-        std::lock_guard<angle::SimpleMutex> lock(*DevicePlatformDisplayMapMutex());
-        DevicePlatformDisplayMap *devicePlatformDisplays = GetDevicePlatformDisplayMap();
-
-        // See if the eglDevice is in use by a Display created using the DEVICE platform
-        const auto &iter = devicePlatformDisplays->find(device);
-        if (iter != devicePlatformDisplays->end())
-        {
-            display = iter->second;
-        }
-
-        if (display == nullptr)
-        {
-            // Otherwise create a new Display
-            display = new Display(EGL_PLATFORM_DEVICE_EXT, 0, device);
-            devicePlatformDisplays->insert(std::make_pair(device, display));
-        }
+        display = GetDevicePlatformDisplayMap()->getOrInsert(
+            device, [&]() -> Display * { return new Display(EGL_PLATFORM_DEVICE_EXT, 0, device); });
     }
 
     // Apply new attributes if the display is not initialized yet.
-    if (!display->isInitialized())
-    {
-        display->setAttributes(attribMap);
-        rx::DisplayImpl *impl = CreateDisplayFromDevice(device, display->getState());
-        display->setupDisplayPlatform(impl);
-    }
+    display->initFromDevice(device, attribMap);
 
     return display;
 }
 
 Display::Display(EGLenum platform, EGLNativeDisplayType displayId, Device *eglDevice)
-    : mState(displayId),
+    : ThreadSafeDisplay(displayId, eglDevice),
       mImplementation(nullptr),
       mGPUSwitchedBinding(this, kGPUSwitchedSubjectIndex),
       mAttributeMap(),
-      mConfigSet(),
-      mStreamSet(),
-      mInvalidContextMap(),
-      mInvalidImageMap(),
-      mInvalidStreamSet(),
-      mInvalidSurfaceMap(),
-      mInvalidSyncMap(),
-      mInitialized(false),
-      mCaps(),
-      mDisplayExtensions(),
-      mDisplayExtensionString(),
-      mVendorString(),
-      mVersionString(),
-      mDevice(eglDevice),
       mSurface(nullptr),
       mPlatform(platform),
       mManagersMutex(nullptr),
       mTextureManager(nullptr),
       mSemaphoreManager(nullptr),
-      mBlobCache(gl::kDefaultMaxProgramCacheMemoryBytes),
-      mMemoryProgramCache(mBlobCache),
       mMemoryShaderCache(mBlobCache),
       mGlobalTextureShareGroupUsers(0),
-      mGlobalSemaphoreShareGroupUsers(0),
-      mImageHandleAllocator(gl::IMPLEMENTATION_MAX_OBJECT_HANDLES),
-      mSurfaceHandleAllocator(gl::IMPLEMENTATION_MAX_OBJECT_HANDLES),
-      mSyncHandleAllocator(gl::IMPLEMENTATION_MAX_OBJECT_HANDLES),
-      mTerminatedByApi(false)
+      mGlobalSemaphoreShareGroupUsers(0)
 {}
 
 Display::~Display()
@@ -971,34 +1519,12 @@ Display::~Display()
         case EGL_PLATFORM_WAYLAND_EXT:
         case EGL_PLATFORM_SURFACELESS_MESA:
         {
-            std::lock_guard<angle::SimpleMutex> lock(*ANGLEPlatformDisplayMapMutex());
-            ANGLEPlatformDisplayMap *displays      = GetANGLEPlatformDisplayMap();
-            ANGLEPlatformDisplayMap::iterator iter = displays->find(ANGLEPlatformDisplay(
-                mState.displayId,
-                mAttributeMap.get(EGL_POWER_PREFERENCE_ANGLE, EGL_LOW_POWER_ANGLE),
-                mAttributeMap.get(EGL_PLATFORM_ANGLE_TYPE_ANGLE,
-                                  EGL_PLATFORM_ANGLE_TYPE_DEFAULT_ANGLE),
-                mAttributeMap.get(EGL_PLATFORM_ANGLE_DEVICE_ID_HIGH_ANGLE, 0),
-                mAttributeMap.get(EGL_PLATFORM_ANGLE_DEVICE_ID_LOW_ANGLE, 0),
-                mAttributeMap.get(EGL_PLATFORM_ANGLE_DISPLAY_KEY_ANGLE, 0),
-                mAttributeMap.get(EGL_FEATURE_OVERRIDES_ENABLED_ANGLE, 0),
-                mAttributeMap.get(EGL_FEATURE_OVERRIDES_DISABLED_ANGLE, 0),
-                mAttributeMap.get(EGL_FEATURE_ALL_DISABLED_ANGLE, 0)));
-            if (iter != displays->end())
-            {
-                displays->erase(iter);
-            }
+            GetANGLEPlatformDisplayMap()->eraseDisplay(this);
             break;
         }
         case EGL_PLATFORM_DEVICE_EXT:
         {
-            std::lock_guard<angle::SimpleMutex> lock(*DevicePlatformDisplayMapMutex());
-            DevicePlatformDisplayMap *displays      = GetDevicePlatformDisplayMap();
-            DevicePlatformDisplayMap::iterator iter = displays->find(mDevice);
-            if (iter != displays->end())
-            {
-                displays->erase(iter);
-            }
+            GetDevicePlatformDisplayMap()->erase(mDevice.get());
             break;
         }
         default:
@@ -1007,38 +1533,40 @@ Display::~Display()
         }
     }
 
-    SafeDelete(mDevice);
+    // Only delete the Device that this display created in initialize().  The Device of an
+    // EGL_PLATFORM_DEVICE_EXT display is created externally with eglCreateDeviceANGLE(), and the
+    // application may have already released it with eglReleaseDeviceANGLE(), so it must not be
+    // dereferenced here.
+    Device *device = mDevice.get();
+    mDevice.reset(DisplayInitKey{});
+    if (mPlatform != EGL_PLATFORM_DEVICE_EXT)
+    {
+        ASSERT(device == nullptr || device->getOwningDisplay() == this);
+        delete device;
+    }
+
     SafeDelete(mImplementation);
-}
-
-void Display::setLabel(EGLLabelKHR label)
-{
-    mState.label = label;
-}
-
-EGLLabelKHR Display::getLabel() const
-{
-    return mState.label;
 }
 
 void Display::onSubjectStateChange(angle::SubjectIndex index, angle::SubjectMessage message)
 {
     ASSERT(index == kGPUSwitchedSubjectIndex);
     ASSERT(message == angle::SubjectMessage::SubjectChanged);
-    std::lock_guard<angle::SimpleMutex> lock(mState.contextMapMutex);
-    for (auto context : mState.contextMap)
-    {
-        context.second->onGPUSwitch();
-    }
+    mDisplayMutex.assertLocked();
+    mVendorString.set(DisplayDynamicStringKey{}, generateVendorString());
+    mState.contextMap.onGPUSwitch();
 }
 
 void Display::setupDisplayPlatform(rx::DisplayImpl *impl)
 {
-    ASSERT(!mInitialized);
-
+    ASSERT(!isInitialized());
     ASSERT(impl != nullptr);
+    mDisplayMutex.assertLocked();
+
     SafeDelete(mImplementation);
     mImplementation = impl;
+
+    mThreadSafeImpl = impl->getThreadSafeDisplayImpl();
 
     // TODO(anglebug.com/42265835): Remove PlatformMethods.
     const angle::PlatformMethods *platformMethods =
@@ -1061,12 +1589,78 @@ void Display::setupDisplayPlatform(rx::DisplayImpl *impl)
     mState.featureOverrides.disabled = EGLStringArrayToStringVector(featuresForceDisabled);
     mState.featureOverrides.allDisabled =
         static_cast<bool>(mAttributeMap.get(EGL_FEATURE_ALL_DISABLED_ANGLE, 0));
+
+    // Take the UUIDs by value here, while eglGetPlatformDisplay is still
+    // running.  The backend consults them from eglInitialize, by which time the
+    // caller is free to have released the buffers the attributes point to.
+    mState.vulkanDeviceUUID = EGLAttribToOptionalVulkanUUID(
+        mAttributeMap.get(EGL_PLATFORM_ANGLE_VULKAN_DEVICE_UUID_ANGLE, 0));
+    mState.vulkanDriverUUID = EGLAttribToOptionalVulkanUUID(
+        mAttributeMap.get(EGL_PLATFORM_ANGLE_VULKAN_DRIVER_UUID_ANGLE, 0));
+
     mImplementation->addObserver(&mGPUSwitchedBinding);
+}
+
+void Display::initFromDevice(Device *device, const AttributeMap &attribMap)
+{
+    std::lock_guard<angle::SimpleMutex> lock(mDisplayMutex);
+    if (!isInitialized())
+    {
+        setAttributes(attribMap);
+        rx::DisplayImpl *impl = CreateDisplayFromDevice(device, getState());
+        setupDisplayPlatform(impl);
+    }
+}
+
+bool Display::initFromNativeDisplay(const AttributeMap &attribMap,
+                                    const EGLAttrib nativePlatformType)
+{
+    std::lock_guard<angle::SimpleMutex> lock(mDisplayMutex);
+    if (!isInitialized())
+    {
+        setAttributes(attribMap);
+
+        EGLAttrib displayType = mAttributeMap.get(EGL_PLATFORM_ANGLE_TYPE_ANGLE);
+        EGLAttrib deviceType  = mAttributeMap.get(EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE);
+        rx::DisplayImpl *impl =
+            CreateDisplayFromAttribs(displayType, deviceType, nativePlatformType, getState());
+        if (impl == nullptr)
+        {
+            // No valid display implementation for these attributes
+            return false;
+        }
+
+#if defined(ANGLE_USE_ANDROID_TLS_SLOT)
+        angle::gUseAndroidOpenGLTlsSlot = displayType == EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE;
+#endif  // defined(ANGLE_PLATFORM_ANDROID)
+
+        setupDisplayPlatform(impl);
+    }
+    return true;
 }
 
 Error Display::initialize()
 {
+    mDisplayMutex.assertLocked();
+    ASSERT(!isTerminating());
+
     mTerminatedByApi = false;
+
+#if defined(ANGLE_USE_PERFETTO)
+    // ANGLE's track event categories must be registered with Perfetto.
+    MaybeInitializePerfetto();
+#endif
+
+    gl::InitializeDebugMutexIfNeeded();
+
+    angle::SetGlobalDebugAnnotator();
+
+    ANGLE_TRACE_EVENT0("gpu.angle", "egl::Display::initialize");
+
+    if (isInitialized())
+    {
+        return NoError();
+    }
 
     ASSERT(mImplementation != nullptr);
     mImplementation->setBlobCache(&mBlobCache);
@@ -1079,17 +1673,6 @@ Error Display::initialize()
         mBlobCache.resize(1024 * 1024);
     }
 
-    setGlobalDebugAnnotator();
-
-    gl::InitializeDebugMutexIfNeeded();
-
-    ANGLE_TRACE_EVENT0("gpu.angle", "egl::Display::initialize");
-
-    if (isInitialized())
-    {
-        return NoError();
-    }
-
     Error error = mImplementation->initialize(this);
     if (error.isError())
     {
@@ -1098,17 +1681,20 @@ Error Display::initialize()
         return error;
     }
 
-    mCaps = mImplementation->getCaps();
+    const DisplayInitKey initKey{};
 
-    mConfigSet = mImplementation->generateConfigs();
-    if (mConfigSet.size() == 0)
+    mCaps.set(initKey, mImplementation->getCaps());
+
+    ConfigSet &configSet = mConfigSet.getMutable(initKey);
+    configSet            = mImplementation->generateConfigs();
+    if (configSet.size() == 0)
     {
         mImplementation->terminate();
         return egl::Error(EGL_NOT_INITIALIZED, "No configs were generated.");
     }
 
     // OpenGL ES1 is implemented in the frontend, explicitly add ES1 support to all configs
-    for (auto &config : mConfigSet)
+    for (auto &config : configSet)
     {
         // TODO(geofflang): Enable the conformant bit once we pass enough tests
         // config.second.conformant |= EGL_OPENGL_ES_BIT;
@@ -1116,28 +1702,35 @@ Error Display::initialize()
         config.second.renderableType |= EGL_OPENGL_ES_BIT;
     }
 
-    mFrontendFeatures.reset();
-    rx::ApplyFeatureOverrides(&mFrontendFeatures, mState.featureOverrides);
+    angle::FrontendFeatures &frontendFeatures = mFrontendFeatures.getMutable(initKey);
+    frontendFeatures.reset();
+    rx::ApplyFeatureOverrides(&frontendFeatures, mState.featureOverrides);
     if (!mState.featureOverrides.allDisabled)
     {
-        initializeFrontendFeatures();
+        initializeFrontendFeatures(&frontendFeatures);
     }
 
-    mFeatures.clear();
-    mFrontendFeatures.populateFeatureList(&mFeatures);
-    mImplementation->populateFeatureList(&mFeatures);
+    angle::FeatureList features;
+    frontendFeatures.populateFeatureList(&features);
+    mImplementation->populateFeatureList(&features);
+    mFeatures.set(initKey, std::move(features));
 
-    initDisplayExtensions();
-    initVendorString();
-    initVersionString();
-    initClientAPIString();
+    DisplayExtensions displayExtensions = generateDisplayExtensions();
+    mDisplayExtensionString.set(initKey, GenerateExtensionsString(displayExtensions));
+    mDisplayExtensions.set(initKey, std::move(displayExtensions));
+
+    mVendorString.set(DisplayDynamicStringKey{}, generateVendorString());
+    mVersionString.set(initKey, mImplementation->getVersionString(true));
+    mClientAPIString.set(initKey, "OpenGL_ES");
+    // Match the GL_RENDERER string of non-WebGL contexts, which include the full backend version.
+    mRendererString.set(initKey, generateRendererString(true));
 
     // Populate the Display's EGLDeviceEXT if the Display wasn't created using one
     if (mPlatform == EGL_PLATFORM_DEVICE_EXT)
     {
         // For EGL_PLATFORM_DEVICE_EXT, mDevice should always be populated using
         // an external device
-        ASSERT(mDevice != nullptr);
+        ASSERT(mDevice.get() != nullptr);
     }
     else if (GetClientExtensions().deviceQueryEXT)
     {
@@ -1148,16 +1741,17 @@ Error Display::initialize()
         {
             ERR() << "Failed to initialize display because device creation failed: "
                   << error.getMessage();
+            mFeatures.reset(initKey);
             mImplementation->terminate();
             return error;
         }
         // Don't leak Device memory.
-        ASSERT(mDevice == nullptr);
-        mDevice = new Device(this, impl.release());
+        ASSERT(mDevice.get() == nullptr);
+        mDevice.set(initKey, new Device(this, impl.release()));
     }
     else
     {
-        mDevice = nullptr;
+        mDevice.set(initKey, nullptr);
     }
 
     mState.singleThreadPool = angle::WorkerThreadPool::Create(angle::ThreadPoolType::Synchronous, 0,
@@ -1172,55 +1766,39 @@ Error Display::initialize()
         mManagersMutex->addRef();
     }
 
-    mInitialized = true;
+    setInitialized();
 
     return NoError();
 }
 
 Error Display::destroyInvalidEglObjects()
 {
-    // Destroy invalid EGL objects
-    // Note that we don't need to lock mState.contextMapMutex here.
-    // Write and read access to mInvalidContextMap are coming from
-    // EGL_Terminate, EGL_ReleaseThread, ThreadCleanupCallBACK.
-    // Those functions are protected by egl global lock,
-    // so there is no race condition on mInvalidContextMap.
-    while (!mInvalidContextMap.empty())
-    {
-        gl::Context *context = mInvalidContextMap.begin()->second;
-        // eglReleaseThread() may call to this method when there are still Contexts, that may
-        // potentially acces shared state of the "context".
-        // Need AddRefLock because there may be ContextMutex destruction.
-        ScopedContextMutexAddRefLock lock(context->getContextMutex());
-        context->setIsDestroyed();
-        ANGLE_TRY(releaseContextImpl(eraseContextImpl(context, &mInvalidContextMap)));
-    }
+    ANGLE_TRY(mState.contextMap.destroyAllInvalidContexts(this));
 
-    while (!mInvalidImageMap.empty())
-    {
-        destroyImageImpl(mInvalidImageMap.begin()->second, &mInvalidImageMap);
-    }
+    mState.imageMap.destroyAllInvalidImages(this);
 
-    while (!mInvalidStreamSet.empty())
-    {
-        destroyStreamImpl(*mInvalidStreamSet.begin(), &mInvalidStreamSet);
-    }
+    mStreamSet.destroyAllInvalidStreams(this);
 
-    while (!mInvalidSurfaceMap.empty())
-    {
-        ANGLE_TRY(destroySurfaceImpl(mInvalidSurfaceMap.begin()->second, &mInvalidSurfaceMap));
-    }
+    ANGLE_TRY(mState.surfaceMap.destroyAllInvalidSurfaces(this));
 
-    while (!mInvalidSyncMap.empty())
-    {
-        destroySyncImpl(mInvalidSyncMap.begin()->second->id(), &mInvalidSyncMap);
-    }
+    mSyncSet.destroyAllInvalidSyncs(this);
 
     return NoError();
 }
 
+void Display::waitUntilUnreferenced(uint32_t expectedCount)
+{
+    mDisplayMutex.assertLocked();
+    while ((mRefCount.load(std::memory_order_acquire) & kRefCountMask) > expectedCount)
+    {
+        std::this_thread::yield();
+    }
+}
+
 Error Display::terminate(Thread *thread, TerminateReason terminateReason)
 {
+    mDisplayMutex.assertLocked();
+    mPendingInternalCleanup = false;
 
     if (terminateReason == TerminateReason::Api)
     {
@@ -1228,11 +1806,30 @@ Error Display::terminate(Thread *thread, TerminateReason terminateReason)
     }
 
     // All subsequent calls assume the display to be valid and terminated by app.
-    // If it is not terminated or if it isn't even initialized, early return.
-    if (!mTerminatedByApi || !mInitialized)
+    // If it is not terminated, if it isn't initialized, early return.
+    if (!mTerminatedByApi || !isInitialized())
     {
         return NoError();
     }
+
+    ASSERT(!isTerminating());
+    struct [[nodiscard]] ScopedTerminating
+    {
+        ScopedTerminating(Display *display) : mDisplay(display)
+        {
+            // std::memory_order_relaxed might be sufficient, but std::memory_order_release is used
+            // for safety since terminate is not on a performance-critical path.
+            mDisplay->mRefCount.fetch_or(kTerminatingBit, std::memory_order_release);
+        }
+        ~ScopedTerminating()
+        {
+            mDisplay->mRefCount.fetch_and(~kTerminatingBit, std::memory_order_release);
+        }
+        Display *mDisplay;
+    } settingTerminating(this);
+
+    // Wait until all outstanding references from other threads go away before proceeding.
+    waitUntilUnreferenced(1);
 
     // EGL 1.5 Specification
     // 3.2 Initialization
@@ -1245,63 +1842,20 @@ Error Display::terminate(Thread *thread, TerminateReason terminateReason)
     // away would only result in a decRef. We instead cache such invalid objects and use other
     // EGL entrypoints like eglReleaseThread or thread exit events (on the Android platform) to
     // perform the necessary cleanup.
-    mInvalidImageMap.insert(mImageMap.begin(), mImageMap.end());
-    mImageMap.clear();
+    mState.imageMap.invalidateAll();
 
-    mInvalidStreamSet.insert(mStreamSet.begin(), mStreamSet.end());
-    mStreamSet.clear();
+    mStreamSet.invalidateAll();
 
-    mInvalidSurfaceMap.insert(mState.surfaceMap.begin(), mState.surfaceMap.end());
-    mState.surfaceMap.clear();
+    mState.surfaceMap.invalidateAll();
 
-    mInvalidSyncMap.insert(std::make_move_iterator(mSyncMap.begin()),
-                           std::make_move_iterator(mSyncMap.end()));
-    mSyncMap.clear();
+    mSyncSet.invalidateAllSyncs();
 
+    mState.contextMap.invalidateUnreferenced();
+
+    if (!mState.contextMap.empty())
     {
-        // Lock mState.contextMapMutex to protect mState.contextMap.
-        // mInvalidContextMap does not need protection. It just happens to fall within this scope.
-        std::lock_guard<angle::SimpleMutex> lock(mState.contextMapMutex);
-        // Cache total number of contexts before invalidation. This is used as a check to verify
-        // that no context is "lost" while being moved between the various sets.
-        size_t contextSetSizeBeforeInvalidation =
-            mState.contextMap.size() + mInvalidContextMap.size();
-
-        // If app called eglTerminate and no active threads remain,
-        // force release any context that is still current.
-        ContextMap contextsStillCurrent = {};
-        for (auto context : mState.contextMap)
-        {
-            if (context.second->isReferenced())
-            {
-                contextsStillCurrent.emplace(context);
-                continue;
-            }
-
-            // Add context that is not current to mInvalidContextSet for cleanup.
-            mInvalidContextMap.emplace(context);
-        }
-
-        // There are many methods that require contexts that are still current to be present in
-        // display's contextSet like during context release or to notify of state changes in a
-        // subject. So as to not interrupt this flow, do not remove contexts that are still
-        // current on some thread from display's contextSet even though eglTerminate marks such
-        // contexts as invalid.
-        //
-        // "mState.contextSet" will now contain only those contexts that are still current on
-        // some thread.
-        mState.contextMap = std::move(contextsStillCurrent);
-
-        // Assert that the total number of contexts is the same before and after context
-        // invalidation.
-        ASSERT(contextSetSizeBeforeInvalidation ==
-               mState.contextMap.size() + mInvalidContextMap.size());
-
-        if (!mState.contextMap.empty())
-        {
-            // There was atleast 1 context that was current on some thread, early return.
-            return NoError();
-        }
+        // There was at least 1 context that was current on some thread, early return.
+        return NoError();
     }
 
     // The global texture and semaphore managers should be deleted with the last context that uses
@@ -1318,20 +1872,23 @@ Error Display::terminate(Thread *thread, TerminateReason terminateReason)
     // Clean up all invalid objects
     ANGLE_TRY(destroyInvalidEglObjects());
 
-    mSyncPools.clear();
+    mSyncSet.clearPools();
 
-    mConfigSet.clear();
+    mConfigSet.reset(DisplayInitKey{});
+    mFeatures.reset(DisplayInitKey{});
 
-    if (mDevice != nullptr && mDevice->getOwningDisplay() != nullptr)
+    Device *device = mDevice.get();
+    // Displays own the Device that they created in initialize(), except EGL_PLATFORM_DEVICE_EXT
+    // displays, whose Device is created externally with eglCreateDeviceANGLE() and has no owner.
+    ASSERT(device == nullptr ||
+           device->getOwningDisplay() == (mPlatform == EGL_PLATFORM_DEVICE_EXT ? nullptr : this));
+    if (device != nullptr && device->getOwningDisplay() == this)
     {
         // Don't delete the device if it was created externally using eglCreateDeviceANGLE
         // We also shouldn't set it to null in case eglInitialize() is called again later
-        SafeDelete(mDevice);
+        mDevice.reset(DisplayInitKey{});
+        delete device;
     }
-
-    // Before tearing down the backend device, ensure all deferred operations are run.  It is not
-    // possible to defer them beyond this point.
-    GetCurrentThreadUnlockedTailCall()->run(nullptr);
 
     mImplementation->terminate();
 
@@ -1344,9 +1901,12 @@ Error Display::terminate(Thread *thread, TerminateReason terminateReason)
 
     mState.deviceLost = false;
 
-    mInitialized = false;
+    setUninitialized();
 
-    gl::UninitializeDebugAnnotations();
+    {
+        std::unique_lock<angle::SimpleMutex> lock(gl::GetDebugMutex());
+        gl::UninitializeDebugAnnotations();
+    }
 
     // TODO(jmadill): Store Platform in Display and deinit here.
     ANGLEResetDisplayPlatform(this);
@@ -1354,17 +1914,15 @@ Error Display::terminate(Thread *thread, TerminateReason terminateReason)
     return NoError();
 }
 
-#if ANGLE_USE_DISPLAY_PREPARE_FOR_CALL
-Error Display::prepareForCall()
-{
-    return mImplementation->prepareForCall();
-}
-#endif
-
 Error Display::releaseThread()
 {
+    if (mPendingInternalCleanup)
+    {
+        mPendingInternalCleanup = false;
+        ANGLE_TRY(terminate(nullptr, TerminateReason::InternalCleanup));
+    }
     // Need to check if initialized, because makeCurrent() may terminate the Display.
-    if (!mInitialized)
+    if (!isInitialized())
     {
         return NoError();
     }
@@ -1372,12 +1930,22 @@ Error Display::releaseThread()
     return destroyInvalidEglObjects();
 }
 
-std::vector<const Config *> Display::getConfigs(const egl::AttributeMap &attribs) const
+void Display::onUnlockMutex()
 {
-    return mConfigSet.filter(attribs);
+    mDisplayMutex.assertLocked();
+    if (mPendingInternalCleanup)
+    {
+        mPendingInternalCleanup = false;
+        (void)terminate(nullptr, TerminateReason::InternalCleanup);
+    }
 }
 
-std::vector<const Config *> Display::chooseConfig(const egl::AttributeMap &attribs) const
+std::vector<const Config *> ThreadSafeDisplay::getConfigs(const egl::AttributeMap &attribs) const
+{
+    return mConfigSet->filter(attribs);
+}
+
+std::vector<const Config *> ThreadSafeDisplay::chooseConfig(const egl::AttributeMap &attribs) const
 {
     egl::AttributeMap attribsWithDefaults = AttributeMap();
 
@@ -1396,12 +1964,12 @@ std::vector<const Config *> Display::chooseConfig(const egl::AttributeMap &attri
 
     // Add the caller-specified values (Note: the poorly-named insert() method will replace any
     // of the default values from above):
-    for (auto attribIter = attribs.begin(); attribIter != attribs.end(); attribIter++)
+    for (const auto &attrib : attribs)
     {
-        attribsWithDefaults.insert(attribIter->first, attribIter->second);
+        attribsWithDefaults.insert(attrib.first, attrib.second);
     }
 
-    return mConfigSet.filter(attribsWithDefaults);
+    return mConfigSet->filter(attribsWithDefaults);
 }
 
 Error Display::createWindowSurface(const Config *configuration,
@@ -1409,25 +1977,25 @@ Error Display::createWindowSurface(const Config *configuration,
                                    const AttributeMap &attribs,
                                    Surface **outSurface)
 {
-    if (mImplementation->testDeviceLost())
+    if (mThreadSafeImpl->testDeviceLost())
     {
         ANGLE_TRY(restoreLostDevice());
     }
 
     SurfaceID id;
-    if (!mSurfaceHandleAllocator.allocate(&id.value))
+    if (!mState.surfaceMap.allocateHandle(&id))
     {
         return Error(EGL_BAD_ALLOC, gl::err::kHandleExhaustion);
     }
 
     SurfacePointer surface(new WindowSurface(mImplementation, id, configuration, window, attribs,
-                                             mFrontendFeatures.forceRobustResourceInit.enabled),
+                                             mFrontendFeatures->forceRobustResourceInit.enabled),
                            this);
     ANGLE_TRY(surface->initialize(this));
 
     ASSERT(outSurface != nullptr);
     *outSurface = surface.release();
-    mState.surfaceMap.insert(std::pair((*outSurface)->id().value, *outSurface));
+    mState.surfaceMap.insert((*outSurface)->id(), *outSurface);
 
     WindowSurfaceMap *windowSurfaces = GetWindowSurfaces();
     ASSERT(windowSurfaces && windowSurfaces->find(window) == windowSurfaces->end());
@@ -1444,25 +2012,25 @@ Error Display::createPbufferSurface(const Config *configuration,
 {
     ASSERT(isInitialized());
 
-    if (mImplementation->testDeviceLost())
+    if (mThreadSafeImpl->testDeviceLost())
     {
         ANGLE_TRY(restoreLostDevice());
     }
 
     SurfaceID id;
-    if (!mSurfaceHandleAllocator.allocate(&id.value))
+    if (!mState.surfaceMap.allocateHandle(&id))
     {
         return Error(EGL_BAD_ALLOC, gl::err::kHandleExhaustion);
     }
 
     SurfacePointer surface(new PbufferSurface(mImplementation, id, configuration, attribs,
-                                              mFrontendFeatures.forceRobustResourceInit.enabled),
+                                              mFrontendFeatures->forceRobustResourceInit.enabled),
                            this);
     ANGLE_TRY(surface->initialize(this));
 
     ASSERT(outSurface != nullptr);
     *outSurface = surface.release();
-    mState.surfaceMap.insert(std::pair((*outSurface)->id().value, *outSurface));
+    mState.surfaceMap.insert((*outSurface)->id(), *outSurface);
 
     return NoError();
 }
@@ -1475,26 +2043,26 @@ Error Display::createPbufferFromClientBuffer(const Config *configuration,
 {
     ASSERT(isInitialized());
 
-    if (mImplementation->testDeviceLost())
+    if (mThreadSafeImpl->testDeviceLost())
     {
         ANGLE_TRY(restoreLostDevice());
     }
 
     SurfaceID id;
-    if (!mSurfaceHandleAllocator.allocate(&id.value))
+    if (!mState.surfaceMap.allocateHandle(&id))
     {
         return Error(EGL_BAD_ALLOC, gl::err::kHandleExhaustion);
     }
 
     SurfacePointer surface(
         new PbufferSurface(mImplementation, id, configuration, buftype, clientBuffer, attribs,
-                           mFrontendFeatures.forceRobustResourceInit.enabled),
+                           mFrontendFeatures->forceRobustResourceInit.enabled),
         this);
     ANGLE_TRY(surface->initialize(this));
 
     ASSERT(outSurface != nullptr);
     *outSurface = surface.release();
-    mState.surfaceMap.insert(std::pair((*outSurface)->id().value, *outSurface));
+    mState.surfaceMap.insert((*outSurface)->id(), *outSurface);
 
     return NoError();
 }
@@ -1506,48 +2074,50 @@ Error Display::createPixmapSurface(const Config *configuration,
 {
     ASSERT(isInitialized());
 
-    if (mImplementation->testDeviceLost())
+    if (mThreadSafeImpl->testDeviceLost())
     {
         ANGLE_TRY(restoreLostDevice());
     }
 
     SurfaceID id;
-    if (!mSurfaceHandleAllocator.allocate(&id.value))
+    if (!mState.surfaceMap.allocateHandle(&id))
     {
         return Error(EGL_BAD_ALLOC, gl::err::kHandleExhaustion);
     }
 
     SurfacePointer surface(
         new PixmapSurface(mImplementation, id, configuration, nativePixmap, attribs,
-                          mFrontendFeatures.forceRobustResourceInit.enabled),
+                          mFrontendFeatures->forceRobustResourceInit.enabled),
         this);
     ANGLE_TRY(surface->initialize(this));
 
     ASSERT(outSurface != nullptr);
     *outSurface = surface.release();
-    mState.surfaceMap.insert(std::pair((*outSurface)->id().value, *outSurface));
+    mState.surfaceMap.insert((*outSurface)->id(), *outSurface);
 
     return NoError();
 }
 
-Error Display::createImage(const gl::Context *context,
-                           EGLenum target,
-                           EGLClientBuffer buffer,
-                           const AttributeMap &attribs,
-                           Image **outImage)
+Error ThreadSafeDisplay::createImage(const gl::Context *context,
+                                     EGLenum target,
+                                     EGLClientBuffer buffer,
+                                     const AttributeMap &attribs,
+                                     egl::ImageID *outImageID)
 {
     ASSERT(isInitialized());
 
-    if (mImplementation->testDeviceLost())
+    if (mThreadSafeImpl->testDeviceLost())
     {
         ANGLE_TRY(restoreLostDevice());
     }
 
     ImageID id;
-    if (!mImageHandleAllocator.allocate(&id.value))
+    if (!mState.imageMap.allocateHandle(&id))
     {
         return Error(EGL_BAD_ALLOC, gl::err::kHandleExhaustion);
     }
+
+    Display *display = static_cast<Display *>(this);
 
     egl::ImageSibling *sibling = nullptr;
     if (IsTextureTarget(target))
@@ -1563,7 +2133,8 @@ Error Display::createImage(const gl::Context *context,
     }
     else if (IsExternalImageTarget(target))
     {
-        sibling = new ExternalImageSibling(mImplementation, context, target, buffer, attribs);
+        sibling =
+            new ExternalImageSibling(display->mImplementation, context, target, buffer, attribs);
     }
     else
     {
@@ -1572,32 +2143,13 @@ Error Display::createImage(const gl::Context *context,
     ASSERT(sibling != nullptr);
 
     angle::UniqueObjectPointer<Image, Display> imagePtr(
-        new Image(mImplementation, id, context, target, sibling, attribs), this);
-    ANGLE_TRY(imagePtr->initialize(this, context));
+        new Image(display->mImplementation, id, context, target, sibling, attribs), display);
+    ANGLE_TRY(imagePtr->initialize(display, context));
 
-    Image *image = imagePtr.release();
-
-    ASSERT(outImage != nullptr);
-    *outImage = image;
-
-    // Add this image to the list of all images and hold a ref to it.
-    image->addRef();
-    mImageMap.insert(std::pair(image->id().value, image));
-
-    return NoError();
-}
-
-Error Display::createStream(const AttributeMap &attribs, Stream **outStream)
-{
-    ASSERT(isInitialized());
-
-    Stream *stream = new Stream(this, attribs);
-
-    ASSERT(stream != nullptr);
-    mStreamSet.insert(stream);
-
-    ASSERT(outStream != nullptr);
-    *outStream = stream;
+    // Add this image to the imageMap and transfer the reference to it.
+    ASSERT(outImageID != nullptr);
+    *outImageID = id;
+    mState.imageMap.insert(id, imagePtr.release());
 
     return NoError();
 }
@@ -1610,7 +2162,7 @@ Error Display::createContext(const Config *configuration,
     ASSERT(!mTerminatedByApi);
     ASSERT(isInitialized());
 
-    if (mImplementation->testDeviceLost())
+    if (mThreadSafeImpl->testDeviceLost())
     {
         ANGLE_TRY(restoreLostDevice());
     }
@@ -1618,8 +2170,35 @@ Error Display::createContext(const Config *configuration,
     // This display texture sharing will allow the first context to create the texture share group.
     bool usingDisplayTextureShareGroup =
         attribs.get(EGL_DISPLAY_TEXTURE_SHARE_GROUP_ANGLE, EGL_FALSE) == EGL_TRUE;
-    gl::TextureManager *shareTextures = nullptr;
+    // This display semaphore sharing will allow the first context to create the semaphore share
+    // group.
+    bool usingDisplaySemaphoreShareGroup =
+        attribs.get(EGL_DISPLAY_SEMAPHORE_SHARE_GROUP_ANGLE, EGL_FALSE) == EGL_TRUE;
 
+    // mManagersMutex must taken before modifying mTextureManager.
+    ScopedContextMutexLock mutexLock;
+    ContextMutex *sharedContextMutex = nullptr;
+    if (kIsContextMutexEnabled)
+    {
+        ASSERT(mManagersMutex != nullptr);
+        if (shareContext != nullptr)
+        {
+            sharedContextMutex = shareContext->getContextMutex().getRoot();
+        }
+        else if (usingDisplayTextureShareGroup || usingDisplaySemaphoreShareGroup)
+        {
+            mutexLock          = ScopedContextMutexLock(mManagersMutex);
+            sharedContextMutex = mManagersMutex->getRoot();
+        }
+        // When using shareTextures/Semaphores all Contexts in the Group must use mManagersMutex.
+        ASSERT((!usingDisplayTextureShareGroup && !usingDisplaySemaphoreShareGroup) ||
+               sharedContextMutex == mManagersMutex->getRoot());
+        ASSERT(shareContext == nullptr ||
+               (!usingDisplayTextureShareGroup && !usingDisplaySemaphoreShareGroup) ||
+               shareContext->getContextMutex().getRoot() == mManagersMutex->getRoot());
+    }
+
+    gl::TextureManager *shareTextures = nullptr;
     if (usingDisplayTextureShareGroup)
     {
         ASSERT((mTextureManager == nullptr) == (mGlobalTextureShareGroupUsers == 0));
@@ -1632,10 +2211,6 @@ Error Display::createContext(const Config *configuration,
         shareTextures = mTextureManager;
     }
 
-    // This display semaphore sharing will allow the first context to create the semaphore share
-    // group.
-    bool usingDisplaySemaphoreShareGroup =
-        attribs.get(EGL_DISPLAY_SEMAPHORE_SHARE_GROUP_ANGLE, EGL_FALSE) == EGL_TRUE;
     gl::SemaphoreManager *shareSemaphores = nullptr;
     if (usingDisplaySemaphoreShareGroup)
     {
@@ -1647,25 +2222,6 @@ Error Display::createContext(const Config *configuration,
 
         mGlobalSemaphoreShareGroupUsers++;
         shareSemaphores = mSemaphoreManager;
-    }
-
-    ScopedContextMutexLock mutexLock;
-    ContextMutex *sharedContextMutex = nullptr;
-    if (kIsContextMutexEnabled)
-    {
-        ASSERT(mManagersMutex != nullptr);
-        if (shareContext != nullptr)
-        {
-            sharedContextMutex = shareContext->getContextMutex().getRoot();
-        }
-        else if (shareTextures != nullptr || shareSemaphores != nullptr)
-        {
-            mutexLock          = ScopedContextMutexLock(mManagersMutex);
-            sharedContextMutex = mManagersMutex->getRoot();
-        }
-        // When using shareTextures/Semaphores all Contexts in the Group must use mManagersMutex.
-        ASSERT((shareTextures == nullptr && shareSemaphores == nullptr) ||
-               sharedContextMutex == mManagersMutex->getRoot());
     }
 
     gl::MemoryProgramCache *programCachePointer = &mMemoryProgramCache;
@@ -1686,7 +2242,7 @@ Error Display::createContext(const Config *configuration,
 
     gl::MemoryShaderCache *shaderCachePointer = &mMemoryShaderCache;
     // Check if shader caching frontend feature is enabled.
-    if (!mFrontendFeatures.cacheCompiledShader.enabled)
+    if (!mFrontendFeatures->cacheCompiledShader.enabled)
     {
         shaderCachePointer = nullptr;
     }
@@ -1694,7 +2250,7 @@ Error Display::createContext(const Config *configuration,
     gl::Context *context =
         new gl::Context(this, configuration, shareContext, shareTextures, shareSemaphores,
                         sharedContextMutex, programCachePointer, shaderCachePointer, attribs,
-                        mDisplayExtensions, GetClientExtensions());
+                        mDisplayExtensions.get(), GetClientExtensions());
     Error error = context->initialize();
     if (error.isError())
     {
@@ -1708,67 +2264,30 @@ Error Display::createContext(const Config *configuration,
     }
 
     ASSERT(context != nullptr);
-    {
-        std::lock_guard<angle::SimpleMutex> lock(mState.contextMapMutex);
-        mState.contextMap.insert(std::pair(context->id().value, context));
-    }
+    mState.contextMap.insert(context->id(), context);
 
     ASSERT(outContext != nullptr);
     *outContext = context;
     return NoError();
 }
 
-Error Display::createSync(const gl::Context *currentContext,
-                          EGLenum type,
-                          const AttributeMap &attribs,
-                          Sync **outSync)
+Error ThreadSafeDisplay::makeCurrent(Thread *thread,
+                                     gl::Context *previousContext,
+                                     egl::Surface *drawSurface,
+                                     egl::Surface *readSurface,
+                                     gl::Context *context)
 {
-    ASSERT(isInitialized());
-
-    SyncID id;
-    if (!mSyncHandleAllocator.allocate(&id.value))
-    {
-        return Error(EGL_BAD_ALLOC, gl::err::kHandleExhaustion);
-    }
-
-    if (mImplementation->testDeviceLost())
-    {
-        ANGLE_TRY(restoreLostDevice());
-    }
-
-    std::unique_ptr<Sync> sync;
-
-    SyncPool &pool = mSyncPools[type];
-    if (!pool.empty())
-    {
-        sync = std::move(pool.back());
-        pool.pop_back();
-    }
-    else
-    {
-        sync.reset(new Sync(mImplementation, type));
-    }
-
-    Error err = sync->initialize(this, currentContext, id, attribs);
-    if (err.isError())
-    {
-        sync->onDestroy(this);
-        return err;
-    }
-
-    *outSync = sync.get();
-    mSyncMap.insert(std::pair(id.value, std::move(sync)));
-
-    return NoError();
+    ScopedContextMutexesLock contextLocks(previousContext, context);
+    return makeCurrentLocked(thread, previousContext, drawSurface, readSurface, context);
 }
 
-Error Display::makeCurrent(Thread *thread,
-                           gl::Context *previousContext,
-                           egl::Surface *drawSurface,
-                           egl::Surface *readSurface,
-                           gl::Context *context)
+Error ThreadSafeDisplay::makeCurrentLocked(Thread *thread,
+                                           gl::Context *previousContext,
+                                           egl::Surface *drawSurface,
+                                           egl::Surface *readSurface,
+                                           gl::Context *context)
 {
-    if (!mInitialized)
+    if (!isInitialized())
     {
         return NoError();
     }
@@ -1776,163 +2295,102 @@ Error Display::makeCurrent(Thread *thread,
     bool contextChanged = context != previousContext;
     if (previousContext != nullptr && contextChanged)
     {
-        // Need AddRefLock because there may be ContextMutex destruction.
-        ScopedContextMutexAddRefLock lock(previousContext->getContextMutex());
+        previousContext->getContextMutex().assertLocked();
 
-        previousContext->release();
+        previousContext->setIsCurrentOnAnyThread(false);
         thread->setCurrent(nullptr);
 
-        auto error = previousContext->unMakeCurrent(this);
-        if (!previousContext->isReferenced() && previousContext->isDestroyed())
+        auto error = previousContext->unMakeCurrent();
+        // Drop the reference that the thread held while the context was current.  If the context
+        // is destroyed, and that was the last reference, free it, while its ContextMutex is still
+        // locked (and kept alive by the caller).  The previous Context may have been created with
+        // a different Display.
+        ThreadSafeDisplay *previousDisplay = previousContext->getDisplay();
+        if (previousDisplay->mState.contextMap.releaseRef(previousContext))
         {
-            // The previous Context may have been created with a different Display.
-            Display *previousDisplay = previousContext->getDisplay();
-            ANGLE_TRY(previousDisplay->releaseContext(previousContext, thread));
+            ANGLE_TRY(previousDisplay->destroyContextImpl(previousContext));
+        }
+        else if (previousDisplay->mTerminatedByApi.load(std::memory_order_acquire))
+        {
+            previousDisplay->mState.contextMap.invalidateContext(previousContext);
         }
         ANGLE_TRY(error);
     }
 
     {
-        ScopedContextMutexLock lock(context != nullptr ? &context->getContextMutex() : nullptr);
+        if (context != nullptr)
+        {
+            context->getContextMutex().assertLocked();
+        }
 
         thread->setCurrent(context);
+        ScopedResetThreadContextOnError resetOnError(thread, contextChanged);
 
-        ANGLE_TRY(mImplementation->makeCurrent(this, drawSurface, readSurface, context));
+        ANGLE_TRY(mThreadSafeImpl->makeCurrent(drawSurface, readSurface, context));
 
         if (context != nullptr)
         {
             ANGLE_TRY(context->makeCurrent(this, drawSurface, readSurface));
             if (contextChanged)
             {
+                // eglMakeCurrent() validation fails if the context is current on another thread.
+                ASSERT(!context->isCurrentOnAnyThread());
+                context->setIsCurrentOnAnyThread(true);
+                // The thread holds a reference to its current context.
                 context->addRef();
             }
         }
+
+        resetOnError.success();
     }
 
     // Tick all the scratch buffers to make sure they get cleaned up eventually if they stop being
     // used.
-    {
-        std::lock_guard<angle::SimpleMutex> lock(mScratchBufferMutex);
+    mScratchBuffers.tick();
+    mZeroFilledBuffers.tick();
 
-        for (angle::ScratchBuffer &scatchBuffer : mScratchBuffers)
-        {
-            scatchBuffer.tick();
-        }
-        for (angle::ScratchBuffer &zeroFilledBuffer : mZeroFilledBuffers)
-        {
-            zeroFilledBuffer.tick();
-        }
-    }
-
-    // If eglTerminate() has previously been called and Context was changed, perform InternalCleanup
-    // to invalidate any non-current Contexts, and possibly fully terminate the Display and release
-    // all of its resources.
-    if (mTerminatedByApi && contextChanged)
+    // If eglTerminate() has previously been called and Context was changed, schedule
+    // InternalCleanup to invalidate any non-current Contexts, and possibly fully terminate the
+    // Display and release all of its resources once the entry point's surface locks are released.
+    // The caller runs it: eglMakeCurrent() in an unlocked tail call, and the entry points that lock
+    // the display before unlocking it (Display::releaseThread() or Display::onUnlockMutex()).
+    if (mTerminatedByApi.load(std::memory_order_acquire) && contextChanged)
     {
-        return terminate(thread, TerminateReason::InternalCleanup);
+        mPendingInternalCleanup.store(true, std::memory_order_release);
     }
 
     return NoError();
 }
 
-Error Display::restoreLostDevice()
+Error ThreadSafeDisplay::destroyContextImpl(gl::Context *context)
 {
-    {
-        std::lock_guard<angle::SimpleMutex> lock(mState.contextMapMutex);
-        for (ContextMap::iterator ctx = mState.contextMap.begin(); ctx != mState.contextMap.end();
-             ctx++)
-        {
-            if (ctx->second->isResetNotificationEnabled())
-            {
-                // If reset notifications have been requested, application must delete all contexts
-                // first
-                return egl::Error(EGL_CONTEXT_LOST);
-            }
-        }
-    }
-
-    return mImplementation->restoreLostDevice(this);
-}
-
-Error Display::destroySurfaceImpl(Surface *surface, SurfaceMap *surfaces)
-{
-    if (surface->getType() == EGL_WINDOW_BIT)
-    {
-        WindowSurfaceMap *windowSurfaces = GetWindowSurfaces();
-        ASSERT(windowSurfaces);
-
-        bool surfaceRemoved = false;
-        for (WindowSurfaceMap::iterator iter = windowSurfaces->begin();
-             iter != windowSurfaces->end(); iter++)
-        {
-            if (iter->second == surface)
-            {
-                windowSurfaces->erase(iter);
-                surfaceRemoved = true;
-                break;
-            }
-        }
-
-        ASSERT(surfaceRemoved);
-    }
-
-    auto iter = surfaces->find(surface->id().value);
-    ASSERT(iter != surfaces->end());
-    mSurfaceHandleAllocator.release(surface->id().value);
-    surfaces->erase(iter);
-    ANGLE_TRY(surface->onDestroy(this));
-    return NoError();
-}
-
-void Display::destroyImageImpl(Image *image, ImageMap *images)
-{
-    auto iter = images->find(image->id().value);
-    ASSERT(iter != images->end());
-    mImageHandleAllocator.release(image->id().value);
-    {
-        // Need AddRefLock because there may be ContextMutex destruction.
-        ScopedContextMutexAddRefLock lock(image->getContextMutex());
-        iter->second->release(this);
-    }
-    images->erase(iter);
-}
-
-void Display::destroyStreamImpl(Stream *stream, StreamSet *streams)
-{
-    streams->erase(stream);
-    SafeDelete(stream);
-}
-
-// releaseContext must be called with the context being deleted as current.
-// To do that we can only call this in two places, Display::makeCurrent at the point where this
-// context is being made uncurrent and in Display::destroyContext where we make the context current
-// as part of destruction.
-Error Display::releaseContext(gl::Context *context, Thread *thread)
-{
+    ASSERT(context->getRefCount() == 0 && context->isDestroyed());
     // Use scoped_ptr to make sure the context is always freed.
-    std::unique_ptr<gl::Context> uniqueContextPtr;
+    std::unique_ptr<gl::Context> uniqueContextPtr(context);
+
+    Error beforeDestroyError = mThreadSafeImpl->beforeDestroyContext(context);
+    static_cast<Display *>(this)->releaseDisplayShareGroupResources(*uniqueContextPtr);
+    Error destroyError = uniqueContextPtr->onDestroy(this);
+    uniqueContextPtr.reset();
+    ANGLE_TRY(mThreadSafeImpl->afterDestroyContext());
+    ANGLE_TRY(beforeDestroyError);
+    return destroyError;
+}
+
+void Display::releaseDisplayShareGroupResources(const gl::Context &context)
+{
+    if (!context.usingDisplayTextureShareGroup() && !context.usingDisplaySemaphoreShareGroup())
     {
-        std::lock_guard<angle::SimpleMutex> lock(mState.contextMapMutex);
-        uniqueContextPtr = eraseContextImpl(context, &mState.contextMap);
+        return;
     }
-    return releaseContextImpl(std::move(uniqueContextPtr));
-}
 
-std::unique_ptr<gl::Context> Display::eraseContextImpl(gl::Context *context, ContextMap *contexts)
-{
-    ASSERT(!context->isReferenced());
+    if (mManagersMutex != nullptr)
+    {
+        // Display share group resources are protected by mManagersMutex.
+        mManagersMutex->assertLocked();
+    }
 
-    // Use scoped_ptr to make sure the context is always freed.
-    std::unique_ptr<gl::Context> unique_context(context);
-    ASSERT(contexts->find(context->id().value) != contexts->end());
-    contexts->erase(context->id().value);
-
-    return unique_context;
-}
-
-Error Display::releaseContextImpl(std::unique_ptr<gl::Context> &&context)
-{
-    if (context->usingDisplayTextureShareGroup())
+    if (context.usingDisplayTextureShareGroup())
     {
         ASSERT(mGlobalTextureShareGroupUsers >= 1 && mTextureManager != nullptr);
         if (mGlobalTextureShareGroupUsers == 1)
@@ -1940,13 +2398,13 @@ Error Display::releaseContextImpl(std::unique_ptr<gl::Context> &&context)
             // If this is the last context using the global share group, destroy the global
             // texture manager so that the textures can be destroyed while a context still
             // exists
-            mTextureManager->release(context.get());
+            mTextureManager->release(&context);
             mTextureManager = nullptr;
         }
         mGlobalTextureShareGroupUsers--;
     }
 
-    if (context->usingDisplaySemaphoreShareGroup())
+    if (context.usingDisplaySemaphoreShareGroup())
     {
         ASSERT(mGlobalSemaphoreShareGroupUsers >= 1 && mSemaphoreManager != nullptr);
         if (mGlobalSemaphoreShareGroupUsers == 1)
@@ -1954,112 +2412,33 @@ Error Display::releaseContextImpl(std::unique_ptr<gl::Context> &&context)
             // If this is the last context using the global share group, destroy the global
             // semaphore manager so that the semaphores can be destroyed while a context still
             // exists
-            mSemaphoreManager->release(context.get());
+            mSemaphoreManager->release(&context);
             mSemaphoreManager = nullptr;
         }
         mGlobalSemaphoreShareGroupUsers--;
     }
-
-    ANGLE_TRY(context->onDestroy(this));
-
-    return NoError();
 }
 
-Error Display::destroyContext(Thread *thread, gl::Context *context)
+Error Display::destroyContext(gl::Context *context)
 {
-    auto *currentContext     = thread->getContext();
-    auto *currentDrawSurface = thread->getCurrentDrawSurface();
-    auto *currentReadSurface = thread->getCurrentReadSurface();
-
-    context->setIsDestroyed();
-
-    // If the context is still current on at least 1 thread, just return since it'll be released
-    // once no threads have it current anymore.
-    if (context->isReferenced())
+    if (context == nullptr)
     {
-        return NoError();
+        // The context handle is invalid, which validation catches, unless it is disabled.  The
+        // entry point references a valid context, so another thread cannot free it.
+        return Error(EGL_BAD_CONTEXT, "Invalid context");
     }
 
-    // For external context, we cannot change the current native context, and the API user should
-    // make sure the native context is current.
-    if (context->isExternal())
-    {
-        // Need AddRefLock because there may be ContextMutex destruction.
-        ScopedContextMutexAddRefLock lock(context->getContextMutex());
-        ANGLE_TRY(releaseContext(context, thread));
-    }
-    else
-    {
-        // Keep |currentContext| alive, while releasing |context|.
-        gl::ScopedContextRef scopedContextRef(currentContext);
-
-        // keep |currentDrawSurface| and |currentReadSurface| alive as well
-        // while releasing |context|.
-        ScopedSurfaceRef drawSurfaceRef(currentDrawSurface);
-        ScopedSurfaceRef readSurfaceRef(
-            currentReadSurface == currentDrawSurface ? nullptr : currentReadSurface);
-
-        // Make the context current, so we can release resources belong to the context, and then
-        // when context is released from the current, it will be destroyed.
-        // TODO(http://anglebug.com/42264840): Don't require a Context to be current in order to
-        // destroy it.
-        ANGLE_TRY(makeCurrent(thread, currentContext, nullptr, nullptr, context));
-        ANGLE_TRY(
-            makeCurrent(thread, context, currentDrawSurface, currentReadSurface, currentContext));
-    }
-
-    return NoError();
-}
-
-void Display::destroySyncImpl(SyncID syncId, SyncMap *syncs)
-{
-    auto iter = syncs->find(syncId.value);
-    ASSERT(iter != syncs->end());
-    mSyncHandleAllocator.release(syncId.value);
-
-    auto &sync = iter->second;
-    sync->onDestroy(this);
-
-    SyncPool &pool = mSyncPools[sync->getType()];
-    if (pool.size() < kMaxSyncPoolSizePerType)
-    {
-        pool.push_back(std::move(sync));
-    }
-
-    syncs->erase(iter);
-}
-
-void Display::destroyImage(Image *image)
-{
-    return destroyImageImpl(image, &mImageMap);
-}
-
-void Display::destroyStream(Stream *stream)
-{
-    return destroyStreamImpl(stream, &mStreamSet);
-}
-
-Error Display::destroySurface(Surface *surface)
-{
-    return destroySurfaceImpl(surface, &mState.surfaceMap);
-}
-
-void Display::destroySync(Sync *sync)
-{
-    return destroySyncImpl(sync->id(), &mSyncMap);
-}
-
-bool Display::isDeviceLost() const
-{
-    ASSERT(isInitialized());
-    return mState.deviceLost;
+    // If the context is still current on at least 1 thread, or another thread uses it, just return
+    // since it'll be destroyed once no threads reference it anymore.
+    mState.contextMap.markDestroyed(context);
+    return releaseContextRef(context);
 }
 
 bool Display::testDeviceLost()
 {
     ASSERT(isInitialized());
 
-    if (!mState.deviceLost && mImplementation->testDeviceLost())
+    if (!mState.deviceLost && mThreadSafeImpl->testDeviceLost())
     {
         notifyDeviceLost();
     }
@@ -2116,44 +2495,9 @@ Error Display::waitNative(const gl::Context *context, EGLint engine)
     return mImplementation->waitNative(context, engine);
 }
 
-const Caps &Display::getCaps() const
+bool ThreadSafeDisplay::isValidConfig(const Config *config) const
 {
-    return mCaps;
-}
-
-bool Display::isInitialized() const
-{
-    return mInitialized;
-}
-
-bool Display::isValidConfig(const Config *config) const
-{
-    return mConfigSet.contains(config);
-}
-
-bool Display::isValidContext(const gl::ContextID contextID) const
-{
-    return getContext(contextID) != nullptr;
-}
-
-bool Display::isValidSurface(SurfaceID surfaceID) const
-{
-    return getSurface(surfaceID) != nullptr;
-}
-
-bool Display::isValidImage(ImageID imageID) const
-{
-    return getImage(imageID) != nullptr;
-}
-
-bool Display::isValidStream(const Stream *stream) const
-{
-    return mStreamSet.find(const_cast<Stream *>(stream)) != mStreamSet.end();
-}
-
-bool Display::isValidSync(SyncID syncID) const
-{
-    return getSync(syncID) != nullptr;
+    return mConfigSet->contains(config);
 }
 
 bool Display::hasExistingWindowSurface(EGLNativeWindowType window)
@@ -2172,7 +2516,7 @@ static ClientExtensions GenerateClientExtensions()
     extensions.platformBase     = true;
     extensions.platformANGLE    = true;
 
-#if defined(ANGLE_ENABLE_D3D9) || defined(ANGLE_ENABLE_D3D11)
+#if defined(ANGLE_ENABLE_D3D11)
     extensions.platformANGLED3D = true;
     extensions.platformDevice   = true;
 #endif
@@ -2236,10 +2580,6 @@ static ClientExtensions GenerateClientExtensions()
     extensions.platformANGLEDeviceTypeEGLANGLE = true;
 #endif
 
-#if defined(ANGLE_ENABLE_CGL)
-    extensions.platformANGLEDeviceContextVolatileCgl = true;
-#endif
-
 #if defined(ANGLE_ENABLE_METAL)
     extensions.displayPowerPreferenceANGLE = true;
 #endif
@@ -2249,19 +2589,9 @@ static ClientExtensions GenerateClientExtensions()
     extensions.featureControlANGLE       = true;
     extensions.deviceQueryEXT            = true;
     extensions.noErrorANGLE              = true;
+    extensions.platformANGLEDisplayKey   = true;
 
     return extensions;
-}
-
-template <typename T>
-static std::string GenerateExtensionsString(const T &extensions)
-{
-    std::vector<std::string> extensionsVector = extensions.getStrings();
-
-    std::ostringstream stream;
-    std::copy(extensionsVector.begin(), extensionsVector.end(),
-              std::ostream_iterator<std::string>(stream, " "));
-    return stream.str();
 }
 
 // static
@@ -2279,47 +2609,65 @@ const std::string &Display::GetClientExtensionString()
     return *clientExtensionsString;
 }
 
-void Display::initDisplayExtensions()
+DisplayExtensions Display::generateDisplayExtensions() const
 {
-    mDisplayExtensions = mImplementation->getExtensions();
+    DisplayExtensions extensions = mImplementation->getExtensions();
 
     // Some extensions are always available because they are implemented in the EGL layer.
-    mDisplayExtensions.createContext        = true;
-    mDisplayExtensions.createContextNoError = !mFrontendFeatures.forceGlErrorChecking.enabled;
-    mDisplayExtensions.createContextWebGLCompatibility    = true;
-    mDisplayExtensions.createContextBindGeneratesResource = true;
-    mDisplayExtensions.createContextClientArrays          = true;
-    mDisplayExtensions.pixelFormatFloat                   = true;
-    mDisplayExtensions.reusableSyncKHR                    = true;
+    extensions.createContext                   = true;
+    extensions.createContextNoError            = !mFrontendFeatures->forceGlErrorChecking.enabled;
+    extensions.createContextWebGLCompatibility = true;
+    extensions.createContextBindGeneratesResource = true;
+    extensions.createContextClientArrays          = true;
+    extensions.pixelFormatFloat                   = true;
+    extensions.reusableSyncKHR                    = true;
 
     // Force EGL_KHR_get_all_proc_addresses on.
-    mDisplayExtensions.getAllProcAddresses = true;
+    extensions.getAllProcAddresses = true;
 
     // Enable program cache control since it is not back-end dependent.
-    mDisplayExtensions.programCacheControlANGLE = true;
+    extensions.programCacheControlANGLE = true;
 
     // Request extension is implemented in the ANGLE frontend
-    mDisplayExtensions.createContextExtensionsEnabled = true;
+    extensions.createContextExtensionsEnabled = true;
 
     // Blob cache extension is provided by the ANGLE frontend
-    mDisplayExtensions.blobCache = true;
+    extensions.blobCache = true;
 
     // The EGL_ANDROID_recordable extension is provided by the ANGLE frontend, and will always
     // say that ANativeWindow is not recordable.
-    mDisplayExtensions.recordable = true;
+    extensions.recordable = true;
 
-    // All backends support specific context versions
-    mDisplayExtensions.createContextBackwardsCompatible = true;
+    // EGL_ANGLE_create_context_backwards_compatible
+    extensions.createContextBackwardsCompatible =
+        mFrontendFeatures->enableCreateContextBackwardsCompatible.enabled;
 
     // EGL_ANGLE_memory_usage_report is implemented on front end.
-    mDisplayExtensions.memoryUsageReportANGLE = true;
+    extensions.memoryUsageReportANGLE = true;
 
-    mDisplayExtensionString = GenerateExtensionsString(mDisplayExtensions);
+    // EGL_ANGLE_query_renderer_strings is implemented on front end.
+    extensions.queryRendererStringsANGLE = true;
+
+    return extensions;
 }
 
 bool Display::isValidNativeWindow(EGLNativeWindowType window) const
 {
     return mImplementation->isValidNativeWindow(window);
+}
+
+EGLNativeWindowType Display::getNativeWindowForCreatePlatformWindowSurface(
+    const void *nativeWindow) const
+{
+    // In X11, eglCreatePlatformWindowSurface and its EXT variant are passed a pointer to an X11
+    // Window, while EGLNativeWindowType for X11 is the Window (XID) itself.
+    // https://www.khronos.org/registry/EGL/extensions/KHR/EGL_KHR_platform_x11.txt
+    const void *actualNativeWindow =
+        mImplementation->getWindowSystem() == angle::NativeWindowSystem::X11
+            ? *reinterpret_cast<const void *const *>(nativeWindow)
+            : nativeWindow;
+
+    return reinterpret_cast<EGLNativeWindowType>(const_cast<void *>(actualNativeWindow));
 }
 
 Error Display::validateClientBuffer(const Config *configuration,
@@ -2328,14 +2676,6 @@ Error Display::validateClientBuffer(const Config *configuration,
                                     const AttributeMap &attribs) const
 {
     return mImplementation->validateClientBuffer(configuration, buftype, clientBuffer, attribs);
-}
-
-Error Display::validateImageClientBuffer(const gl::Context *context,
-                                         EGLenum target,
-                                         EGLClientBuffer clientBuffer,
-                                         const egl::AttributeMap &attribs) const
-{
-    return mImplementation->validateImageClientBuffer(context, target, clientBuffer, attribs);
 }
 
 Error Display::valdiatePixmap(const Config *config,
@@ -2347,28 +2687,14 @@ Error Display::valdiatePixmap(const Config *config,
 
 bool Display::isValidDisplay(const egl::Display *display)
 {
+    if (GetANGLEPlatformDisplayMap()->contains(display))
     {
-        std::lock_guard<angle::SimpleMutex> lock(*ANGLEPlatformDisplayMapMutex());
-        const ANGLEPlatformDisplayMap *anglePlatformDisplayMap = GetANGLEPlatformDisplayMap();
-        for (const auto &displayPair : *anglePlatformDisplayMap)
-        {
-            if (displayPair.second == display)
-            {
-                return true;
-            }
-        }
+        return true;
     }
 
+    if (GetDevicePlatformDisplayMap()->contains(display))
     {
-        std::lock_guard<angle::SimpleMutex> lock(*DevicePlatformDisplayMapMutex());
-        const DevicePlatformDisplayMap *devicePlatformDisplayMap = GetDevicePlatformDisplayMap();
-        for (const auto &displayPair : *devicePlatformDisplayMap)
-        {
-            if (displayPair.second == display)
-            {
-                return true;
-            }
-        }
+        return true;
     }
 
     return false;
@@ -2383,8 +2709,7 @@ bool Display::isValidNativeDisplay(EGLNativeDisplayType display)
     }
 
 #if defined(ANGLE_PLATFORM_WINDOWS) && !defined(ANGLE_ENABLE_WINDOWS_UWP)
-    if (display == EGL_SOFTWARE_DISPLAY_ANGLE || display == EGL_D3D11_ELSE_D3D9_DISPLAY_ANGLE ||
-        display == EGL_D3D11_ONLY_DISPLAY_ANGLE)
+    if (display == EGL_SOFTWARE_DISPLAY_ANGLE || display == EGL_D3D11_ONLY_DISPLAY_ANGLE)
     {
         return true;
     }
@@ -2394,68 +2719,78 @@ bool Display::isValidNativeDisplay(EGLNativeDisplayType display)
 #endif
 }
 
-void Display::initVendorString()
+std::string Display::generateVendorString() const
 {
-    mVendorString                = "Google Inc.";
+    std::string vendorString     = "Google Inc.";
     std::string vendorStringImpl = mImplementation->getVendorString();
     if (!vendorStringImpl.empty())
     {
-        mVendorString += " (" + vendorStringImpl + ")";
+        vendorString += " (" + vendorStringImpl + ")";
     }
+    return vendorString;
 }
 
-void Display::initVersionString()
+std::string Display::generateRendererString(bool includeFullVersion) const
 {
-    mVersionString = mImplementation->getVersionString(true);
+    constexpr char kRendererString[]        = "ANGLE_GL_RENDERER";
+    constexpr char kAndroidRendererString[] = "debug.angle.gl_renderer";
+
+    std::string overrideRenderer =
+        angle::GetEnvironmentVarOrAndroidProperty(kRendererString, kAndroidRendererString);
+    if (!overrideRenderer.empty())
+    {
+        return overrideRenderer;
+    }
+
+    std::string vendorString(getBackendVendorString());
+    std::string rendererString(getBackendRendererDescription());
+    std::string versionString(getBackendVersionString(includeFullVersion));
+    // Commas are used as a separator in ANGLE's renderer string, so remove commas from each
+    // element.
+    vendorString.erase(std::remove(vendorString.begin(), vendorString.end(), ','),
+                       vendorString.end());
+    rendererString.erase(std::remove(rendererString.begin(), rendererString.end(), ','),
+                         rendererString.end());
+    versionString.erase(std::remove(versionString.begin(), versionString.end(), ','),
+                        versionString.end());
+
+    std::ostringstream frontendRendererString;
+    frontendRendererString << "ANGLE (" << vendorString << ", " << rendererString << ", "
+                           << versionString << ")";
+    return frontendRendererString.str();
 }
 
-void Display::initClientAPIString()
-{
-    mClientAPIString = "OpenGL_ES";
-}
-
-void Display::initializeFrontendFeatures()
+void Display::initializeFrontendFeatures(angle::FrontendFeatures *frontendFeatures) const
 {
     // Enable on all Impls
-    ANGLE_FEATURE_CONDITION(&mFrontendFeatures, loseContextOnOutOfMemory, true);
-    ANGLE_FEATURE_CONDITION(&mFrontendFeatures, allowCompressedFormats, true);
+    ANGLE_FEATURE_CONDITION(frontendFeatures, loseContextOnOutOfMemory, true);
+    ANGLE_FEATURE_CONDITION(frontendFeatures, loseHardenedContextOnBackendError, true);
+    ANGLE_FEATURE_CONDITION(frontendFeatures, allowCompressedFormats, true);
+
+    // If this feature is enabled, the context can be created with a certain requested version
+    // via EGL_ANGLE_create_context_backwards_compatible. Otherwise, the context will be created
+    // with the latest compatible version with the device.
+    ANGLE_FEATURE_CONDITION(frontendFeatures, enableCreateContextBackwardsCompatible, true);
 
     // Togglable until work on the extension is complete - anglebug.com/40096838.
-    ANGLE_FEATURE_CONDITION(&mFrontendFeatures, emulatePixelLocalStorage, true);
+    ANGLE_FEATURE_CONDITION(frontendFeatures, emulatePixelLocalStorage, true);
 
-    ANGLE_FEATURE_CONDITION(&mFrontendFeatures, forceMinimumMaxVertexAttributes, false);
+    ANGLE_FEATURE_CONDITION(frontendFeatures, forceMinimumMaxVertexAttributes, false);
+
+    // Incompatible redefinition of mutable textures is very tricky.  Changing the texture's base
+    // level at the same time makes it much more tricky and is severely untested in dEQP.  There are
+    // numerous GLES driver bugs around this combination of features.  Some backends of ANGLE are
+    // also prone to bugs in this area.  This feature can be used to disallow this combination on
+    // hardened contexts.
+    ANGLE_FEATURE_CONDITION(frontendFeatures,
+                            disallowNonZeroBaseLevelAndIncompatibleLevelsOnHardenedContexts, false);
 
     // When the IR is built, use it by default.
 #ifdef ANGLE_IR
-    ANGLE_FEATURE_CONDITION(&mFrontendFeatures, useIr, true);
+    ANGLE_FEATURE_CONDITION(frontendFeatures, useIr, true);
 #endif
 
-    mImplementation->initializeFrontendFeatures(&mFrontendFeatures);
-}
-
-const DisplayExtensions &Display::getExtensions() const
-{
-    return mDisplayExtensions;
-}
-
-const std::string &Display::getExtensionString() const
-{
-    return mDisplayExtensionString;
-}
-
-const std::string &Display::getVendorString() const
-{
-    return mVendorString;
-}
-
-const std::string &Display::getVersionString() const
-{
-    return mVersionString;
-}
-
-const std::string &Display::getClientAPIString() const
-{
-    return mClientAPIString;
+    mImplementation->initializeFrontendFeatures(frontendFeatures);
 }
 
 std::string Display::getBackendRendererDescription() const
@@ -2473,11 +2808,6 @@ std::string Display::getBackendVersionString(bool includeFullVersion) const
     return mImplementation->getVersionString(includeFullVersion);
 }
 
-Device *Display::getDevice() const
-{
-    return mDevice;
-}
-
 Surface *Display::getWGLSurface() const
 {
     return mSurface;
@@ -2488,7 +2818,7 @@ gl::Version Display::getMaxSupportedESVersion() const
     return mImplementation->getMaxSupportedESVersion();
 }
 
-EGLint Display::programCacheGetAttrib(EGLenum attrib) const
+EGLint ThreadSafeDisplay::programCacheGetAttrib(EGLenum attrib) const
 {
     switch (attrib)
     {
@@ -2504,64 +2834,63 @@ EGLint Display::programCacheGetAttrib(EGLenum attrib) const
     }
 }
 
-Error Display::programCacheQuery(EGLint index,
-                                 void *key,
-                                 EGLint *keysize,
-                                 void *binary,
-                                 EGLint *binarysize)
+Error ThreadSafeDisplay::programCacheQuery(EGLint index,
+                                           std::optional<angle::Span<uint8_t>> keyOut,
+                                           EGLint *keysize,
+                                           std::optional<angle::Span<uint8_t>> binaryOut,
+                                           EGLint *binarysize) const
 {
-    ASSERT(index >= 0 && index < static_cast<EGLint>(mMemoryProgramCache.entryCount()));
-
-    const BlobCache::Key *programHash = nullptr;
-    BlobCache::Value programBinary;
-    // TODO(jmadill): Make this thread-safe.
-    bool result =
-        mMemoryProgramCache.getAt(static_cast<size_t>(index), &programHash, &programBinary);
-    if (!result)
-    {
-        return egl::Error(EGL_BAD_ACCESS, "Program binary not accessible.");
-    }
-
+    ASSERT(index >= 0);
     ASSERT(keysize && binarysize);
 
-    if (key)
+    // Note: we check the index and size atomically under the blob cache mutex, since the cache
+    // contents can change concurrently between validation and retrieval.
+    BlobCache::Key programHash;
+    size_t programBinarySize      = 0;
+    BlobCache::GetAtResult result = mMemoryProgramCache.getAt(
+        static_cast<size_t>(index), keyOut.has_value() ? &programHash : nullptr, binaryOut,
+        &programBinarySize);
+    switch (result)
     {
-        ASSERT(*keysize == static_cast<EGLint>(angle::kProgramCacheControlKeySize));
-        memset(key, 0, angle::kProgramCacheControlKeySize);
-        memcpy(key, programHash->data(), BlobCache::kKeyLength);
-    }
+        case BlobCache::GetAtResult::NotFound:
+            return egl::Error(EGL_BAD_ACCESS, "Program binary not accessible.");
 
-    if (binary)
-    {
-        // Note: we check the size here instead of in the validation code, since we need to
-        // access the cache as atomically as possible. It's possible that the cache contents
-        // could change between the validation size check and the retrieval.
-        if (programBinary.size() > static_cast<size_t>(*binarysize))
+        case BlobCache::GetAtResult::BufferTooSmall:
         {
-            return egl::Error(EGL_BAD_ACCESS, "Program binary too large or changed during access.");
+            // Per EGL convention the out-parameters are left untouched on error; report the
+            // required size in the message instead.
+            std::ostringstream message;
+            message << "Program binary too large or changed during access: " << programBinarySize
+                    << " bytes required, " << binaryOut->size() << " provided.";
+            return egl::Error(EGL_BAD_ACCESS, message.str());
         }
 
-        memcpy(binary, programBinary.data(), programBinary.size());
+        case BlobCache::GetAtResult::Success:
+            break;
     }
 
-    *binarysize = static_cast<EGLint>(programBinary.size());
+    if (keyOut.has_value())
+    {
+        ASSERT(keyOut->size() == angle::kProgramCacheControlKeySize);
+        std::fill(keyOut->begin(), keyOut->end(), uint8_t{0});
+        keyOut->copy_prefix_from(angle::Span(programHash));
+    }
+
+    *binarysize = static_cast<EGLint>(programBinarySize);
     *keysize    = static_cast<EGLint>(angle::kProgramCacheControlKeySize);
 
     return NoError();
 }
 
-Error Display::programCachePopulate(const void *key,
-                                    EGLint keysize,
-                                    const void *binary,
-                                    EGLint binarysize)
+Error ThreadSafeDisplay::programCachePopulate(angle::Span<const uint8_t> key,
+                                              angle::Span<const uint8_t> binary)
 {
-    ASSERT(keysize == static_cast<EGLint>(angle::kProgramCacheControlKeySize));
+    ASSERT(key.size() == angle::kProgramCacheControlKeySize);
 
     BlobCache::Key programHash;
-    memcpy(programHash.data(), key, BlobCache::kKeyLength);
+    angle::Span(programHash).copy_from(key.first(BlobCache::kKeyLength));
 
-    if (!mMemoryProgramCache.putBinary(programHash, reinterpret_cast<const uint8_t *>(binary),
-                                       static_cast<size_t>(binarysize)))
+    if (!mMemoryProgramCache.putBinary(programHash, binary))
     {
         return egl::Error(EGL_BAD_ACCESS, "Failed to copy program binary into the cache.");
     }
@@ -2569,16 +2898,12 @@ Error Display::programCachePopulate(const void *key,
     return NoError();
 }
 
-EGLint Display::programCacheResize(EGLint limit, EGLenum mode)
+EGLint ThreadSafeDisplay::programCacheResize(EGLint limit, EGLenum mode)
 {
     switch (mode)
     {
         case EGL_PROGRAM_CACHE_RESIZE_ANGLE:
-        {
-            size_t initialSize = mMemoryProgramCache.size();
-            mMemoryProgramCache.resize(static_cast<size_t>(limit));
-            return static_cast<EGLint>(initialSize);
-        }
+            return static_cast<EGLint>(mMemoryProgramCache.resize(static_cast<size_t>(limit)));
 
         case EGL_PROGRAM_CACHE_TRIM_ANGLE:
             return static_cast<EGLint>(mMemoryProgramCache.trim(static_cast<size_t>(limit)));
@@ -2589,24 +2914,19 @@ EGLint Display::programCacheResize(EGLint limit, EGLenum mode)
     }
 }
 
-void Display::overrideFrontendFeatures(const std::vector<std::string> &featureNames, bool enabled)
-{
-    mFrontendFeatures.overrideFeatures(featureNames, enabled);
-}
-
-const char *Display::queryStringi(const EGLint name, const EGLint index)
+const char *ThreadSafeDisplay::queryStringi(const EGLint name, const EGLint index) const
 {
     const char *result = nullptr;
     switch (name)
     {
         case EGL_FEATURE_NAME_ANGLE:
-            result = mFeatures[index]->name;
+            result = mFeatures.get()[index]->name;
             break;
         case EGL_FEATURE_CATEGORY_ANGLE:
-            result = angle::FeatureCategoryToString(mFeatures[index]->category);
+            result = angle::FeatureCategoryToString(mFeatures.get()[index]->category);
             break;
         case EGL_FEATURE_STATUS_ANGLE:
-            result = angle::FeatureStatusToString(mFeatures[index]->enabled);
+            result = angle::FeatureStatusToString(mFeatures.get()[index]->enabled);
             break;
         default:
             UNREACHABLE();
@@ -2615,17 +2935,17 @@ const char *Display::queryStringi(const EGLint name, const EGLint index)
     return result;
 }
 
-EGLAttrib Display::queryAttrib(const EGLint attribute)
+EGLAttrib ThreadSafeDisplay::queryAttrib(const EGLint attribute) const
 {
     EGLAttrib value = 0;
     switch (attribute)
     {
         case EGL_DEVICE_EXT:
-            value = reinterpret_cast<EGLAttrib>(mDevice);
+            value = reinterpret_cast<EGLAttrib>(mDevice.get());
             break;
 
         case EGL_FEATURE_COUNT_ANGLE:
-            value = mFeatures.size();
+            value = mFeatures->size();
             break;
 
         default:
@@ -2634,59 +2954,14 @@ EGLAttrib Display::queryAttrib(const EGLint attribute)
     return value;
 }
 
-angle::ScratchBuffer Display::requestScratchBuffer()
-{
-    return requestScratchBufferImpl(&mScratchBuffers);
-}
-
-void Display::returnScratchBuffer(angle::ScratchBuffer scratchBuffer)
-{
-    returnScratchBufferImpl(std::move(scratchBuffer), &mScratchBuffers);
-}
-
-angle::ScratchBuffer Display::requestZeroFilledBuffer()
-{
-    return requestScratchBufferImpl(&mZeroFilledBuffers);
-}
-
-void Display::returnZeroFilledBuffer(angle::ScratchBuffer zeroFilledBuffer)
-{
-    returnScratchBufferImpl(std::move(zeroFilledBuffer), &mZeroFilledBuffers);
-}
-
-angle::ScratchBuffer Display::requestScratchBufferImpl(
-    std::vector<angle::ScratchBuffer> *bufferVector)
-{
-    std::lock_guard<angle::SimpleMutex> lock(mScratchBufferMutex);
-    if (!bufferVector->empty())
-    {
-        angle::ScratchBuffer buffer = std::move(bufferVector->back());
-        bufferVector->pop_back();
-        return buffer;
-    }
-
-    return angle::ScratchBuffer(kScratchBufferLifetime);
-}
-
-void Display::returnScratchBufferImpl(angle::ScratchBuffer scratchBuffer,
-                                      std::vector<angle::ScratchBuffer> *bufferVector)
-{
-    std::lock_guard<angle::SimpleMutex> lock(mScratchBufferMutex);
-    bufferVector->push_back(std::move(scratchBuffer));
-}
-
 Error Display::handleGPUSwitch()
 {
-    ANGLE_TRY(mImplementation->handleGPUSwitch());
-    initVendorString();
-    return NoError();
+    return mImplementation->handleGPUSwitch();
 }
 
 Error Display::forceGPUSwitch(EGLint gpuIDHigh, EGLint gpuIDLow)
 {
-    ANGLE_TRY(mImplementation->forceGPUSwitch(gpuIDHigh, gpuIDLow));
-    initVendorString();
-    return NoError();
+    return mImplementation->forceGPUSwitch(gpuIDHigh, gpuIDLow);
 }
 
 Error Display::waitUntilWorkScheduled()
@@ -2705,35 +2980,35 @@ void Display::unlockVulkanQueue()
     return mImplementation->unlockVulkanQueue();
 }
 
-bool Display::supportsDmaBufFormat(EGLint format) const
+bool ThreadSafeDisplay::supportsDmaBufFormat(EGLint format) const
 {
-    return mImplementation->supportsDmaBufFormat(format);
+    return mThreadSafeImpl->supportsDmaBufFormat(format);
 }
 
-Error Display::queryDmaBufFormats(EGLint max_formats, EGLint *formats, EGLint *num_formats)
+Error ThreadSafeDisplay::queryDmaBufFormats(angle::Span<EGLint> formats, EGLint *num_formats) const
 {
-    ANGLE_TRY(mImplementation->queryDmaBufFormats(max_formats, formats, num_formats));
+    ANGLE_TRY(mThreadSafeImpl->queryDmaBufFormats(formats, num_formats));
     return NoError();
 }
 
-Error Display::queryDmaBufModifiers(EGLint format,
-                                    EGLint max_modifiers,
-                                    EGLuint64KHR *modifiers,
-                                    EGLBoolean *external_only,
-                                    EGLint *num_modifiers)
+Error ThreadSafeDisplay::queryDmaBufModifiers(EGLint format,
+                                              EGLint max_modifiers,
+                                              EGLuint64KHR *modifiers,
+                                              EGLBoolean *external_only,
+                                              EGLint *num_modifiers) const
 {
-    ANGLE_TRY(mImplementation->queryDmaBufModifiers(format, max_modifiers, modifiers, external_only,
+    ANGLE_TRY(mThreadSafeImpl->queryDmaBufModifiers(format, max_modifiers, modifiers, external_only,
                                                     num_modifiers));
     return NoError();
 }
 
-Error Display::querySupportedCompressionRates(const Config *configuration,
-                                              const AttributeMap &attributes,
-                                              EGLint *rates,
-                                              EGLint rate_size,
-                                              EGLint *num_rates) const
+Error ThreadSafeDisplay::querySupportedCompressionRates(const Config *configuration,
+                                                        const AttributeMap &attributes,
+                                                        EGLint *rates,
+                                                        EGLint rate_size,
+                                                        EGLint *num_rates) const
 {
-    ANGLE_TRY(mImplementation->querySupportedCompressionRates(configuration, attributes, rates,
+    ANGLE_TRY(mThreadSafeImpl->querySupportedCompressionRates(configuration, attributes, rates,
                                                               rate_size, num_rates));
 
     return NoError();
@@ -2744,61 +3019,11 @@ angle::ImageLoadContext Display::getImageLoadContext() const
     angle::ImageLoadContext imageLoadContext;
 
     imageLoadContext.singleThreadPool = mState.singleThreadPool;
-    imageLoadContext.multiThreadPool  = mFrontendFeatures.singleThreadedTextureDecompression.enabled
-                                            ? nullptr
-                                            : mState.multiThreadPool;
+    imageLoadContext.multiThreadPool = mFrontendFeatures->singleThreadedTextureDecompression.enabled
+                                           ? nullptr
+                                           : mState.multiThreadPool;
 
     return imageLoadContext;
-}
-
-const gl::Context *Display::getContext(gl::ContextID contextID) const
-{
-    std::lock_guard<angle::SimpleMutex> lock(mState.contextMapMutex);
-    auto iter = mState.contextMap.find(contextID.value);
-    return iter != mState.contextMap.end() ? iter->second : nullptr;
-}
-
-const egl::Surface *Display::getSurface(egl::SurfaceID surfaceID) const
-{
-    auto iter = mState.surfaceMap.find(surfaceID.value);
-    return iter != mState.surfaceMap.end() ? iter->second : nullptr;
-}
-
-const egl::Image *Display::getImage(egl::ImageID imageID) const
-{
-    auto iter = mImageMap.find(imageID.value);
-    return iter != mImageMap.end() ? iter->second : nullptr;
-}
-
-const egl::Sync *Display::getSync(egl::SyncID syncID) const
-{
-    auto iter = mSyncMap.find(syncID.value);
-    return iter != mSyncMap.end() ? iter->second.get() : nullptr;
-}
-
-gl::Context *Display::getContext(gl::ContextID contextID)
-{
-    std::lock_guard<angle::SimpleMutex> lock(mState.contextMapMutex);
-    auto iter = mState.contextMap.find(contextID.value);
-    return iter != mState.contextMap.end() ? iter->second : nullptr;
-}
-
-egl::Surface *Display::getSurface(egl::SurfaceID surfaceID)
-{
-    auto iter = mState.surfaceMap.find(surfaceID.value);
-    return iter != mState.surfaceMap.end() ? iter->second : nullptr;
-}
-
-egl::Image *Display::getImage(egl::ImageID imageID)
-{
-    auto iter = mImageMap.find(imageID.value);
-    return iter != mImageMap.end() ? iter->second : nullptr;
-}
-
-egl::Sync *Display::getSync(egl::SyncID syncID)
-{
-    auto iter = mSyncMap.find(syncID.value);
-    return iter != mSyncMap.end() ? iter->second.get() : nullptr;
 }
 
 // static
@@ -2824,4 +3049,35 @@ Error *Display::GetCurrentThreadErrorScratchSpace()
 {
     return &GetDisplayTLS()->errorScratchSpace;
 }
+
+#if defined(ANGLE_ENABLE_ASSERTS)
+void AssertCurrentThreadNotHoldingDisplayRefCount()
+{
+    TLSData *tls = GetDisplayTLS();
+    ASSERT(tls != nullptr);
+    ASSERT(tls->displayRefCount == 0);
+}
+
+void AssertCurrentThreadHoldingOneDisplayRefCount()
+{
+    TLSData *tls = GetDisplayTLS();
+    ASSERT(tls != nullptr);
+    ASSERT(tls->displayRefCount == 1);
+}
+
+void IncrementCurrentThreadDisplayRefCount()
+{
+    TLSData *tls = GetDisplayTLS();
+    ASSERT(tls != nullptr);
+    ++tls->displayRefCount;
+}
+
+void DecrementCurrentThreadDisplayRefCount()
+{
+    TLSData *tls = GetDisplayTLS();
+    ASSERT(tls != nullptr);
+    ASSERT(tls->displayRefCount == 1);
+    --tls->displayRefCount;
+}
+#endif
 }  // namespace egl

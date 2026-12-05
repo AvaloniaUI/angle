@@ -7,14 +7,12 @@
 //    Implements the class methods for BufferPool.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/metal/mtl_buffer_pool.h"
 
+#include <atomic>
 #include "libANGLE/renderer/metal/ContextMtl.h"
 #include "libANGLE/renderer/metal/DisplayMtl.h"
+#include "libANGLE/trace.h"
 
 namespace rx
 {
@@ -22,64 +20,62 @@ namespace rx
 namespace mtl
 {
 
+namespace
+{
+void UpdateBufferPoolMetrics(int64_t totalMemoryDelta,
+                             int64_t freeMemoryDelta,
+                             int64_t volatileMemoryDelta,
+                             int64_t totalBuffersDelta)
+{
+#if defined(ANGLE_USE_PERFETTO)
+    static std::atomic<int64_t> s_BufferPoolTotalMemory(0);
+    static std::atomic<int64_t> s_BufferPoolFreeMemory(0);
+    static std::atomic<int64_t> s_BufferPoolVolatileMemory(0);
+    static std::atomic<int64_t> s_BufferPoolTotalBuffers(0);
+
+    if (totalMemoryDelta != 0)
+    {
+        int64_t newTotalMemory =
+            s_BufferPoolTotalMemory.fetch_add(totalMemoryDelta, std::memory_order_relaxed) +
+            totalMemoryDelta;
+        ANGLE_TRACE_COUNTER("gpu.angle", "ANGLEMetalBufferPoolTotalMemoryKb",
+                            newTotalMemory / 1024);
+    }
+
+    if (freeMemoryDelta != 0)
+    {
+        int64_t newFreeMemory =
+            s_BufferPoolFreeMemory.fetch_add(freeMemoryDelta, std::memory_order_relaxed) +
+            freeMemoryDelta;
+        ANGLE_TRACE_COUNTER("gpu.angle", "ANGLEMetalBufferPoolFreeMemoryKb", newFreeMemory / 1024);
+    }
+
+    if (volatileMemoryDelta != 0)
+    {
+        int64_t newVolatileMemory =
+            s_BufferPoolVolatileMemory.fetch_add(volatileMemoryDelta, std::memory_order_relaxed) +
+            volatileMemoryDelta;
+        ANGLE_TRACE_COUNTER("gpu.angle", "ANGLEMetalBufferPoolVolatileMemoryKb",
+                            newVolatileMemory / 1024);
+    }
+
+    if (totalBuffersDelta != 0)
+    {
+        int64_t newTotalBuffers =
+            s_BufferPoolTotalBuffers.fetch_add(totalBuffersDelta, std::memory_order_relaxed) +
+            totalBuffersDelta;
+        ANGLE_TRACE_COUNTER("gpu.angle", "ANGLEMetalBufferPoolTotalBuffers", newTotalBuffers);
+    }
+#endif
+}
+}  // namespace
+
 // BufferPool implementation.
 BufferPool::BufferPool() : BufferPool(false) {}
 
 BufferPool::BufferPool(bool alwaysAllocNewBuffer)
     : mBuffer(nullptr), mAlwaysAllocateNewBuffer(alwaysAllocNewBuffer)
 {}
-
-angle::Result BufferPool::reset(ContextMtl *contextMtl,
-                                size_t initialSize,
-                                size_t alignment,
-                                size_t maxBuffers)
-{
-    ANGLE_TRY(finalizePendingBuffer(contextMtl));
-    releaseInFlightBuffers(contextMtl);
-
-    mSize = 0;
-    if (mBufferFreeList.size() && mInitialSize <= mBufferFreeList.front()->size())
-    {
-        // Instead of deleteing old buffers, we should reset them to avoid excessive
-        // memory re-allocations
-        if (maxBuffers && mBufferFreeList.size() > maxBuffers)
-        {
-            mBufferFreeList.resize(maxBuffers);
-            mBuffersAllocated = maxBuffers;
-        }
-
-        mSize = mBufferFreeList.front()->size();
-        for (size_t i = 0; i < mBufferFreeList.size(); ++i)
-        {
-            BufferRef &buffer = mBufferFreeList[i];
-            if (!buffer->isBeingUsedByGPU(contextMtl))
-            {
-                // If buffer is not used by GPU, re-use it immediately.
-                continue;
-            }
-            if (IsError(buffer->reset(contextMtl, storageMode(contextMtl), mSize)))
-            {
-                mBufferFreeList.clear();
-                mBuffersAllocated = 0;
-                mSize             = 0;
-                break;
-            }
-        }
-    }
-    else
-    {
-        mBufferFreeList.clear();
-        mBuffersAllocated = 0;
-    }
-
-    mInitialSize = initialSize;
-
-    mMaxBuffers = maxBuffers;
-
-    updateAlignment(contextMtl, alignment);
-
-    return angle::Result::Continue;
-}
 
 void BufferPool::initialize(Context *context,
                             size_t initialSize,
@@ -99,10 +95,46 @@ void BufferPool::initialize(Context *context,
     updateAlignment(context, alignment);
 }
 
-BufferPool::~BufferPool() {}
+void BufferPool::initialize(ContextMtl *contextMtl,
+                            size_t initialSize,
+                            size_t alignment,
+                            size_t maxBuffers,
+                            TrackBufferInContext trackInContext)
+{
+    initialize(contextMtl, initialSize, alignment, maxBuffers);
+
+    // Some instances are not tied to a single ContextMtl, but rather to a
+    // ShareGroup, in which case they should not be registered in the Context
+    // list of BufferPool instances.
+    if (trackInContext == TrackBufferInContext::Yes &&
+        contextMtl->getDisplay()->getFeatures().purgeableBufferPool.enabled)
+    {
+        ASSERT(mContext == nullptr);
+        mContext = contextMtl;
+        mContext->registerBufferPool(this);
+    }
+}
+
+BufferPool::~BufferPool()
+{
+    destroy(nullptr);
+}
 
 MTLStorageMode BufferPool::storageMode(ContextMtl *contextMtl) const
 {
+    if (mContext != nullptr)
+    {
+        // Making a buffer purgeable requires Shared storage mode. Make sure
+        // that we only set this when it is enabled (even though this is already
+        // the default on target platforms).
+        //
+        // This is a smaller change than it seems: on
+        // Intel,alwaysUseSharedStorageModeForBuffers is enabled, and on Apple
+        // Silicon, managed is treated as shared internally. However, care must
+        // be taken on discrete graphics platforms.
+        ASSERT(mContext->getDisplay()->getFeatures().purgeableBufferPool.enabled);
+        return MTLStorageModeShared;
+    }
 #if TARGET_OS_OSX || TARGET_OS_MACCATALYST
     if (mSize > kSharedMemBufferMaxBufSizeHint)
     {
@@ -112,6 +144,38 @@ MTLStorageMode BufferPool::storageMode(ContextMtl *contextMtl) const
     return Buffer::getStorageModeForSharedBuffer(contextMtl);
 }
 
+BufferRef BufferPool::popFreeBuffer(ContextMtl *contextMtl)
+{
+    // Prefer reusing a NonVolatile buffer at the front of mBufferFreeList if one is ready.
+    if (!mBufferFreeList.empty() && !mBufferFreeList.front()->isBeingUsedByGPU(contextMtl))
+    {
+        BufferRef buffer = std::move(mBufferFreeList.front());
+        mBufferFreeList.pop_front();
+        UpdateBufferPoolMetrics(0, -static_cast<int64_t>(buffer->size()), 0, 0);
+        return buffer;
+    }
+
+    // Otherwise, reclaim the most-recently trimmed Volatile buffer from the back of
+    // mVolatileBufferFreeList (LIFO) so excess buffers at the front remain cold.
+    while (!mVolatileBufferFreeList.empty())
+    {
+        BufferRef buffer = std::move(mVolatileBufferFreeList.back());
+        mVolatileBufferFreeList.pop_back();
+        int64_t size = static_cast<int64_t>(buffer->size());
+        UpdateBufferPoolMetrics(0, -size, -size, 0);
+        if ([buffer->get() setPurgeableState:MTLPurgeableStateNonVolatile] ==
+            MTLPurgeableStateEmpty)
+        {
+            UpdateBufferPoolMetrics(-size, 0, 0, -1);
+            mBuffersAllocated--;
+            continue;
+        }
+        return buffer;
+    }
+
+    return nullptr;
+}
+
 angle::Result BufferPool::allocateNewBuffer(ContextMtl *contextMtl)
 {
     if (mMaxBuffers > 0 && mBuffersAllocated >= mMaxBuffers)
@@ -119,27 +183,28 @@ angle::Result BufferPool::allocateNewBuffer(ContextMtl *contextMtl)
         // We reach the max number of buffers allowed.
         // Try to deallocate old and smaller size inflight buffers.
         releaseInFlightBuffers(contextMtl);
-    }
 
-    if (mMaxBuffers > 0 && mBuffersAllocated >= mMaxBuffers)
-    {
-        // If we reach this point, it means there was no buffer deallocated inside
-        // releaseInFlightBuffers() thus, the number of buffers allocated still exceeds number
-        // allowed.
-        ASSERT(!mBufferFreeList.empty());
-
-        // Reuse the buffer in free list:
-        if (mBufferFreeList.front()->isBeingUsedByGPU(contextMtl))
+        if (mBuffersAllocated >= mMaxBuffers)
         {
-            contextMtl->flushCommandBuffer(mtl::NoWait);
-            // Force the GPU to finish its rendering and make the old buffer available.
-            contextMtl->cmdQueue().ensureResourceReadyForCPU(mBufferFreeList.front());
+            // If we reach this point, it means there was no buffer deallocated inside
+            // releaseInFlightBuffers() thus, the number of buffers allocated still exceeds number
+            // allowed. Also, popFreeBuffer() has already drained any volatile buffers.
+            ASSERT(!mBufferFreeList.empty() && mVolatileBufferFreeList.empty());
+
+            // Reuse the buffer in free list:
+            if (mBufferFreeList.front()->isBeingUsedByGPU(contextMtl))
+            {
+                contextMtl->flushCommandBuffer(mtl::NoWait);
+                // Force the GPU to finish its rendering and make the old buffer available.
+                contextMtl->cmdQueue().ensureResourceReadyForCPU(mBufferFreeList.front());
+            }
         }
 
-        mBuffer = mBufferFreeList.front();
-        mBufferFreeList.erase(mBufferFreeList.begin());
-
-        return angle::Result::Continue;
+        mBuffer = popFreeBuffer(contextMtl);
+        if (mBuffer)
+        {
+            return angle::Result::Continue;
+        }
     }
 
     ANGLE_TRY(
@@ -147,17 +212,28 @@ angle::Result BufferPool::allocateNewBuffer(ContextMtl *contextMtl)
 
     ASSERT(mBuffer);
 
+    UpdateBufferPoolMetrics(mBuffer->size(), 0, 0, 1);
+
     mBuffersAllocated++;
 
     return angle::Result::Continue;
 }
 
+angle::Result BufferPool::allocateAndMap(ContextMtl *contextMtl,
+                                         size_t sizeInBytes,
+                                         angle::Span<uint8_t> *mappedOut,
+                                         BufferSlice *outBuffer)
+{
+    ANGLE_TRY(allocate(contextMtl, sizeInBytes, outBuffer));
+    // We don't need to synchronize with GPU access, since allocation should return a
+    // non-overlapped region each time.
+    *mappedOut = mBuffer->mapNoSync(contextMtl, outBuffer->offset(), sizeInBytes);
+    return angle::Result::Continue;
+}
+
 angle::Result BufferPool::allocate(ContextMtl *contextMtl,
                                    size_t sizeInBytes,
-                                   uint8_t **ptrOut,
-                                   BufferRef *bufferOut,
-                                   size_t *offsetOut,
-                                   bool *newBufferAllocatedOut)
+                                   BufferSlice *outBuffer)
 {
     size_t sizeToAllocate = roundUp(sizeInBytes, mAlignment);
 
@@ -174,59 +250,38 @@ angle::Result BufferPool::allocate(ContextMtl *contextMtl,
             ANGLE_TRY(finalizePendingBuffer(contextMtl));
         }
 
+        const size_t oldSize = mSize;
         if (sizeToAllocate > mSize)
         {
             mSize = std::max(mInitialSize, sizeToAllocate);
 
-            // Clear the free list since the free buffers are now too small.
-            destroyBufferList(contextMtl, &mBufferFreeList);
+            // Clear the free lists since the free buffers are now too small.
+            clearFreeLists();
         }
 
-        // The front of the free list should be the oldest. Thus if it is in use the rest of the
-        // free list should be in use as well.
-        if (mBufferFreeList.empty() || mBufferFreeList.front()->isBeingUsedByGPU(contextMtl))
+        if ((mBuffer = popFreeBuffer(contextMtl)) == nullptr)
         {
-            ANGLE_TRY(allocateNewBuffer(contextMtl));
-        }
-        else
-        {
-            mBuffer = mBufferFreeList.front();
-            mBufferFreeList.erase(mBufferFreeList.begin());
+            // If allocating the new buffer fails (e.g. sizeToAllocate exceeds maxBufferLength),
+            // revert mSize so subsequent smaller allocations on this pool do not keep attempting
+            // to allocate the oversized mSize.
+            if (allocateNewBuffer(contextMtl) != angle::Result::Continue)
+            {
+                mSize = mBuffersAllocated > 0 ? oldSize : mInitialSize;
+                return angle::Result::Stop;
+            }
         }
 
         ASSERT(mBuffer->size() == mSize);
 
         mNextAllocationOffset = 0;
         mLastFlushOffset      = 0;
-
-        if (newBufferAllocatedOut != nullptr)
-        {
-            *newBufferAllocatedOut = true;
-        }
-    }
-    else if (newBufferAllocatedOut != nullptr)
-    {
-        *newBufferAllocatedOut = false;
     }
 
     ASSERT(mBuffer != nullptr);
 
-    if (bufferOut != nullptr)
+    if (outBuffer != nullptr)
     {
-        *bufferOut = mBuffer;
-    }
-
-    // Optionally map() the buffer if possible
-    if (ptrOut)
-    {
-        // We don't need to synchronize with GPU access, since allocation should return a
-        // non-overlapped region each time.
-        *ptrOut = mBuffer->mapNoSync(contextMtl, mNextAllocationOffset).data();
-    }
-
-    if (offsetOut)
-    {
-        *offsetOut = mNextAllocationOffset;
+        *outBuffer = BufferSlice(mBuffer).subslice(mNextAllocationOffset, sizeInBytes);
     }
     mNextAllocationOffset += sizeToAllocate;
     return angle::Result::Continue;
@@ -279,6 +334,7 @@ void BufferPool::releaseInFlightBuffers(ContextMtl *contextMtl)
 #endif
         )
         {
+            UpdateBufferPoolMetrics(-static_cast<int64_t>(toRelease->size()), 0, 0, -1);
             toRelease = nullptr;
             mBuffersAllocated--;
         }
@@ -298,35 +354,90 @@ void BufferPool::releaseInFlightBuffers(ContextMtl *contextMtl)
         else if (toRelease->isBeingUsedByGPU(contextMtl))
         {
             mBufferFreeList.push_back(toRelease);
+            UpdateBufferPoolMetrics(0, toRelease->size(), 0, 0);
         }
         else
         {
             mBufferFreeList.push_front(toRelease);
+            UpdateBufferPoolMetrics(0, toRelease->size(), 0, 0);
         }
     }
 
     mInFlightBuffers.clear();
 }
 
-void BufferPool::destroyBufferList(ContextMtl *contextMtl, std::deque<BufferRef> *buffers)
+void BufferPool::trim(ContextMtl *contextMtl)
+{
+    ASSERT(contextMtl->getDisplay()->getFeatures().purgeableBufferPool.enabled);
+    if (mBuffer && !mBuffer->isBeingUsedByGPU(contextMtl))
+    {
+        (void)finalizePendingBuffer(contextMtl);
+    }
+    releaseInFlightBuffers(contextMtl);
+
+    size_t freeCount = 0;
+    while (freeCount < mBufferFreeList.size() &&
+           !mBufferFreeList[freeCount]->isBeingUsedByGPU(contextMtl))
+    {
+        freeCount++;
+    }
+
+    // Move free NonVolatile buffers to mVolatileBufferFreeList in oldest-to-newest order so the
+    // most-recently used buffer is at back() and reclaimed first by popFreeBuffer().
+    for (size_t i = freeCount; i > 0; --i)
+    {
+        BufferRef buffer = std::move(mBufferFreeList[i - 1]);
+        [buffer->get() setPurgeableState:MTLPurgeableStateVolatile];
+        UpdateBufferPoolMetrics(0, 0, static_cast<int64_t>(buffer->size()), 0);
+        mVolatileBufferFreeList.push_back(std::move(buffer));
+    }
+    mBufferFreeList.erase(mBufferFreeList.begin(), mBufferFreeList.begin() + freeCount);
+}
+
+void BufferPool::clearFreeLists()
+{
+    destroyBufferList(&mBufferFreeList, BufferListType::NonVolatileFree);
+    destroyBufferList(&mVolatileBufferFreeList, BufferListType::VolatileFree);
+}
+
+void BufferPool::destroyBufferList(std::deque<BufferRef> *buffers, BufferListType listType)
 {
     ASSERT(mBuffersAllocated >= buffers->size());
     mBuffersAllocated -= buffers->size();
+    const bool isFreeList = listType != BufferListType::InFlight;
+    const bool isVolatile = listType == BufferListType::VolatileFree;
+    for (const BufferRef &buffer : *buffers)
+    {
+        if (buffer)
+        {
+            int64_t size = static_cast<int64_t>(buffer->size());
+            UpdateBufferPoolMetrics(-size, isFreeList ? -size : 0, isVolatile ? -size : 0, -1);
+        }
+    }
     buffers->clear();
 }
 
 void BufferPool::destroy(ContextMtl *contextMtl)
 {
-    destroyBufferList(contextMtl, &mInFlightBuffers);
-    destroyBufferList(contextMtl, &mBufferFreeList);
-
-    reset();
+    destroyBufferList(&mInFlightBuffers, BufferListType::InFlight);
+    clearFreeLists();
 
     if (mBuffer)
     {
+        ASSERT(mBuffersAllocated == 1);
+        mBuffersAllocated--;
+        UpdateBufferPoolMetrics(-static_cast<int64_t>(mBuffer->size()), 0, 0, -1);
         mBuffer->unmap(contextMtl);
 
         mBuffer = nullptr;
+    }
+    ASSERT(mBuffersAllocated == 0);
+
+    reset();
+    if (mContext)
+    {
+        mContext->unregisterBufferPool(this);
+        mContext = nullptr;
     }
 }
 

@@ -7,11 +7,11 @@
 //   This test prints out the extension strings, configs and their attributes
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include <gtest/gtest.h>
+#include "common/unsafe_buffers.h"
+
+#include <array>
+#include <string_view>
 
 #include "common/string_utils.h"
 #include "test_utils/ANGLETest.h"
@@ -76,6 +76,24 @@ const char *GetGLString(EGLint name)
     return value;
 }
 
+// Print the Vulkan extensions returned by an EGL_ANGLE_device_vulkan device attribute query.
+void PrintVulkanExtensions(EGLDeviceEXT device, EGLint attribute)
+{
+    EGLAttrib result = 0;
+    ASSERT_EGL_TRUE(eglQueryDeviceAttribEXT(device, attribute, &result));
+    const char *const *extensions = reinterpret_cast<const char *const *>(result);
+    ASSERT_NE(extensions, nullptr);
+
+    while (*extensions != nullptr)
+    {
+        std::cout << *extensions << std::endl;
+        // SAFETY: eglQueryDeviceAttribEXT returns the list through an EGLAttrib, so the API
+        // can't pass a size. EGL_ANGLE_device_vulkan guarantees `extensions` is a null-terminated
+        // array of strings, and the loop stops at the null entry.
+        ANGLE_UNSAFE_BUFFERS(++extensions);
+    }
+}
+
 }  // namespace
 
 // Print the EGL strings and extensions
@@ -87,13 +105,14 @@ TEST_P(EGLPrintEGLinfoTest, PrintEGLInfo)
     std::cout << "    Client APIs: " << GetEGLString(mDisplay, EGL_CLIENT_APIS) << std::endl;
 
     std::cout << "    EGL Client Extensions:" << std::endl;
-    for (auto extension : ParseExtensions(GetEGLString(EGL_NO_DISPLAY, EGL_EXTENSIONS)))
+    for (const std::string &extension :
+         ParseExtensions(GetEGLString(EGL_NO_DISPLAY, EGL_EXTENSIONS)))
     {
         std::cout << "        " << extension << std::endl;
     }
 
     std::cout << "    EGL Display Extensions:" << std::endl;
-    for (auto extension : ParseExtensions(GetEGLString(mDisplay, EGL_EXTENSIONS)))
+    for (const std::string &extension : ParseExtensions(GetEGLString(mDisplay, EGL_EXTENSIONS)))
     {
         std::cout << "        " << extension << std::endl;
     }
@@ -151,7 +170,7 @@ TEST_P(EGLPrintEGLinfoTest, PrintGLInfo)
 
         FILE *fp = fopen(artifactPath.c_str(), "wb");
         ASSERT(fp);
-        fwrite(jsonData.data(), sizeof(uint8_t), jsonData.size(), fp);
+        ANGLE_UNSAFE_TODO(fwrite(jsonData.data(), sizeof(uint8_t), jsonData.size(), fp));
         fclose(fp);
     }
 #endif  // defined(ANGLE_HAS_RAPIDJSON)
@@ -167,12 +186,12 @@ TEST_P(EGLPrintEGLinfoTest, PrintGLInfo)
 
 #define QUERY_ARRAY_HELPER(enumValue, enumString, size, stream)               \
     {                                                                         \
-        GLint result[size];                                                   \
-        glGetIntegerv(enumValue, result);                                     \
+        std::array<GLint, size> result;                                       \
+        glGetIntegerv(enumValue, result.data());                              \
         ASSERT_GL_NO_ERROR();                                                 \
         std::stringstream results;                                            \
-        for (int i = 0; i < size; i++)                                        \
-            results << result[i] << " ";                                      \
+        for (GLint value : result)                                            \
+            results << value << " ";                                          \
         stream << enumString + std::string(",") + results.str() << std::endl; \
     }
 
@@ -554,7 +573,7 @@ TEST_P(EGLPrintFeaturesVulkanExtensionsInfoTest, LogEnabledFeatures)
     {
         const char *name   = eglQueryStringiANGLE(mDisplay, EGL_FEATURE_NAME_ANGLE, i);
         const char *status = eglQueryStringiANGLE(mDisplay, EGL_FEATURE_STATUS_ANGLE, i);
-        if (std::strcmp(status, kEnabled) == 0)
+        if (std::string_view(status) == kEnabled)
         {
             std::cout << name << std::endl;
         }
@@ -567,42 +586,19 @@ TEST_P(EGLPrintFeaturesVulkanExtensionsInfoTest, LogEnabledVulkanExtensions)
     // This test is only for the Vulkan backend
     ANGLE_SKIP_TEST_IF(!IsVulkan());
 
-    EGLDeviceEXT eglDevice        = 0;
-    EGLAttrib result              = 0;
-    size_t nextExtension          = 0;
-    const char *const *extensions = nullptr;
+    EGLDeviceEXT eglDevice = 0;
 
     // Query EGL device
     EXPECT_EGL_TRUE(eglQueryDisplayAttribEXT(mDisplay, EGL_DEVICE_EXT, (EGLAttrib *)&eglDevice));
     EXPECT_NE(EGL_NO_DEVICE_EXT, eglDevice);
 
     // Query enabled Vulkan Instance extensions
-    EXPECT_EGL_TRUE(
-        eglQueryDeviceAttribEXT(eglDevice, EGL_VULKAN_INSTANCE_EXTENSIONS_ANGLE, &result));
-    extensions    = reinterpret_cast<const char *const *>(result);
-    nextExtension = 0;
-    EXPECT_NE(extensions, nullptr);
-
     std::cout << "Enabled Vulkan Instance extensions:" << std::endl;
-    while (extensions[nextExtension])
-    {
-        std::cout << extensions[nextExtension] << std::endl;
-        nextExtension++;
-    }
+    PrintVulkanExtensions(eglDevice, EGL_VULKAN_INSTANCE_EXTENSIONS_ANGLE);
 
     // Query enabled Vulkan Device extensions
-    EXPECT_EGL_TRUE(
-        eglQueryDeviceAttribEXT(eglDevice, EGL_VULKAN_DEVICE_EXTENSIONS_ANGLE, &result));
-    extensions    = reinterpret_cast<const char *const *>(result);
-    nextExtension = 0;
-    EXPECT_NE(extensions, nullptr);
-
     std::cout << "Enabled Vulkan Device extensions:" << std::endl;
-    while (extensions[nextExtension])
-    {
-        std::cout << extensions[nextExtension] << std::endl;
-        nextExtension++;
-    }
+    PrintVulkanExtensions(eglDevice, EGL_VULKAN_DEVICE_EXTENSIONS_ANGLE);
 }
 
 // This test suite is not instantiated on some OSes.

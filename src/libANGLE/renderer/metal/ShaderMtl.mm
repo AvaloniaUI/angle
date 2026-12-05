@@ -70,13 +70,10 @@ std::shared_ptr<ShaderTranslateTask> ShaderMtl::compile(const gl::Context *conte
 
     options->forceDeferNonConstGlobalInitializers = true;
 
-    if (context->isWebGL() && mState.getShaderType() != gl::ShaderType::Compute)
+    if (context->isHardenedContext() && mState.getShaderType() != gl::ShaderType::Compute)
     {
         options->initOutputVariables = true;
     }
-
-    options->metal.generateShareableShaders =
-        displayMtl->getFeatures().generateShareableShaders.enabled;
 
     options->clampPointSize = true;
 #if TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST
@@ -96,6 +93,16 @@ std::shared_ptr<ShaderTranslateTask> ShaderMtl::compile(const gl::Context *conte
     options->metal.defaultUniformsBindingIndex   = mtl::kDefaultUniformsBindingIndex;
     options->metal.UBOArgumentBufferBindingIndex = mtl::kUBOArgumentBufferBindingIndex;
 
+    options->metal.emulateSamplerCompareGradient =
+        displayMtl->getFeatures().emulateSamplerCompareGradient.enabled;
+    options->metal.writeHelperSampleMask = displayMtl->getFeatures().writeHelperSampleMask.enabled;
+    options->metal.useBarycentricCoordinatesForHelperInvocations =
+        displayMtl->getFeatures().useBarycentricCoordinatesForHelperInvocations.enabled;
+    options->metal.obscureIndirectIndices =
+        displayMtl->getFeatures().obscureIndirectIndices.enabled;
+    options->metal.obscureIndirectIndicesWithExtractBits =
+        displayMtl->getFeatures().obscureIndirectIndicesWithExtractBits.enabled;
+
     // GL_ANGLE_shader_pixel_local_storage.
     if (displayMtl->getNativeExtensions().shaderPixelLocalStorageANGLE)
     {
@@ -106,15 +113,6 @@ std::shared_ptr<ShaderTranslateTask> ShaderMtl::compile(const gl::Context *conte
         displayMtl->getFeatures().preTransformTextureCubeGradDerivatives.enabled;
 
     options->rescopeGlobalVariables = displayMtl->getFeatures().rescopeGlobalVariables.enabled;
-
-    if (displayMtl->getFeatures().injectAsmStatementIntoLoopBodies.enabled)
-    {
-        options->metal.injectAsmStatementIntoLoopBodies = true;
-    }
-    if (displayMtl->getFeatures().ensureLoopForwardProgress.enabled)
-    {
-        options->ensureLoopForwardProgress = true;
-    }
 
     return std::shared_ptr<ShaderTranslateTask>(new ShaderTranslateTaskMtl(mCompiledState));
 }

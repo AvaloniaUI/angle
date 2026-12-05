@@ -12,11 +12,14 @@
 #include "compiler/translator/glsl/ExtensionGLSL.h"
 #include "compiler/translator/glsl/OutputGLSL.h"
 #include "compiler/translator/glsl/VersionGLSL.h"
+#include "compiler/translator/tree_ops/AddDefaultReturnStatements.h"
 #include "compiler/translator/tree_ops/MonomorphizeUnsupportedFunctions.h"
 #include "compiler/translator/tree_ops/PreTransformTextureCubeGradDerivatives.h"
 #include "compiler/translator/tree_ops/RemoveDynamicIndexing.h"
 #include "compiler/translator/tree_ops/RemoveInvariantDeclaration.h"
 #include "compiler/translator/tree_ops/RewriteTexelFetchOffset.h"
+#include "compiler/translator/tree_ops/glsl/EmitWhileAsForWithLatch.h"
+#include "compiler/translator/tree_ops/glsl/WrapStructConstructors.h"
 #include "compiler/translator/tree_ops/glsl/apple/RewriteRowMajorMatrices.h"
 
 namespace sh
@@ -97,6 +100,19 @@ bool TranslatorGLSL::translate(TIntermBlock *root,
 
     if (!compileOptions.useIR)
     {
+        if (!sh::AddDefaultReturnStatements(this, root))
+        {
+            return false;
+        }
+
+        if (compileOptions.avoidComplexExpressionsInStructConstructor)
+        {
+            if (!WrapStructConstructors(this, root, &getSymbolTable()))
+            {
+                return false;
+            }
+        }
+
         // anglebug.com/42265954: The ESSL spec has a bug with images as function arguments. The
         // recommended workaround is to inline functions that accept image arguments.
         if (getShaderVersion() >= 310 &&
@@ -106,13 +122,13 @@ bool TranslatorGLSL::translate(TIntermBlock *root,
         {
             return false;
         }
-    }
 
-    if (compileOptions.rewriteTexelFetchOffsetToTexelFetch)
-    {
-        if (!sh::RewriteTexelFetchOffset(this, root, getSymbolTable(), getShaderVersion()))
+        if (compileOptions.rewriteTexelFetchOffsetToTexelFetch)
         {
-            return false;
+            if (!sh::RewriteTexelFetchOffset(this, root, getSymbolTable(), getShaderVersion()))
+            {
+                return false;
+            }
         }
     }
 
@@ -127,6 +143,14 @@ bool TranslatorGLSL::translate(TIntermBlock *root,
     if (compileOptions.removeDynamicIndexingOfSwizzledVector)
     {
         if (!sh::RemoveDynamicIndexingOfSwizzledVector(this, root, &getSymbolTable(), nullptr))
+        {
+            return false;
+        }
+    }
+
+    if (compileOptions.emitWhileAsForWithLatch)
+    {
+        if (!EmitWhileAsForWithLatch(this, root))
         {
             return false;
         }
@@ -241,6 +265,7 @@ bool TranslatorGLSL::translate(TIntermBlock *root,
     TOutputGLSL outputGLSL(this, sink, compileOptions);
 
     root->traverse(&outputGLSL);
+    outputGLSL.finalize();
 
     return true;
 }

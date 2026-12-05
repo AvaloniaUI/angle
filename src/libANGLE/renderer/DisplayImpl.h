@@ -11,6 +11,7 @@
 
 #include "common/Optional.h"
 #include "common/angleutils.h"
+#include "common/span.h"
 #include "libANGLE/Caps.h"
 #include "libANGLE/Config.h"
 #include "libANGLE/Error.h"
@@ -33,6 +34,7 @@ namespace egl
 class AttributeMap;
 class BlobCache;
 class Display;
+class ThreadSafeDisplay;
 struct DisplayState;
 struct Config;
 class Surface;
@@ -47,11 +49,70 @@ class Context;
 
 namespace rx
 {
+class EGLSyncImpl;
 class SurfaceImpl;
 class ImageImpl;
 struct ConfigDesc;
 class DeviceImpl;
 class StreamProducerImpl;
+
+// The subset of the display implementation that is reachable from egl::ThreadSafeDisplay, i.e.
+// from EGL entry points that hold only a display reference and not the display lock.
+class ThreadSafeDisplayImpl : angle::NonCopyable
+{
+  public:
+    ThreadSafeDisplayImpl()          = default;
+    virtual ~ThreadSafeDisplayImpl() = default;
+
+    virtual bool testDeviceLost()                                               = 0;
+    virtual egl::Error restoreLostDevice(const egl::ThreadSafeDisplay *display) = 0;
+
+    virtual egl::Error makeCurrent(egl::Surface *drawSurface,
+                                   egl::Surface *readSurface,
+                                   gl::Context *context) = 0;
+
+    virtual egl::Error beforeDestroyContext(const gl::Context *context) { return egl::NoError(); }
+    virtual egl::Error afterDestroyContext() { return egl::NoError(); }
+
+    virtual EGLSyncImpl *createSync();
+
+    virtual StreamProducerImpl *createStreamProducerD3DTexture(
+        egl::Stream::ConsumerType consumerType,
+        const egl::AttributeMap &attribs);
+
+    virtual egl::Error validateImageClientBuffer(const gl::Context *context,
+                                                 EGLenum target,
+                                                 EGLClientBuffer clientBuffer,
+                                                 const egl::AttributeMap &attribs) const;
+
+    virtual egl::Error querySupportedCompressionRates(const egl::Config *configuration,
+                                                      const egl::AttributeMap &attributes,
+                                                      EGLint *rates,
+                                                      EGLint rate_size,
+                                                      EGLint *num_rates) const;
+
+    virtual bool supportsDmaBufFormat(EGLint format);
+    virtual egl::Error queryDmaBufFormats(angle::Span<EGLint> formats, EGLint *num_formats);
+    virtual egl::Error queryDmaBufModifiers(EGLint format,
+                                            EGLint max_modifiers,
+                                            EGLuint64KHR *modifiers,
+                                            EGLBoolean *external_only,
+                                            EGLint *num_modifiers);
+};
+
+inline EGLSyncImpl *ThreadSafeDisplayImpl::createSync()
+{
+    UNREACHABLE();
+    return nullptr;
+}
+
+inline StreamProducerImpl *ThreadSafeDisplayImpl::createStreamProducerD3DTexture(
+    egl::Stream::ConsumerType consumerType,
+    const egl::AttributeMap &attribs)
+{
+    UNIMPLEMENTED();
+    return nullptr;
+}
 
 class DisplayImpl : public EGLImplFactory, public angle::Subject
 {
@@ -61,28 +122,15 @@ class DisplayImpl : public EGLImplFactory, public angle::Subject
 
     virtual egl::Error initialize(egl::Display *display) = 0;
     virtual void terminate()                             = 0;
-    virtual egl::Error prepareForCall();
     virtual egl::Error releaseThread();
 
-    virtual egl::Error makeCurrent(egl::Display *display,
-                                   egl::Surface *drawSurface,
-                                   egl::Surface *readSurface,
-                                   gl::Context *context) = 0;
-
     virtual egl::ConfigSet generateConfigs() = 0;
-
-    virtual bool testDeviceLost()                                     = 0;
-    virtual egl::Error restoreLostDevice(const egl::Display *display) = 0;
 
     virtual bool isValidNativeWindow(EGLNativeWindowType window) const = 0;
     virtual egl::Error validateClientBuffer(const egl::Config *configuration,
                                             EGLenum buftype,
                                             EGLClientBuffer clientBuffer,
                                             const egl::AttributeMap &attribs) const;
-    virtual egl::Error validateImageClientBuffer(const gl::Context *context,
-                                                 EGLenum target,
-                                                 EGLClientBuffer clientBuffer,
-                                                 const egl::AttributeMap &attribs) const;
     virtual egl::Error validatePixmap(const egl::Config *config,
                                       EGLNativePixmapType pixmap,
                                       const egl::AttributeMap &attributes) const;
@@ -122,19 +170,7 @@ class DisplayImpl : public EGLImplFactory, public angle::Subject
 
     virtual angle::NativeWindowSystem getWindowSystem() const;
 
-    virtual bool supportsDmaBufFormat(EGLint format);
-    virtual egl::Error queryDmaBufFormats(EGLint max_formats, EGLint *formats, EGLint *num_formats);
-    virtual egl::Error queryDmaBufModifiers(EGLint format,
-                                            EGLint max_modifiers,
-                                            EGLuint64KHR *modifiers,
-                                            EGLBoolean *external_only,
-                                            EGLint *num_modifiers);
-
-    virtual egl::Error querySupportedCompressionRates(const egl::Config *configuration,
-                                                      const egl::AttributeMap &attributes,
-                                                      EGLint *rates,
-                                                      EGLint rate_size,
-                                                      EGLint *num_rates) const;
+    virtual ThreadSafeDisplayImpl *getThreadSafeDisplayImpl() = 0;
 
   protected:
     const egl::DisplayState &mState;

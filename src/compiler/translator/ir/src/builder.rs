@@ -62,6 +62,44 @@ impl IntermediateBlock {
     }
 }
 
+// Information needed to constant-fold switch statements
+#[cfg_attr(debug_assertions, derive(Debug))]
+struct ConstantSwitchInfo {
+    // Whether the current target of `break` is a `switch` (possibly nested under another switch)
+    // with a constant expression.  In particular, this switch would have to specially handle
+    // `continue` (see comments below).
+    is_constant_switch: bool,
+    // If the current constant-switch has had a `continue` branch, a variable is declared before
+    // the switch and set to true at the point of `continue`, and the branch is changed to
+    // `break`.  An `if (flag) continue;` statement is added after the (replaced) switch.
+    continue_variable: Option<(VariableId, TypedId)>,
+}
+
+impl ConstantSwitchInfo {
+    fn new() -> ConstantSwitchInfo {
+        ConstantSwitchInfo { is_constant_switch: false, continue_variable: None }
+    }
+
+    fn get_continue_variable(&mut self, ir_meta: &mut IRMeta) -> TypedId {
+        if let Some(continue_variable) = self.continue_variable {
+            continue_variable.1
+        } else {
+            let variable = ir_meta.declare_variable(
+                Name::new_temp(b"continue_flag"),
+                TYPE_ID_BOOL,
+                Precision::NotApplicable,
+                false,
+                Decorations::new_none(),
+                None,
+                Some(CONSTANT_ID_FALSE),
+                VariableScope::Local,
+            );
+            self.continue_variable = Some(variable);
+            variable.1
+        }
+    }
+}
+
 // Helper to construct the CFG of a function.
 #[cfg_attr(debug_assertions, derive(Debug))]
 struct CFGBuilder {
@@ -75,16 +113,24 @@ struct CFGBuilder {
     // The blocks of the CFG that is being built.  Once a function is complete, this stack
     // should be empty.
     interm_blocks: Vec<IntermediateBlock>,
+    // A stack of nested switch / loop info used for folding switch statements with a constant
+    // selector.
+    constant_switch_stack: Vec<ConstantSwitchInfo>,
 }
 
 impl CFGBuilder {
     fn new() -> CFGBuilder {
-        CFGBuilder { current_block: IntermediateBlock::new(), interm_blocks: Vec::new() }
+        CFGBuilder {
+            current_block: IntermediateBlock::new(),
+            interm_blocks: Vec::new(),
+            constant_switch_stack: Vec::new(),
+        }
     }
 
     fn clear(&mut self) {
         let _ = std::mem::replace(&mut self.current_block, IntermediateBlock::new());
         self.interm_blocks.clear();
+        self.constant_switch_stack.clear();
     }
 
     fn is_empty(&self) -> bool {
@@ -174,15 +220,13 @@ impl CFGBuilder {
             let mut non_merge_blocks =
                 self.interm_blocks.iter().rev().filter(|&block| !block.is_merge_block);
             // If this is the first block of the first `case`, the parent would be the `switch`.
-            let parent_is_switch = matches!(
-                non_merge_blocks.next().unwrap().block.get_terminating_op(),
-                OpCode::Switch(..)
-            );
+            let parent_is_switch = non_merge_blocks.next().is_some_and(|block| {
+                matches!(block.block.get_terminating_op(), OpCode::Switch(..))
+            });
             // Otherwise the grandparent is the `switch`.
-            let grandparent = non_merge_blocks.next();
-            let grandparent_is_switch = grandparent
-                .map(|block| matches!(block.block.get_terminating_op(), OpCode::Switch(..)))
-                .unwrap_or(false);
+            let grandparent_is_switch = non_merge_blocks.next().is_some_and(|block| {
+                matches!(block.block.get_terminating_op(), OpCode::Switch(..))
+            });
             if parent_is_switch || grandparent_is_switch {
                 self.current_block.block.add_variable_declaration(variable_id);
             }
@@ -192,14 +236,18 @@ impl CFGBuilder {
     // Add an instruction to the current block.  This may be a break, continue, return or discard,
     // in which case the block terminates early.  If another instruction is added after the block
     // is terminated, it is dropped as dead-code.
-    fn add_void_instruction(&mut self, op: OpCode) {
+    fn add_void_instruction(&mut self, ir_meta: &mut IRMeta, op: OpCode) {
         if !self.current_block.new_instructions_are_dead_code {
             if matches!(op, OpCode::Discard | OpCode::Return(_) | OpCode::Break | OpCode::Continue)
             {
                 self.current_block.new_instructions_are_dead_code = true;
             }
 
-            self.current_block.block.add_void_instruction(op);
+            // If `continue` is observed under a switch with a constant selector, it's replaced with
+            // a `break` after setting a flag (to `continue` after the `switch`).
+            if !matches!(op, OpCode::Continue) || !self.constant_switch_nested_continue(ir_meta) {
+                self.current_block.block.add_void_instruction(op);
+            }
         }
     }
     fn add_typed_instruction(&mut self, id: RegisterId) {
@@ -379,6 +427,8 @@ impl CFGBuilder {
             self.current_block.block.terminate(OpCode::Loop);
         }
         self.push_block();
+
+        self.constant_switch_stack.push(ConstantSwitchInfo::new());
     }
 
     fn end_loop_condition_common(&mut self, condition: TypedId) {
@@ -394,9 +444,14 @@ impl CFGBuilder {
             //     while (bool var = ...) { use(var); }
             //
             // To support this, pull the variable declaration to the parent scope so it's not
-            // declared only in the condition block.
+            // declared only in the condition block.  If the initializer contains short-circuiting
+            // or ternary operations, `var` is declared in a merge block of `condition_block`.
             let loop_block = &mut self.interm_blocks.last_mut().unwrap().block;
-            loop_block.variables.append(&mut std::mem::take(&mut condition_block.variables));
+            let mut condition_block_iter = Some(&mut condition_block);
+            while let Some(block) = condition_block_iter {
+                loop_block.variables.append(&mut std::mem::take(&mut block.variables));
+                condition_block_iter = block.merge_block.as_deref_mut();
+            }
             loop_block.set_loop_condition_block(condition_block);
         }
     }
@@ -426,6 +481,8 @@ impl CFGBuilder {
             self.current_block.block.terminate(OpCode::Continue);
         }
 
+        self.constant_switch_stack.pop();
+
         // Retrieve and set the body block of the loop.  The header of the loop is already at the
         // top of the stack.  Prepare a merge block to continue what comes after the loop.
         //
@@ -454,16 +511,21 @@ impl CFGBuilder {
 
         match loop_condition {
             Some(condition) if condition == CONSTANT_ID_FALSE => {
-                // Remove the loop instruction from the block and revive it as the current block.
+                // Remove the loop instruction and any unreachable continue block, but keep the
+                // condition block's instructions as the condition is still evaluated once before
+                // exiting the loop.
                 loop_block.block.unterminate();
+                debug_assert!(
+                    loop_block.block.block1.is_none(),
+                    "Internal error: Unexpected loop body block"
+                );
+                loop_block.block.block2.take();
+
+                let mut condition_block = *loop_block.block.loop_condition.take().unwrap();
+                condition_block.get_merge_chain_last_block_mut().unterminate();
+                loop_block.block.append_block(condition_block);
+
                 self.restore_block_as_current(loop_block);
-
-                // Remove the condition block.
-                self.current_block.block.loop_condition.take();
-
-                // Remove the continue block that might have been added, if any.
-                debug_assert!(self.current_block.block.block1.is_none());
-                self.current_block.block.block2.take();
             }
             _ => {
                 // Not a constant false, push the loop block back and make the current block a
@@ -482,6 +544,8 @@ impl CFGBuilder {
             self.current_block.block.terminate(OpCode::DoLoop);
         }
         self.push_block();
+
+        self.constant_switch_stack.push(ConstantSwitchInfo::new());
     }
 
     fn begin_do_loop_condition(&mut self) {
@@ -504,6 +568,8 @@ impl CFGBuilder {
     fn end_do_loop(&mut self, condition: TypedId) {
         self.end_loop_condition_common(condition);
 
+        self.constant_switch_stack.pop();
+
         // Prepare a merge block to continue what comes after the do-loop.  If the entire do-loop
         // was dead-code eliminated however, restore the previous (already terminated) block.
         if self.are_new_instructions_dead_code_in_parent_block() {
@@ -522,6 +588,15 @@ impl CFGBuilder {
             self.current_block.block.terminate(OpCode::Switch(value, Vec::new()));
         }
         self.push_block();
+
+        let mut switch_info = ConstantSwitchInfo::new();
+        switch_info.is_constant_switch = value.id.is_constant()
+            || self
+                .constant_switch_stack
+                .last()
+                .map(|info| info.is_constant_switch)
+                .unwrap_or(false);
+        self.constant_switch_stack.push(switch_info);
     }
 
     fn is_empty_switch_block(block: &Block) -> bool {
@@ -624,9 +699,11 @@ impl CFGBuilder {
         (true, None)
     }
 
-    fn end_switch(&mut self) {
+    fn end_switch(&mut self, ir_meta: &mut IRMeta) {
         // Terminate the last case, if not already.
         self.end_previous_case();
+
+        let constant_switch_info = self.constant_switch_stack.pop().unwrap();
 
         // The case blocks have already been processed.  The header of the switch is already at the
         // top of the stack.  Prepare a merge block to continue what comes after the switch.
@@ -658,9 +735,12 @@ impl CFGBuilder {
         // - The switch has a constant expression, but none of the cases match it: In this case, the
         //   switch can be removed as well.
         // - The switch has a constant expression with a matching case: In this case, the
-        //   non-matching cases (that also cannot be fallen-through) can be removed.  Note that
-        //   sometimes the entire switch can be replaced with the matching blocks, but it can get
-        //   tricky with break and continue in it.
+        //   non-matching cases (that also cannot be fallen-through) can be removed.  The blocks in
+        //   the matching cases are placed under an infinite loop, which is broken out of with the
+        //   `break` instructions. Note that `continue` instructions are already turned into `break`
+        //   instructions, in which case a "continue variable" is declared and needs to be added to
+        //   the parent block. After the block, an `if (continue_variable) continue` statement
+        //   should be added.
 
         let (has_matching_case, matching_block_index) =
             Self::switch_has_matching_case(&mut switch_block.block);
@@ -672,50 +752,145 @@ impl CFGBuilder {
         } else {
             // If the switch expression is constant, remove the case blocks that cannot be executed
             if let Some(matching_block_index) = matching_block_index {
-                let case_blocks = std::mem::take(&mut switch_block.block.case_blocks);
+                self.constant_switch_prune(switch_block, matching_block_index)
+            } else {
+                // The switch block has to remain (whether constant and folded or not), push it back
+                // and make the current block a merge block.
+                self.interm_blocks.push(switch_block);
+            }
+            self.constant_switch_declare_continue_variable(ir_meta, constant_switch_info);
+            self.current_block.is_merge_block = true;
+        }
+    }
 
-                // Starting from the matching block, take blocks while their terminator is
-                // `Passthrough` and then the final block with a different terminator.  Note that
-                // take_while stops _after_ the first element that doesn't match the predicate,
-                // i.e. that element is lost.  Because of that, the first element after
-                // `Passthrough` is also matched.
-                let mut iter = case_blocks.into_iter().skip(matching_block_index);
-                let mut matching_case_block = iter.next().unwrap();
-                let mut fallthrough_chain_last_block =
-                    matching_case_block.get_merge_chain_last_block_mut();
+    // Handle `continue` nested under a switch with a constant selector.  If `false` is returned,
+    // the instruction was not handled.
+    fn constant_switch_nested_continue(&mut self, ir_meta: &mut IRMeta) -> bool {
+        if let Some(info) = self.constant_switch_stack.last_mut()
+            && info.is_constant_switch
+        {
+            let continue_variable = info.get_continue_variable(ir_meta);
+            self.current_block
+                .block
+                .add_void_instruction(OpCode::Store(continue_variable, TYPED_CONSTANT_ID_TRUE));
+            self.current_block.block.add_void_instruction(OpCode::Break);
+            return true;
+        }
+        return false;
+    }
 
-                for fallthrough_block in iter {
-                    // If the previous block was fallthrough, chain this block to it. Otherwise
-                    // this block and all after it are unreachable.
-                    if !matches!(
-                        fallthrough_chain_last_block.get_terminating_op(),
-                        &OpCode::Passthrough
-                    ) {
-                        break;
-                    }
+    fn constant_switch_extract_matching_blocks(
+        switch_block: &mut IntermediateBlock,
+        matching_block_index: usize,
+    ) -> Block {
+        let case_blocks = std::mem::take(&mut switch_block.block.case_blocks);
 
-                    fallthrough_chain_last_block.unterminate();
-                    fallthrough_chain_last_block.terminate(OpCode::NextBlock);
-                    fallthrough_chain_last_block.set_merge_block(fallthrough_block);
-                    fallthrough_chain_last_block =
-                        fallthrough_chain_last_block.get_merge_chain_last_block_mut();
-                }
+        // Starting from the matching block, take blocks while their terminator is
+        // `Passthrough` and then the final block with a different terminator.  Note that
+        // take_while stops _after_ the first element that doesn't match the predicate,
+        // i.e. that element is lost.  Because of that, the first element after
+        // `Passthrough` is also matched.
+        let mut iter = case_blocks.into_iter().skip(matching_block_index);
+        let mut matching_case_block = iter.next().unwrap();
+        let mut fallthrough_chain_last_block = matching_case_block.get_merge_chain_last_block_mut();
 
-                let (switch_expression, switch_cases) =
-                    switch_block.block.get_terminating_op().get_switch_expression_and_cases();
-                let matching_case = switch_cases[matching_block_index];
-                // Replace the switch with one that has only one target, that is the matching case.
-                switch_block.block.unterminate();
-                switch_block
-                    .block
-                    .terminate(OpCode::Switch(switch_expression, vec![matching_case]));
-                switch_block.block.case_blocks = vec![matching_case_block];
+        for fallthrough_block in iter {
+            // If the previous block was fallthrough, chain this block to it. Otherwise
+            // this block and all after it are unreachable.
+            if !matches!(fallthrough_chain_last_block.get_terminating_op(), &OpCode::Passthrough) {
+                break;
             }
 
-            // The switch has to remain (whether constant or not), push it back and make the
-            // current block a merge block.
-            self.interm_blocks.push(switch_block);
-            self.current_block.is_merge_block = true;
+            fallthrough_chain_last_block.unterminate();
+            fallthrough_chain_last_block.terminate(OpCode::NextBlock);
+            fallthrough_chain_last_block.set_merge_block(fallthrough_block);
+            fallthrough_chain_last_block =
+                fallthrough_chain_last_block.get_merge_chain_last_block_mut();
+        }
+
+        matching_case_block
+    }
+
+    fn constant_switch_prune(
+        &mut self,
+        mut switch_block: IntermediateBlock,
+        matching_block_index: usize,
+    ) {
+        let matching_case_block =
+            Self::constant_switch_extract_matching_blocks(&mut switch_block, matching_block_index);
+
+        // Build the infinite loop with the matching_case_block as its body.
+        let mut condition_block = Block::new();
+        condition_block.terminate(OpCode::LoopIf(TYPED_CONSTANT_ID_TRUE));
+
+        let mut loop_block = Block::new();
+        loop_block.set_loop_condition_block(condition_block);
+        loop_block.set_loop_body_block(matching_case_block);
+        loop_block.terminate(OpCode::Loop);
+
+        // Instead of issuing a Switch, jump to the loop block directly.
+        switch_block.block.unterminate();
+        switch_block.block.terminate(OpCode::NextBlock);
+
+        self.interm_blocks.push(switch_block);
+
+        self.interm_blocks.push(IntermediateBlock {
+            block: loop_block,
+            is_merge_block: true,
+            new_instructions_are_dead_code: false,
+        });
+    }
+
+    fn constant_switch_declare_continue_variable(
+        &mut self,
+        ir_meta: &mut IRMeta,
+        constant_switch_info: ConstantSwitchInfo,
+    ) {
+        // If there's a continue variable, declare it in the loop block.  Also add
+        // `if (continue_variable) continue;` after the block.  Note that if nested under a switch
+        // with constant selector, this `continue` should be replaced with `break` too.
+        if let Some(continue_variable) = constant_switch_info.continue_variable {
+            self.interm_blocks.last_mut().unwrap().block.variables.push(continue_variable.0);
+
+            let mut if_body = Block::new();
+
+            if let Some(parent_info) = self.constant_switch_stack.last_mut()
+                && parent_info.is_constant_switch
+            {
+                // Generate:
+                //
+                //     Store parent_continue_variable true
+                //     Break
+                let parent_continue_variable = parent_info.get_continue_variable(ir_meta);
+                if_body.add_void_instruction(OpCode::Store(
+                    parent_continue_variable,
+                    TYPED_CONSTANT_ID_TRUE,
+                ));
+                if_body.terminate(OpCode::Break);
+            } else {
+                // Generate:
+                //
+                //     Continue
+                if_body.terminate(OpCode::Continue);
+            }
+
+            // Generate:
+            //
+            //     should_continue = Load continue_variable
+            //                       If should_continue
+            let mut if_block = Block::new();
+            let condition =
+                if_block.add_typed_instruction(instruction::load(ir_meta, continue_variable.1));
+
+            if_block.set_if_true_block(if_body);
+            if_block.terminate(OpCode::If(condition));
+
+            // Set the if block as the merge block of the loop so it runs after it.
+            self.interm_blocks.push(IntermediateBlock {
+                block: if_block,
+                is_merge_block: true,
+                new_instructions_are_dead_code: false,
+            });
         }
     }
 }
@@ -831,22 +1006,25 @@ impl Builder {
         let main_has_discard = self.main_discard_count > 0;
         if main_has_early_return || main_has_discard {
             let wrapped_main = Function::new(
-                "wrapped_main",
+                b"wrapped_main",
                 vec![],
                 TYPE_ID_VOID,
                 Precision::NotApplicable,
+                false,
                 Decorations::new_none(),
             );
-            let wrapped_main = self.ir.add_function(wrapped_main);
+            let wrapped_main = self.ir.meta.add_function(wrapped_main);
 
             // Move the body of `main` to `wrapped_main`.
-            self.ir.function_entries.swap(wrapped_main.id as usize, main_id.id as usize);
+            let main_body =
+                std::mem::take(&mut self.ir.function_entries[main_id.id as usize]).unwrap();
+            self.ir.set_function_entry(wrapped_main, main_body);
 
             // Set a new body for `main` that calls `wrapped_main`.
             let mut body = Block::new();
             body.add_void_instruction(OpCode::Call(wrapped_main, vec![]));
             body.terminate(OpCode::Return(None));
-            self.ir.function_entries[main_id.id as usize] = Some(body);
+            self.ir.set_function_entry(main_id, body);
         }
     }
 
@@ -935,6 +1113,7 @@ impl Builder {
         name: Name,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
         decorations: Decorations,
         built_in: Option<BuiltIn>,
         scope: VariableScope,
@@ -957,7 +1136,7 @@ impl Builder {
         let variable_id = self
             .ir
             .meta
-            .declare_variable(name, type_id, precision, decorations, built_in, None, scope)
+            .declare_variable(name, type_id, precision, precise, decorations, built_in, None, scope)
             .0;
 
         // Add the variable to the list of local variables in this scope, if not global.  Function
@@ -980,6 +1159,7 @@ impl Builder {
         built_in: BuiltIn,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
         decorations: Decorations,
     ) -> VariableId {
         // Note: the name of the built-in is not derived.  For text-based generators, the name can
@@ -988,9 +1168,10 @@ impl Builder {
         //
         // Built-ins are always globally declared.
         self.declare_variable(
-            Name::new_exact(""),
+            Name::new_exact(b""),
             type_id,
             precision,
+            precise,
             decorations,
             Some(built_in),
             VariableScope::Global,
@@ -1001,15 +1182,17 @@ impl Builder {
     // preserved in a predictable form for text-based generators.
     pub fn declare_interface_variable(
         &mut self,
-        name: &'static str,
+        name: &'static IrStr,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
         decorations: Decorations,
     ) -> VariableId {
         self.declare_variable(
             Name::new_interface(name),
             type_id,
             precision,
+            precise,
             decorations,
             None,
             VariableScope::Global,
@@ -1020,9 +1203,10 @@ impl Builder {
     // as possible, but without any guarantees.
     pub fn declare_temp_variable(
         &mut self,
-        name: &'static str,
+        name: &'static IrStr,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
         decorations: Decorations,
     ) -> VariableId {
         let scope = if self.current_function.is_none() {
@@ -1031,12 +1215,25 @@ impl Builder {
             VariableScope::Local
         };
 
-        self.declare_variable(Name::new_temp(name), type_id, precision, decorations, None, scope)
+        self.declare_variable(
+            Name::new_temp(name),
+            type_id,
+            precision,
+            precise,
+            decorations,
+            None,
+            scope,
+        )
     }
 
     // Declare a const temporary variable.  The name of this variable is ultimately unused.
-    pub fn declare_const_variable(&mut self, type_id: TypeId, precision: Precision) -> VariableId {
-        self.ir.meta.declare_const_variable(Name::new_temp(""), type_id, precision)
+    pub fn declare_const_variable(
+        &mut self,
+        type_id: TypeId,
+        precision: Precision,
+        precise: bool,
+    ) -> VariableId {
+        self.ir.meta.declare_const_variable(Name::new_temp(b""), type_id, precision, precise)
     }
 
     // Rescope a temporary variable to a `for` loop variable declared in its initializer
@@ -1056,7 +1253,10 @@ impl Builder {
         self.ir.meta.get_variable_mut(variable_id).decorations.add_invariant();
     }
     fn mark_variable_precise(&mut self, variable_id: VariableId) {
-        self.ir.meta.get_variable_mut(variable_id).decorations.add_precise();
+        self.ir.meta.get_variable_mut(variable_id).precise = true;
+    }
+    fn mark_texel_fetch_use(&mut self, variable_id: VariableId, fields: &[u32]) {
+        self.ir.meta.mark_texel_fetch_use(variable_id, fields);
     }
 
     // When a function prototype is encountered, the following functions are called:
@@ -1078,17 +1278,24 @@ impl Builder {
 
     pub fn new_function(
         &mut self,
-        name: &'static str,
+        name: &'static IrStr,
         params: Vec<FunctionParam>,
         return_type_id: TypeId,
         return_precision: Precision,
+        return_precise: bool,
         return_decorations: Decorations,
     ) -> FunctionId {
-        let function =
-            Function::new(name, params, return_type_id, return_precision, return_decorations);
-        let is_main = name == "main";
+        let function = Function::new(
+            name,
+            params,
+            return_type_id,
+            return_precision,
+            return_precise,
+            return_decorations,
+        );
+        let is_main = name == b"main";
 
-        let id = self.ir.add_function(function);
+        let id = self.ir.meta.add_function(function);
 
         // If this is the main() function, remember its id.
         if is_main {
@@ -1100,14 +1307,14 @@ impl Builder {
     pub fn update_function_param_names(
         &mut self,
         id: FunctionId,
-        param_names: &[&'static str],
+        param_names: &[&'static IrStr],
     ) -> Vec<VariableId> {
         let function = self.ir.meta.get_function_mut(id);
         let params = function.params.iter().map(|param| param.variable_id).collect::<Vec<_>>();
 
         debug_assert!(params.len() == param_names.len());
 
-        params.iter().zip(param_names.iter()).for_each(|(&param, name)| {
+        params.iter().zip(param_names.iter()).for_each(|(&param, &name)| {
             self.ir.meta.get_variable_mut(param).name = Name::new_temp(name)
         });
 
@@ -1125,9 +1332,10 @@ impl Builder {
     // isn't followed by a definition, there is no need to assign variable ids to them.
     pub fn declare_function_param(
         &mut self,
-        name: &'static str,
+        name: &'static IrStr,
         type_id: TypeId,
         precision: Precision,
+        precise: bool,
         decorations: Decorations,
         direction: FunctionParamDirection,
     ) -> VariableId {
@@ -1135,6 +1343,7 @@ impl Builder {
             Name::new_temp(name),
             type_id,
             precision,
+            precise,
             decorations,
             None,
             VariableScope::FunctionParam,
@@ -1179,11 +1388,17 @@ impl Builder {
     // Many instructions are generated either as part of a function or the initialization code for
     // global variables.  The following function should be used so that the generated code is
     // placed in the appropriate scope (function or global).
+    fn scope_and_ir_meta(&mut self) -> (&mut CFGBuilder, &mut IRMeta) {
+        (
+            match self.current_function {
+                Some(_) => &mut self.current_function_cfg,
+                None => &mut self.global_initializers_cfg,
+            },
+            &mut self.ir.meta,
+        )
+    }
     fn scope(&mut self) -> &mut CFGBuilder {
-        match self.current_function {
-            Some(_) => &mut self.current_function_cfg,
-            None => &mut self.global_initializers_cfg,
-        }
+        self.scope_and_ir_meta().0
     }
 
     // Used internally, loads an id from the top of the id stack.  If that is a pointer, its value
@@ -1230,7 +1445,8 @@ impl Builder {
         } else {
             self.ir.meta.on_variable_initialized(id);
             let id = TypedId::from_variable_id(&self.ir.meta, id);
-            self.scope().add_void_instruction(OpCode::Store(id, value));
+            let (scope, ir_meta) = self.scope_and_ir_meta();
+            scope.add_void_instruction(ir_meta, OpCode::Store(id, value));
         }
     }
 
@@ -1443,7 +1659,8 @@ impl Builder {
         self.scope().begin_default();
     }
     pub fn end_switch(&mut self) {
-        self.scope().end_switch();
+        let (scope, ir_meta) = self.scope_and_ir_meta();
+        scope.end_switch(ir_meta);
     }
 
     pub fn branch_discard(&mut self) {
@@ -1498,7 +1715,11 @@ impl Builder {
 
     // Called when constant scalar values are visited.
     fn push_constant(&mut self, id: ConstantId, type_id: TypeId) {
-        self.push_id(Id::new_constant(id), type_id, Precision::NotApplicable);
+        self.push_id(
+            Id::new_constant(id),
+            type_id,
+            util::unassigned_precision(&self.ir.meta, type_id),
+        );
     }
     pub fn push_constant_float(&mut self, value: f32) {
         let id = self.ir.meta.get_constant_float(value);
@@ -1559,7 +1780,10 @@ impl Builder {
             instruction::Result::Constant(id) => {
                 self.interm_ids.push(TypedId::from_typed_constant_id(id))
             }
-            instruction::Result::Void(op) => self.scope().add_void_instruction(op),
+            instruction::Result::Void(op) => {
+                let (scope, ir_meta) = self.scope_and_ir_meta();
+                scope.add_void_instruction(ir_meta, op)
+            }
             instruction::Result::Register(id) => {
                 self.scope().add_typed_instruction(id.id);
                 self.interm_ids.push(TypedId::from_register_id(id))
@@ -1688,6 +1912,7 @@ impl Builder {
                     self.interm_ids.push(TypedId::from_constant_id(
                         self.ir.meta.get_constant_uint(row),
                         TYPE_ID_UINT,
+                        Precision::Unassigned,
                     ));
                     self.index();
                     matrix_expanded_args.push(self.load());
@@ -1794,14 +2019,14 @@ impl Builder {
         // simplicity.
         let args = self.trim_constructor_args(type_id, args);
 
-        let result = instruction::construct(&mut self.ir.meta, type_id, args);
+        let result = instruction::construct(&mut self.ir.meta, type_id, args, None);
         self.add_instruction(result);
     }
 
     fn declare_clip_cull_distance_array_length_variable(
         &mut self,
         existing_id: Option<VariableId>,
-        name: &'static str,
+        name: &'static IrStr,
     ) -> VariableId {
         existing_id.unwrap_or_else(|| {
             let name = Name::new_temp(name);
@@ -1809,6 +2034,7 @@ impl Builder {
                 name,
                 TYPE_ID_INT,
                 Precision::Low,
+                false,
                 Decorations::new_none(),
                 None,
                 VariableScope::Global,
@@ -1875,14 +2101,14 @@ impl Builder {
                     let length_var = if is_clip_distance {
                         let new_var = self.declare_clip_cull_distance_array_length_variable(
                             self.gl_clip_distance_length_var_id,
-                            "clip_distance_length",
+                            b"clip_distance_length",
                         );
                         self.gl_clip_distance_length_var_id = Some(new_var);
                         new_var
                     } else {
                         let new_var = self.declare_clip_cull_distance_array_length_variable(
                             self.gl_cull_distance_length_var_id,
-                            "cull_distance_length",
+                            b"cull_distance_length",
                         );
                         self.gl_cull_distance_length_var_id = Some(new_var);
                         new_var
@@ -2852,7 +3078,6 @@ pub mod ffi {
         USampler2DRect,
         USamplerBuffer,
         USamplerCubeArray,
-        SamplerVideoWEBGL,
         Image2D,
         Image3D,
         Image2DArray,
@@ -3127,12 +3352,12 @@ pub mod ffi {
     }
 
     struct ASTField {
-        name: &'static str,
+        name: &'static [u8],
         ast_type: ASTType,
     }
 
     struct ASTStruct<'a> {
-        name: &'static str,
+        name: &'static [u8],
         fields: &'a [ASTField],
         is_interface_block: bool,
         is_internal: bool,
@@ -3196,21 +3421,22 @@ pub mod ffi {
 
         fn declare_interface_variable(
             self: &mut BuilderWrapper,
-            name: &'static str,
+            name: &'static [u8],
             ast_type: &ASTType,
             is_declaration_internal: bool,
         ) -> VariableId;
         fn declare_temp_variable(
             self: &mut BuilderWrapper,
-            name: &'static str,
+            name: &'static [u8],
             ast_type: &ASTType,
         ) -> VariableId;
         fn rescope_as_for_loop_variable(self: &mut BuilderWrapper, variable_id: VariableId);
         fn mark_variable_invariant(self: &mut BuilderWrapper, variable_id: VariableId);
         fn mark_variable_precise(self: &mut BuilderWrapper, variable_id: VariableId);
+        fn mark_texel_fetch_use(self: &mut BuilderWrapper, variable_id: VariableId, fields: &[u32]);
         fn new_function(
             self: &mut BuilderWrapper,
-            name: &'static str,
+            name: &'static [u8],
             params: &[VariableId],
             param_directions: &[ASTQualifier],
             return_type_id: TypeId,
@@ -3219,12 +3445,12 @@ pub mod ffi {
         fn update_function_param_names(
             self: &mut BuilderWrapper,
             id: FunctionId,
-            param_names: &[&'static str],
+            param_names: &[&'static [u8]],
             param_ids: &mut [VariableId],
         );
         fn declare_function_param(
             self: &mut BuilderWrapper,
-            name: &'static str,
+            name: &'static [u8],
             type_id: TypeId,
             ast_type: &ASTType,
             direction: ASTQualifier,
@@ -3630,6 +3856,8 @@ fn builder_finish(mut builder: Box<BuilderWrapper>) -> Box<IR> {
     // Propagate precision to constant
     let mut ir = builder.builder.take_ir();
     transform::run!(propagate_precision, &mut ir);
+    #[cfg(debug_assertions)]
+    validator::validate_glsl_precision_rules(&ir, "propagate_precision");
 
     Box::new(ir)
 }
@@ -3694,7 +3922,6 @@ impl BuilderWrapper {
                         | ffi::ASTBasicType::SamplerBuffer
                         | ffi::ASTBasicType::SamplerCubeArray
                         | ffi::ASTBasicType::SamplerCubeArrayShadow
-                        | ffi::ASTBasicType::SamplerVideoWEBGL
                         | ffi::ASTBasicType::Image2D
                         | ffi::ASTBasicType::Image3D
                         | ffi::ASTBasicType::Image2DArray
@@ -3823,8 +4050,6 @@ impl BuilderWrapper {
                         | ffi::ASTBasicType::UImageBuffer
                 ) {
                     ImageDimension::Buffer
-                } else if matches!(basic_type, ffi::ASTBasicType::SamplerVideoWEBGL) {
-                    ImageDimension::Video
                 } else if matches!(
                     basic_type,
                     ffi::ASTBasicType::PixelLocalANGLE
@@ -3859,7 +4084,6 @@ impl BuilderWrapper {
                         | ffi::ASTBasicType::SamplerBuffer
                         | ffi::ASTBasicType::SamplerCubeArray
                         | ffi::ASTBasicType::SamplerCubeArrayShadow
-                        | ffi::ASTBasicType::SamplerVideoWEBGL
                         | ffi::ASTBasicType::ISampler2D
                         | ffi::ASTBasicType::ISampler3D
                         | ffi::ASTBasicType::ISamplerCube
@@ -4127,9 +4351,6 @@ impl BuilderWrapper {
         if ast_type.invariant {
             decorations.decorations.push(Decoration::Invariant);
         }
-        if ast_type.precise {
-            decorations.decorations.push(Decoration::Precise);
-        }
         if ast_type.interpolant {
             decorations.decorations.push(Decoration::Interpolant);
         }
@@ -4273,9 +4494,12 @@ impl BuilderWrapper {
             .fields
             .iter()
             .map(|field| {
+                let built_in = Self::ast_type_built_in(&field.ast_type);
                 Field::new(
-                    if is_internal {
-                        Name::new_exact(field.name)
+                    if built_in.is_some() {
+                        Name::new_exact(b"")
+                    } else if is_internal {
+                        Name::new_exact_struct_field(field.name)
                     } else if is_part_of_interface {
                         Name::new_interface(field.name)
                     } else {
@@ -4283,7 +4507,9 @@ impl BuilderWrapper {
                     },
                     field.ast_type.type_id.into(),
                     field.ast_type.precision.into(),
+                    field.ast_type.precise,
                     Self::ast_type_decorations(&field.ast_type),
+                    built_in,
                 )
             })
             .collect::<Vec<_>>();
@@ -4442,7 +4668,7 @@ impl BuilderWrapper {
     // for some backends when generating output.
     fn declare_interface_variable(
         &mut self,
-        name: &'static str,
+        name: &'static IrStr,
         ast_type: &ffi::ASTType,
         is_declaration_internal: bool,
     ) -> ffi::VariableId {
@@ -4451,6 +4677,7 @@ impl BuilderWrapper {
                 built_in,
                 ast_type.type_id.into(),
                 ast_type.precision.into(),
+                ast_type.precise,
                 Self::ast_type_decorations(ast_type),
             );
 
@@ -4473,6 +4700,7 @@ impl BuilderWrapper {
                 name,
                 ast_type.type_id.into(),
                 ast_type.precision.into(),
+                ast_type.precise,
                 Self::ast_type_decorations(ast_type),
             )
         }
@@ -4481,16 +4709,21 @@ impl BuilderWrapper {
 
     fn declare_temp_variable(
         &mut self,
-        name: &'static str,
+        name: &'static IrStr,
         ast_type: &ffi::ASTType,
     ) -> ffi::VariableId {
         if ast_type.qualifier == ffi::ASTQualifier::Const {
-            self.builder.declare_const_variable(ast_type.type_id.into(), ast_type.precision.into())
+            self.builder.declare_const_variable(
+                ast_type.type_id.into(),
+                ast_type.precision.into(),
+                ast_type.precise,
+            )
         } else {
             self.builder.declare_temp_variable(
                 name,
                 ast_type.type_id.into(),
                 ast_type.precision.into(),
+                ast_type.precise,
                 Self::ast_type_decorations(ast_type),
             )
         }
@@ -4509,6 +4742,10 @@ impl BuilderWrapper {
         self.builder.mark_variable_precise(variable_id.into());
     }
 
+    fn mark_texel_fetch_use(&mut self, variable_id: ffi::VariableId, fields: &[u32]) {
+        self.builder.mark_texel_fetch_use(variable_id.into(), fields);
+    }
+
     fn function_param_direction(qualifier: ffi::ASTQualifier) -> FunctionParamDirection {
         match qualifier {
             ffi::ASTQualifier::ParamIn | ffi::ASTQualifier::ParamConst => {
@@ -4522,7 +4759,7 @@ impl BuilderWrapper {
 
     fn new_function(
         &mut self,
-        name: &'static str,
+        name: &'static IrStr,
         params: &[ffi::VariableId],
         param_directions: &[ffi::ASTQualifier],
         return_type_id: ffi::TypeId,
@@ -4542,6 +4779,7 @@ impl BuilderWrapper {
                 params,
                 return_type_id.into(),
                 return_ast_type.precision.into(),
+                return_ast_type.precise,
                 Self::ast_type_decorations(return_ast_type),
             )
             .into()
@@ -4550,7 +4788,7 @@ impl BuilderWrapper {
     fn update_function_param_names(
         self: &mut BuilderWrapper,
         id: ffi::FunctionId,
-        param_names: &[&'static str],
+        param_names: &[&'static IrStr],
         param_ids: &mut [ffi::VariableId],
     ) {
         let ids = self.builder.update_function_param_names(id.into(), param_names);
@@ -4561,7 +4799,7 @@ impl BuilderWrapper {
 
     fn declare_function_param(
         &mut self,
-        name: &'static str,
+        name: &'static IrStr,
         type_id: ffi::TypeId,
         ast_type: &ffi::ASTType,
         direction: ffi::ASTQualifier,
@@ -4571,6 +4809,7 @@ impl BuilderWrapper {
                 name,
                 type_id.into(),
                 ast_type.precision.into(),
+                ast_type.precise,
                 Self::ast_type_decorations(ast_type),
                 Self::function_param_direction(direction),
             )

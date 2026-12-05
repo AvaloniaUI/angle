@@ -7,15 +7,13 @@
 //   Performance test for ANGLE replaying traces.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "tests/perf_tests/TracePerfTest.h"
 #include <gtest/gtest.h>
 #include "common/PackedEnums.h"
+#include "common/span.h"
 #include "common/string_utils.h"
 #include "common/system_utils.h"
+#include "common/unsafe_buffers.h"
 #include "tests/perf_tests/ANGLEPerfTest.h"
 #include "tests/perf_tests/ANGLEPerfTestArgs.h"
 #include "tests/perf_tests/DrawCallPerfParams.h"
@@ -35,7 +33,15 @@
 #include <cassert>
 #include <fstream>
 #include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
 #include <sstream>
+#include <string_view>
+
+#if defined(ANGLE_USE_PERFETTO)
+#    include <perfetto/tracing/track.h>
+#endif
 
 // When --minimize-gpu-work is specified, we want to reduce GPU work to minimum and lift up the CPU
 // overhead to surface so that we can see how much CPU overhead each driver has for each app trace.
@@ -134,11 +140,18 @@ class TracePerfTest : public ANGLERenderTest
         return static_cast<int>(frameCount());
     }
 
-    void TestBody() override { run(); }
-
-    bool traceNameIs(const char *name) const
+    void TestBody() override
     {
-        return strncmp(name, mParams->traceInfo.name, kTraceInfoMaxNameLen) == 0;
+        run();
+        if (gFrameTimesFile)
+        {
+            writeFrameTimesFile();
+        }
+    }
+
+    bool traceNameIs(std::string_view name) const
+    {
+        return std::string_view(mParams->traceInfo.name) == name;
     }
 
     bool loadTestExpectationsFromFileWithConfig(const GPUTestConfig &config,
@@ -171,6 +184,26 @@ class TracePerfTest : public ANGLERenderTest
 
     void MaybeSwitchToMainContext(EGLContext currentEglContext);
     void MaybeSwitchToTraceContext(EGLContext currentEglContext);
+
+    // Per-frame timing, enabled with --frame-times-file.  All times are seconds relative to the
+    // start of the trial.
+    struct FrameTimeSample
+    {
+        uint32_t trial;
+        uint32_t frame;
+        double beginSec;
+        double replayEndSec;
+        double endSec;
+    };
+    void recordFrameTimeSample(double beginSec, double replayEndSec);
+    void writeFrameTimesFile();
+
+    std::vector<FrameTimeSample> mFrameTimeSamples;
+    // Incremented at the start of every trial (including warmup trials, if any).
+    uint32_t mFrameTimeTrialCount = 0;
+    // Duration of the trace's setup (SetupReplay() and a glFinish()), which runs once before the
+    // first trial.
+    double mSetupTimeSec = 0.0;
 
     std::unique_ptr<const TracePerfParams> mParams;
 
@@ -653,90 +686,92 @@ void KHRONOS_APIENTRY BeginTransformFeedbackMinimizedProc(GLenum primitiveMode)
 
 angle::GenericProc KHRONOS_APIENTRY TraceLoadProc(const char *procName)
 {
+    std::string_view proc(procName);
+
     // EGL
-    if (strcmp(procName, "eglCreateContext") == 0)
+    if (proc == "eglCreateContext")
     {
         return reinterpret_cast<angle::GenericProc>(EglCreateContext);
     }
-    if (strcmp(procName, "eglMakeCurrent") == 0)
+    if (proc == "eglMakeCurrent")
     {
         return reinterpret_cast<angle::GenericProc>(EglMakeCurrent);
     }
-    if (strcmp(procName, "eglGetCurrentContext") == 0)
+    if (proc == "eglGetCurrentContext")
     {
         return reinterpret_cast<angle::GenericProc>(EglGetCurrentContext);
     }
-    if (strcmp(procName, "eglCreateImage") == 0)
+    if (proc == "eglCreateImage")
     {
         return reinterpret_cast<angle::GenericProc>(EglCreateImage);
     }
-    if (strcmp(procName, "eglCreateImageKHR") == 0)
+    if (proc == "eglCreateImageKHR")
     {
         return reinterpret_cast<angle::GenericProc>(EglCreateImageKHR);
     }
-    if (strcmp(procName, "eglDestroyImage") == 0)
+    if (proc == "eglDestroyImage")
     {
         return reinterpret_cast<angle::GenericProc>(EglDestroyImage);
     }
-    if (strcmp(procName, "eglDestroyImageKHR") == 0)
+    if (proc == "eglDestroyImageKHR")
     {
         return reinterpret_cast<angle::GenericProc>(EglDestroyImageKHR);
     }
-    if (strcmp(procName, "eglCreateSync") == 0)
+    if (proc == "eglCreateSync")
     {
         return reinterpret_cast<angle::GenericProc>(EglCreateSync);
     }
-    if (strcmp(procName, "eglCreateSyncKHR") == 0)
+    if (proc == "eglCreateSyncKHR")
     {
         return reinterpret_cast<angle::GenericProc>(EglCreateSyncKHR);
     }
-    if (strcmp(procName, "eglDestroySync") == 0)
+    if (proc == "eglDestroySync")
     {
         return reinterpret_cast<angle::GenericProc>(EglDestroySync);
     }
-    if (strcmp(procName, "eglDestroySyncKHR") == 0)
+    if (proc == "eglDestroySyncKHR")
     {
         return reinterpret_cast<angle::GenericProc>(EglDestroySyncKHR);
     }
-    if (strcmp(procName, "eglClientWaitSync") == 0)
+    if (proc == "eglClientWaitSync")
     {
         return reinterpret_cast<angle::GenericProc>(EglClientWaitSync);
     }
-    if (strcmp(procName, "eglClientWaitSyncKHR") == 0)
+    if (proc == "eglClientWaitSyncKHR")
     {
         return reinterpret_cast<angle::GenericProc>(EglClientWaitSyncKHR);
     }
-    if (strcmp(procName, "eglGetError") == 0)
+    if (proc == "eglGetError")
     {
         return reinterpret_cast<angle::GenericProc>(EglGetError);
     }
-    if (strcmp(procName, "eglGetCurrentDisplay") == 0)
+    if (proc == "eglGetCurrentDisplay")
     {
         return reinterpret_cast<angle::GenericProc>(EglGetCurrentDisplay);
     }
 
     // GLES
-    if (strcmp(procName, "glBindFramebuffer") == 0 || strcmp(procName, "glBindFramebufferOES") == 0)
+    if (proc == "glBindFramebuffer" || proc == "glBindFramebufferOES")
     {
         return reinterpret_cast<angle::GenericProc>(BindFramebufferProc);
     }
-    if (strcmp(procName, "glInvalidateFramebuffer") == 0)
+    if (proc == "glInvalidateFramebuffer")
     {
         return reinterpret_cast<angle::GenericProc>(InvalidateFramebufferProc);
     }
-    if (strcmp(procName, "glInvalidateSubFramebuffer") == 0)
+    if (proc == "glInvalidateSubFramebuffer")
     {
         return reinterpret_cast<angle::GenericProc>(InvalidateSubFramebufferProc);
     }
-    if (strcmp(procName, "glDrawBuffers") == 0)
+    if (proc == "glDrawBuffers")
     {
         return reinterpret_cast<angle::GenericProc>(DrawBuffersProc);
     }
-    if (strcmp(procName, "glReadBuffer") == 0)
+    if (proc == "glReadBuffer")
     {
         return reinterpret_cast<angle::GenericProc>(ReadBufferProc);
     }
-    if (strcmp(procName, "glDiscardFramebufferEXT") == 0)
+    if (proc == "glDiscardFramebufferEXT")
     {
         return reinterpret_cast<angle::GenericProc>(DiscardFramebufferEXTProc);
     }
@@ -744,7 +779,7 @@ angle::GenericProc KHRONOS_APIENTRY TraceLoadProc(const char *procName)
     if (gMinimizeGPUWork)
     {
 #define MINIMIZED(EntryPoint)                                                   \
-    if (strcmp(procName, "gl" #EntryPoint) == 0)                                \
+    if (proc == "gl" #EntryPoint)                                               \
     {                                                                           \
         return reinterpret_cast<angle::GenericProc>(EntryPoint##MinimizedProc); \
     }
@@ -797,10 +832,8 @@ void ValidateSerializedState(const char *serializedState, const char *fileName, 
 
 bool FindTraceTestDataPath(const char *traceName, char *testDataDirOut, size_t maxDataDirLen)
 {
-    char relativeTestDataDir[kMaxPath] = {};
-    snprintf(relativeTestDataDir, kMaxPath, "%s%c%s", kTraceTestFolder, GetPathSeparator(),
-             traceName);
-    return angle::FindTestDataPath(relativeTestDataDir, testDataDirOut, maxDataDirLen);
+    std::string relativeTestDataDir = ConcatenatePath(kTraceTestFolder, traceName);
+    return angle::FindTestDataPath(relativeTestDataDir.c_str(), testDataDirOut, maxDataDirLen);
 }
 
 bool FindRootTraceTestDataPath(char *testDataDirOut, size_t maxDataDirLen)
@@ -828,8 +861,6 @@ GPUTestConfig::API getTestConfigAPIFromRenderer(angle::GLESDriverType driverType
     {
         case EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE:
             return GPUTestConfig::kAPID3D11;
-        case EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE:
-            return GPUTestConfig::kAPID3D9;
         case EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE:
             return GPUTestConfig::kAPIGLDesktop;
         case EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE:
@@ -880,6 +911,7 @@ void TracePerfTest::initializeConfigParams(GPUTestConfig::API api)
     configParams.alphaBits         = mParams->traceInfo.configAlphaBits;
     configParams.depthBits         = mParams->traceInfo.configDepthBits;
     configParams.stencilBits       = mParams->traceInfo.configStencilBits;
+    configParams.robustAccess      = mParams->traceInfo.isRobustAccessEnabled;
     configParams.colorSpace        = mParams->traceInfo.drawSurfaceColorSpace;
 
     // TODO (b/423680521): App traces shouldn't be relying on these extensions anyway, since they
@@ -1030,11 +1062,6 @@ TracePerfTest::TracePerfTest(std::unique_ptr<const TracePerfParams> params)
         addExtensionPrerequisite("GL_KHR_texture_compression_astc_ldr");
     }
 
-    if (traceNameIs("saint_seiya_awakening"))
-    {
-        addExtensionPrerequisite("GL_EXT_shadow_samplers");
-    }
-
     if (traceNameIs("magic_tiles_3"))
     {
         // Linux+NVIDIA doesn't support GL_KHR_texture_compression_astc_ldr (possibly others also)
@@ -1118,20 +1145,9 @@ TracePerfTest::TracePerfTest(std::unique_ptr<const TracePerfParams> params)
         addExtensionPrerequisite("GL_KHR_texture_compression_astc_ldr");
     }
 
-    if (traceNameIs("pokemon_go"))
-    {
-        addExtensionPrerequisite("GL_EXT_texture_cube_map_array");
-        addExtensionPrerequisite("GL_KHR_texture_compression_astc_ldr");
-    }
-
     if (traceNameIs("cookie_run_kingdom"))
     {
         addExtensionPrerequisite("GL_OES_EGL_image_external");
-    }
-
-    if (traceNameIs("pubg_mobile_skydive") || traceNameIs("pubg_mobile_battle_royale"))
-    {
-        addExtensionPrerequisite("GL_EXT_texture_buffer");
     }
 
     if (traceNameIs("scrabble_go"))
@@ -1169,20 +1185,10 @@ TracePerfTest::TracePerfTest(std::unique_ptr<const TracePerfParams> params)
         addExtensionPrerequisite("GL_EXT_shader_framebuffer_fetch");
     }
 
-    if (traceNameIs("war_planet_online"))
-    {
-        addExtensionPrerequisite("GL_KHR_texture_compression_astc_ldr");
-    }
-
     if (traceNameIs("lords_mobile"))
     {
         // http://anglebug.com/42265475 - glTexStorage2DEXT is not exposed on Pixel 4 native
         addExtensionPrerequisite("GL_EXT_texture_storage");
-    }
-
-    if (traceNameIs("real_racing3"))
-    {
-        addExtensionPrerequisite("GL_EXT_shader_framebuffer_fetch");
     }
 
     if (traceNameIs("blade_and_soul_revolution"))
@@ -1344,6 +1350,11 @@ TracePerfTest::TracePerfTest(std::unique_ptr<const TracePerfParams> params)
         addExtensionPrerequisite("GL_EXT_sRGB_write_control");
     }
 
+    if (traceNameIs("tiles_hop"))
+    {
+        addIntegerPrerequisite(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, 1024);
+    }
+
     // GL_KHR_debug does not work on Android for GLES1
     if (IsAndroid() && mParams->traceInfo.contextClientMajorVersion == 1)
     {
@@ -1358,6 +1369,18 @@ TracePerfTest::TracePerfTest(std::unique_ptr<const TracePerfParams> params)
     if (gTraceTestValidation)
     {
         mStepsToRun = frameCount();
+    }
+
+    if (gCapturedFrameCountOnly)
+    {
+        // Run exactly the number of frames that were captured
+        mStepsToRun = frameCount();
+    }
+
+    if (gFrameTimesFile)
+    {
+        // Avoid reallocations mid-trial for the common case of a few passes through the trace.
+        mFrameTimeSamples.reserve(static_cast<size_t>(frameCount()) * (gTestTrials + 1));
     }
 
     if (gRunToKeyFrame)
@@ -1390,6 +1413,8 @@ void TracePerfTest::startTest()
         // unaligned run left pending work.
         glFlush();
     }
+
+    mFrameTimeTrialCount++;
 
     ANGLERenderTest::startTest();
 }
@@ -1427,7 +1452,7 @@ void TracePerfTest::initializeBenchmark()
     if (gTraceInterpreter)
     {
         mTraceReplay.reset(new TraceLibrary("angle_trace_interpreter", traceInfo, baseDir));
-        if (strcmp(gTraceInterpreter, "gz") == 0)
+        if (std::string_view(gTraceInterpreter) == "gz")
         {
             std::string traceGzPath = FindTraceGzPath(traceInfo.name);
             if (traceGzPath.empty())
@@ -1539,9 +1564,13 @@ void TracePerfTest::initializeBenchmark()
     }
 
     // Potentially slow. Can load a lot of resources.
+    Timer setupTimer;
+    setupTimer.start();
     mTraceReplay->setupReplay();
 
     glFinish();
+    setupTimer.stop();
+    mSetupTimeSec = setupTimer.getElapsedWallClockTime();
 
     ASSERT_GE(mEndFrame, mStartFrame);
 
@@ -1595,8 +1624,67 @@ void TracePerfTest::sampleTime()
         {
             glGetInteger64v(GL_TIMESTAMP_EXT, &glTime);
         }
-        mTimeline.push_back({glTime, angle::GetHostTimeSeconds()});
+        mTimeline.push_back({glTime, angle::GetCurrentSystemTime()});
     }
+}
+
+void TracePerfTest::recordFrameTimeSample(double beginSec, double replayEndSec)
+{
+    FrameTimeSample sample;
+    sample.trial        = mFrameTimeTrialCount > 0 ? mFrameTimeTrialCount - 1 : 0;
+    sample.frame        = mCurrentFrame;
+    sample.beginSec     = beginSec;
+    sample.replayEndSec = replayEndSec;
+    sample.endSec       = mTrialTimer.getElapsedWallClockTime();
+    mFrameTimeSamples.push_back(sample);
+}
+
+void TracePerfTest::writeFrameTimesFile()
+{
+    ASSERT(gFrameTimesFile != nullptr);
+    if (mFrameTimeSamples.empty())
+    {
+        return;
+    }
+
+    std::ofstream out(gFrameTimesFile);
+    if (!out)
+    {
+        std::cerr << "Unable to open frame times file for writing: " << gFrameTimesFile << "\n";
+        return;
+    }
+
+    // begin_ms:    start of the frame, relative to the start of the trial
+    // replay_ms:   duration of replayFrame() (the trace's GL calls)
+    // frame_ms:    start of the frame through swap (or offscreen blit/flush/wait)
+    // interval_ms: end of the previous frame (or start of the trial) to the end of this frame
+    // The first row is the trace's setup (SetupReplay() and a glFinish()), with trial "setup" and
+    // frame 0.  It runs once, before the first trial.
+    out << "trial,frame,begin_ms,replay_ms,frame_ms,interval_ms\n";
+    out << std::fixed << std::setprecision(4);
+
+    constexpr double kMsPerSec = 1000.0;
+    const double setupMs       = mSetupTimeSec * kMsPerSec;
+    out << "setup,0," << 0.0 << "," << setupMs << "," << setupMs << "," << setupMs << "\n";
+
+    uint32_t prevTrial = std::numeric_limits<uint32_t>::max();
+    double prevEndSec  = 0.0;
+    for (const FrameTimeSample &sample : mFrameTimeSamples)
+    {
+        if (sample.trial != prevTrial)
+        {
+            prevTrial  = sample.trial;
+            prevEndSec = 0.0;
+        }
+        out << sample.trial << "," << sample.frame << "," << sample.beginSec * kMsPerSec << ","
+            << (sample.replayEndSec - sample.beginSec) * kMsPerSec << ","
+            << (sample.endSec - sample.beginSec) * kMsPerSec << ","
+            << (sample.endSec - prevEndSec) * kMsPerSec << "\n";
+        prevEndSec = sample.endSec;
+    }
+
+    std::cout << "Wrote " << mFrameTimeSamples.size() << " per-frame time samples to "
+              << gFrameTimesFile << "\n";
 }
 
 void TracePerfTest::MaybeSwitchToMainContext(EGLContext currentEglContext)
@@ -1633,6 +1721,9 @@ void TracePerfTest::drawBenchmark()
     const uint32_t kOffscreenFrameHeight = static_cast<uint32_t>(
         static_cast<double>(kOffscreenHeight / static_cast<double>(kFramesPerY)));
 
+    const bool trackFrameTimes = gFrameTimesFile != nullptr;
+    const double frameBeginSec = trackFrameTimes ? mTrialTimer.getElapsedWallClockTime() : 0.0;
+
     // Add a time sample from GL and the host.
     if (mCurrentFrame == mStartFrame)
     {
@@ -1662,7 +1753,7 @@ void TracePerfTest::drawBenchmark()
 
     char frameName[32];
     snprintf(frameName, sizeof(frameName), "Frame %u", mCurrentFrame);
-    beginInternalTraceEvent(frameName);
+    ANGLE_TRACE_EVENT_BEGIN("gpu.angle", perfetto::DynamicString(frameName));
 
     // Only insert gpu-timer calls for when requested
     if (mParams->trackGpuTime)
@@ -1671,9 +1762,17 @@ void TracePerfTest::drawBenchmark()
     }
     atraceCounter("TraceFrameIndex", mCurrentFrame);
 
-    const double beginReplayFrameTimeSec = mTrialTimer.getElapsedWallClockTime();
+    startVulkanApiTimer();
+    const double beginReplayFrameTimeSec =
+        gTrackFrameWallTime ? mTrialTimer.getElapsedWallClockTime() : 0.0;
     mTraceReplay->replayFrame(mCurrentFrame);
-    mFrameWallTimeSec += mTrialTimer.getElapsedWallClockTime() - beginReplayFrameTimeSec;
+    const double replayEndSec =
+        (gTrackFrameWallTime || trackFrameTimes) ? mTrialTimer.getElapsedWallClockTime() : 0.0;
+    if (gTrackFrameWallTime)
+    {
+        mFrameWallTimeSec += replayEndSec - beginReplayFrameTimeSec;
+    }
+    stopVulkanApiTimer();
 
     if (!gAddSwapIntoGPUTime && mParams->trackGpuTime)
     {
@@ -1683,12 +1782,17 @@ void TracePerfTest::drawBenchmark()
     updatePerfCounters();
 
     // Need to exclude potentially expensive calls above from the Frame Time.
+    ASSERT(!gAddSwapIntoFrameWallTime || gTrackFrameWallTime);
     const double beginSwapTimeSec =
         gAddSwapIntoFrameWallTime ? mTrialTimer.getElapsedWallClockTime() : 0.0;
+    if (gAddSwapIntoFrameWallTime)
+    {
+        startVulkanApiTimer();
+    }
 
     if (mParams->surfaceType == SurfaceType::Offscreen)
     {
-        if (gMinimizeGPUWork)
+        if (gMinimizeGPUWork || gSkipBlitInOffscreen)
         {
             // To keep GPU work minimum, we skip the blit.
             glFlush();
@@ -1807,6 +1911,7 @@ void TracePerfTest::drawBenchmark()
     {
         const double endSwapTimeSec = mTrialTimer.getElapsedWallClockTime();
         mFrameWallTimeSec += endSwapTimeSec - beginSwapTimeSec;
+        stopVulkanApiTimer();
     }
 
     if (gAddSwapIntoGPUTime && mParams->trackGpuTime)
@@ -1819,7 +1924,13 @@ void TracePerfTest::drawBenchmark()
         glFlush();
     }
 
-    endInternalTraceEvent(frameName);
+    ANGLE_TRACE_EVENT_END("gpu.angle");
+
+    // Record before resetReplay() below so the reset cost isn't attributed to the last frame.
+    if (trackFrameTimes)
+    {
+        recordFrameTimeSample(frameBeginSec, replayEndSec);
+    }
 
     mTotalFrameCount++;
 
@@ -1855,14 +1966,24 @@ void TracePerfTest::drawBenchmark()
             GLint64 beginTimestamp = 0;
             glGetQueryObjecti64vEXT(query.beginTimestampQuery, GL_QUERY_RESULT, &beginTimestamp);
             glDeleteQueriesEXT(1, &query.beginTimestampQuery);
+#if defined(ANGLE_USE_PERFETTO)
             double beginHostTime = getHostTimeFromGLTime(beginTimestamp);
-            beginGLTraceEvent(fboName, beginHostTime);
+            uint64_t beginTimestampNs = static_cast<uint64_t>(beginHostTime * 1e9);
+            ANGLE_TRACE_EVENT_BEGIN("gpu.angle.gpu", perfetto::DynamicString(fboName),
+                                    perfetto::NamedTrack::FromPointer("GPU Work", this),
+                                    beginTimestampNs);
+#endif
 
             GLint64 endTimestamp = 0;
             glGetQueryObjecti64vEXT(query.endTimestampQuery, GL_QUERY_RESULT, &endTimestamp);
             glDeleteQueriesEXT(1, &query.endTimestampQuery);
+#if defined(ANGLE_USE_PERFETTO)
             double endHostTime = getHostTimeFromGLTime(endTimestamp);
-            endGLTraceEvent(fboName, endHostTime);
+            uint64_t endTimestampNs = static_cast<uint64_t>(endHostTime * 1e9);
+            ANGLE_TRACE_EVENT_END("gpu.angle.gpu",
+                                  perfetto::NamedTrack::FromPointer("GPU Work", this),
+                                  endTimestampNs);
+#endif
 
             mRunningQueries.erase(mRunningQueries.begin() + queryIndex);
         }
@@ -2109,7 +2230,7 @@ std::string GetDiffPath()
 #endif  // defined(ANGLE_PLATFORM_WINDOWS)
 }
 
-void PrintFileDiff(const char *aFilePath, const char *bFilePath)
+void PrintFileDiff(std::string_view aFilePath, std::string_view bFilePath)
 {
     std::string pathToDiff = GetDiffPath();
     if (pathToDiff.empty())
@@ -2118,24 +2239,44 @@ void PrintFileDiff(const char *aFilePath, const char *bFilePath)
         return;
     }
 
+    // LaunchProcess() takes null-terminated strings.
+    const std::string aFilePathString(aFilePath);
+    const std::string bFilePathString(bFilePath);
     std::vector<const char *> args;
     args.push_back(pathToDiff.c_str());
-    args.push_back(aFilePath);
-    args.push_back(bFilePath);
+    args.push_back(aFilePathString.c_str());
+    args.push_back(bFilePathString.c_str());
     args.push_back("-u3");
 
-    printf("Calling");
+    std::cout << "Calling";
     for (const char *arg : args)
     {
-        printf(" %s", arg);
+        std::cout << " " << arg;
     }
-    printf("\n");
+    std::cout << "\n";
 
     ProcessHandle proc(LaunchProcess(args, ProcessOutputCapture::StdoutOnly));
     if (proc && proc->finish())
     {
         printf("\n%s\n", proc->getStdout().c_str());
     }
+}
+
+// Writes `state` to a new temporary file. Returns the file path, or an invalid value if the file
+// can't be created.
+Optional<std::string> SaveSerializationToTempFile(std::string_view description,
+                                                  std::string_view state)
+{
+    Optional<std::string> filePath = CreateTemporaryFile();
+    if (filePath.valid())
+    {
+        std::cout << "Saving " << description << " serialization to \"" << filePath.value()
+                  << "\".\n";
+        std::ofstream file(filePath.value());
+        ASSERT(file.is_open());
+        file << state;
+    }
+    return filePath;
 }
 
 void TracePerfTest::validateSerializedState(const char *expectedCapturedSerializedState,
@@ -2147,41 +2288,30 @@ void TracePerfTest::validateSerializedState(const char *expectedCapturedSerializ
         return;
     }
 
-    printf("Serialization checkpoint %s:%u...\n", fileName, line);
+    std::cout << "Serialization checkpoint " << fileName << ":" << line << "...\n";
 
     const GLubyte *bytes                      = glGetString(GL_SERIALIZED_CONTEXT_STRING_ANGLE);
     const char *actualReplayedSerializedState = reinterpret_cast<const char *>(bytes);
-    if (strcmp(expectedCapturedSerializedState, actualReplayedSerializedState) == 0)
+    std::string_view expectedState(expectedCapturedSerializedState);
+    std::string_view actualState(actualReplayedSerializedState);
+    if (expectedState == actualState)
     {
-        printf("Serialization match.\n");
+        std::cout << "Serialization match.\n";
         return;
     }
 
     GTEST_NONFATAL_FAILURE_("Serialization mismatch!");
 
-    const Optional<std::string> aFilePath = CreateTemporaryFile();
-    const char *aFilePathCStr             = aFilePath.value().c_str();
-    if (aFilePath.valid())
+    const Optional<std::string> aFilePath =
+        SaveSerializationToTempFile("\"expected\" capture", expectedState);
+    const Optional<std::string> bFilePath =
+        SaveSerializationToTempFile("\"actual\" replay", actualState);
+    if (!aFilePath.valid() || !bFilePath.valid())
     {
-        printf("Saving \"expected\" capture serialization to \"%s\".\n", aFilePathCStr);
-        FILE *fpA = fopen(aFilePathCStr, "wt");
-        ASSERT(fpA);
-        fprintf(fpA, "%s", expectedCapturedSerializedState);
-        fclose(fpA);
+        return;
     }
 
-    const Optional<std::string> bFilePath = CreateTemporaryFile();
-    const char *bFilePathCStr             = bFilePath.value().c_str();
-    if (bFilePath.valid())
-    {
-        printf("Saving \"actual\" replay serialization to \"%s\".\n", bFilePathCStr);
-        FILE *fpB = fopen(bFilePathCStr, "wt");
-        ASSERT(fpB);
-        fprintf(fpB, "%s", actualReplayedSerializedState);
-        fclose(fpB);
-    }
-
-    PrintFileDiff(aFilePathCStr, bFilePathCStr);
+    PrintFileDiff(aFilePath.value(), bFilePath.value());
 }
 
 bool TracePerfTest::isDefaultFramebuffer(GLenum target) const
@@ -2222,14 +2352,13 @@ GLenum ConvertDefaultFramebufferEnum(GLenum value)
     }
 }
 
-std::vector<GLenum> ConvertDefaultFramebufferEnums(GLsizei numAttachments,
-                                                   const GLenum *attachments)
+std::vector<GLenum> ConvertDefaultFramebufferEnums(Span<const GLenum> attachments)
 {
     std::vector<GLenum> translatedAttachments;
-    for (GLsizei attachmentIndex = 0; attachmentIndex < numAttachments; ++attachmentIndex)
+    translatedAttachments.reserve(attachments.size());
+    for (GLenum attachment : attachments)
     {
-        GLenum converted = ConvertDefaultFramebufferEnum(attachments[attachmentIndex]);
-        translatedAttachments.push_back(converted);
+        translatedAttachments.push_back(ConvertDefaultFramebufferEnum(attachment));
     }
     return translatedAttachments;
 }
@@ -2245,8 +2374,11 @@ void TracePerfTest::onReplayInvalidateFramebuffer(GLenum target,
     }
     else
     {
-        std::vector<GLenum> translatedAttachments =
-            ConvertDefaultFramebufferEnums(numAttachments, attachments);
+        Span<const GLenum> attachmentSpan =
+            numAttachments > 0
+                ? ANGLE_UNSAFE_TODO(Span(attachments, static_cast<size_t>(numAttachments)))
+                : Span<const GLenum>();
+        std::vector<GLenum> translatedAttachments = ConvertDefaultFramebufferEnums(attachmentSpan);
         glInvalidateFramebuffer(target, numAttachments, translatedAttachments.data());
     }
 }
@@ -2265,8 +2397,11 @@ void TracePerfTest::onReplayInvalidateSubFramebuffer(GLenum target,
     }
     else
     {
-        std::vector<GLenum> translatedAttachments =
-            ConvertDefaultFramebufferEnums(numAttachments, attachments);
+        Span<const GLenum> attachmentSpan =
+            numAttachments > 0
+                ? ANGLE_UNSAFE_TODO(Span(attachments, static_cast<size_t>(numAttachments)))
+                : Span<const GLenum>();
+        std::vector<GLenum> translatedAttachments = ConvertDefaultFramebufferEnums(attachmentSpan);
         glInvalidateSubFramebuffer(target, numAttachments, translatedAttachments.data(), x, y,
                                    width, height);
     }
@@ -2281,7 +2416,9 @@ void TracePerfTest::onReplayDrawBuffers(GLsizei n, const GLenum *bufs)
     }
     else
     {
-        std::vector<GLenum> translatedBufs = ConvertDefaultFramebufferEnums(n, bufs);
+        Span<const GLenum> bufSpan =
+            n > 0 ? ANGLE_UNSAFE_TODO(Span(bufs, static_cast<size_t>(n))) : Span<const GLenum>();
+        std::vector<GLenum> translatedBufs = ConvertDefaultFramebufferEnums(bufSpan);
         glDrawBuffers(n, translatedBufs.data());
     }
 }
@@ -2310,8 +2447,11 @@ void TracePerfTest::onReplayDiscardFramebufferEXT(GLenum target,
     }
     else
     {
-        std::vector<GLenum> translatedAttachments =
-            ConvertDefaultFramebufferEnums(numAttachments, attachments);
+        Span<const GLenum> attachmentSpan =
+            numAttachments > 0
+                ? ANGLE_UNSAFE_TODO(Span(attachments, static_cast<size_t>(numAttachments)))
+                : Span<const GLenum>();
+        std::vector<GLenum> translatedAttachments = ConvertDefaultFramebufferEnums(attachmentSpan);
         glDiscardFramebufferEXT(target, numAttachments, translatedAttachments.data());
     }
 }
@@ -2387,13 +2527,16 @@ void TracePerfTest::saveScreenshot(const std::string &screenshotName)
 
     // Convert to RGB and flip y.
     std::vector<uint8_t> rgbData(pixelCount * 3);
+    Span pixelSpan(pixelData);
+    Span rgbSpan(rgbData);
     for (EGLint y = 0; y < mTestParams.windowHeight; ++y)
     {
         for (EGLint x = 0; x < mTestParams.windowWidth; ++x)
         {
-            EGLint srcPixel = x + y * mTestParams.windowWidth;
-            EGLint dstPixel = x + (mTestParams.windowHeight - y - 1) * mTestParams.windowWidth;
-            memcpy(&rgbData[dstPixel * 3], &pixelData[srcPixel * 4], 3);
+            size_t srcPixel = static_cast<size_t>(x + y * mTestParams.windowWidth);
+            size_t dstPixel = static_cast<size_t>(x + (mTestParams.windowHeight - y - 1) *
+                                                          mTestParams.windowWidth);
+            rgbSpan.subspan(dstPixel * 3, 3).copy_from(pixelSpan.subspan(srcPixel * 4, 3));
         }
     }
 
@@ -2456,8 +2599,7 @@ void RegisterTraceTests()
                         << trace << ".json";
         std::string traceJsonPath = traceJsonStream.str();
 
-        TraceInfo traceInfo = {};
-        strncpy(traceInfo.name, trace.c_str(), kTraceInfoMaxNameLen);
+        TraceInfo traceInfo   = {};
         traceInfo.initialized = LoadTraceInfoFromJSON(trace, traceJsonPath, &traceInfo);
 
         traceInfos.push_back(traceInfo);

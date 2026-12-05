@@ -7,11 +7,8 @@
 // Program.cpp: Implements the gl::Program class. Implements GL program objects
 // and related functionality. [OpenGL ES 2.0.24] section 2.10.3 page 28.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/Program.h"
+#include "common/unsafe_buffers.h"
 
 #include <algorithm>
 #include <utility>
@@ -43,6 +40,8 @@
 #include "libANGLE/trace.h"
 #include "platform/PlatformMethods.h"
 #include "platform/autogen/FrontendFeatures_autogen.h"
+
+#include "compression_utils_portable.h"
 
 namespace gl
 {
@@ -247,10 +246,10 @@ void InfoLog::getLog(GLsizei bufSize, GLsizei *length, char *infoLog) const
         if (!logString.empty())
         {
             index = std::min(static_cast<size_t>(bufSize) - 1, logString.length());
-            memcpy(infoLog, logString.c_str(), index);
+            ANGLE_UNSAFE_TODO(memcpy(infoLog, logString.c_str(), index));
         }
 
-        infoLog[index] = '\0';
+        ANGLE_UNSAFE_TODO(infoLog[index]) = '\0';
     }
 
     if (length)
@@ -346,7 +345,21 @@ ProgramBindings::~ProgramBindings() {}
 
 void ProgramBindings::bindLocation(GLuint index, const std::string &name)
 {
-    mBindings[name] = index;
+    if (name.find('[') != std::string::npos)
+    {
+        if (angle::EndsWith(name, "[0]") && (name.find(']') == name.length() - 1))
+        {
+            mBindings[name.substr(0, name.length() - 3)] = index;
+        }
+        else
+        {
+            return;
+        }
+    }
+    else
+    {
+        mBindings[name] = index;
+    }
 }
 
 int ProgramBindings::getBindingByName(const std::string &name) const
@@ -381,8 +394,16 @@ ProgramAliasedBindings::ProgramAliasedBindings() {}
 
 ProgramAliasedBindings::~ProgramAliasedBindings() {}
 
-void ProgramAliasedBindings::bindLocation(GLuint index, const std::string &name)
+void ProgramAliasedBindings::bindLocation(GLuint index,
+                                          const std::string &name,
+                                          BindLocationPolicy policy)
 {
+    if (policy == BindLocationPolicy::IgnoreIndexing && name.find('[') != std::string::npos &&
+        (!angle::EndsWith(name, "[0]") || name.find(']') != name.length() - 1))
+    {
+        return;
+    }
+
     mBindings[name] = ProgramBinding(index);
 
     // EXT_blend_func_extended spec: "If it specifies the base name of an array,
@@ -633,9 +654,10 @@ class Program::MainLinkTask final : public Program::MainLinkLoadTask
   private:
     angle::Result linkImpl();
 
-    // State needed for link
-    const Caps &mCaps;
-    const Limitations &mLimitations;
+    // State needed for link.  Note that Caps and Limitations are copied because the context that
+    // started the link task may get destroyed before the link job is finished.
+    const Caps mCaps;
+    const Limitations mLimitations;
     const Version mClientVersion;
     const bool mIsWebGL;
     Program *mProgram;
@@ -855,24 +877,32 @@ void Program::bindUniformLocation(const Context *context,
                                   const char *name)
 {
     ASSERT(!mLinkingState);
-    mState.mUniformLocationBindings.bindLocation(location.value, name);
+    mState.mUniformLocationBindings.bindLocation(location.value, name,
+                                                 BindLocationPolicy::AcceptIndexing);
 }
 
 void Program::bindFragmentOutputLocation(const Context *context, GLuint index, const char *name)
 {
     ASSERT(!mLinkingState);
-    mState.mFragmentOutputLocations.bindLocation(index, name);
+    mState.mFragmentOutputLocations.bindLocation(index, name, BindLocationPolicy::IgnoreIndexing);
 }
 
 void Program::bindFragmentOutputIndex(const Context *context, GLuint index, const char *name)
 {
     ASSERT(!mLinkingState);
-    mState.mFragmentOutputIndexes.bindLocation(index, name);
+    mState.mFragmentOutputIndexes.bindLocation(index, name, BindLocationPolicy::IgnoreIndexing);
 }
 
 void Program::makeNewExecutable(const Context *context)
 {
-    ASSERT(!mLinkingState);
+    // A previous asynchronous link may still be in flight when this is reached
+    // from a no-error / skip-validation context (Context::linkProgram uses
+    // getProgramNoResolveLink). Join it before tearing down mLinkingState and
+    // mState.mExecutable, which the worker thread is concurrently using.
+    if (mLinkingState)
+    {
+        resolveLinkImpl(context);
+    }
     waitForPostLinkTasks(context);
 
     // Unlink the program, but do not clear the validation-related caching yet, since we can still
@@ -981,7 +1011,6 @@ angle::Result Program::link(const Context *context, angle::JobResultExpectancy r
     // TODO: http://anglebug.com/42263141: Enable program caching for separable programs
     if (cache && !isSeparable())
     {
-        std::lock_guard<angle::SimpleMutex> cacheLock(context->getProgramCacheMutex());
         egl::CacheGetResult result = egl::CacheGetResult::NotFound;
         ANGLE_TRY(cache->getProgram(context, this, &mProgramHash, &result));
 
@@ -1145,7 +1174,6 @@ angle::Result Program::linkJobImpl(const Caps &caps,
             mState.mExecutable->mPod.numViews = vertexShader->numViews;
             mState.mExecutable->mPod.hasClipDistance =
                 vertexShader->metadataFlags.test(sh::MetadataFlags::HasClipDistance);
-            mState.mExecutable->mPod.specConstUsageBits |= vertexShader->specConstUsageBits;
         }
 
         const SharedCompiledShaderState &fragmentShader =
@@ -1177,7 +1205,6 @@ angle::Result Program::linkJobImpl(const Caps &caps,
                 fragmentShader->metadataFlags.test(sh::MetadataFlags::HasStencilInputAttachment);
             mState.mExecutable->mPod.advancedBlendEquations =
                 fragmentShader->advancedBlendEquations;
-            mState.mExecutable->mPod.specConstUsageBits |= fragmentShader->specConstUsageBits;
             mState.mExecutable->mPod.hasFragCoord =
                 fragmentShader->metadataFlags.test(sh::MetadataFlags::HasFragCoord);
 
@@ -1256,6 +1283,7 @@ void Program::resolveLinkImpl(const Context *context)
         // The above means that it's ok for ANGLE to reset the executable here, but it *may* be
         // helpful to applications if it doesn't.  We do reset it however, the info log should
         // already have enough debug information for the application.
+        waitForPostLinkTasks(context);
         mState.mExecutable->reset();
         return;
     }
@@ -1426,7 +1454,76 @@ angle::Result Program::loadBinary(const Context *context,
     ASSERT(mLinkingState);
     unlink();
 
-    BinaryInputStream stream(angle::Span(static_cast<const uint8_t *>(binary), length));
+    angle::MemoryBuffer decompressedBuffer;
+    const void *streamData = binary;
+    GLsizei streamLength   = length;
+
+    if (context->getFrontendFeatures().compressProgramBinaryBlob.enabled)
+    {
+        if (length <= static_cast<GLsizei>(kProgramBinaryHeaderSize))
+        {
+            WARN() << "Program binary is too small to load (" << length << " bytes).";
+            return angle::Result::Continue;
+        }
+
+        const ProgramBinaryHeader *header = reinterpret_cast<const ProgramBinaryHeader *>(binary);
+
+        uint32_t magic;
+        uint32_t expectedCRC;
+        uint64_t uncompressedSize;
+        header->getData(&magic, &expectedCRC, &uncompressedSize);
+
+        if (magic != ProgramBinaryHeader::kProgramBinaryMagic)
+        {
+            WARN() << "Failed to load program binary. Invalid magic value (" << magic << ").";
+            return angle::Result::Continue;
+        }
+
+        // Validate uncompressed size fits in GLsizei before decompression.
+        if (uncompressedSize > static_cast<size_t>(std::numeric_limits<GLsizei>::max()))
+        {
+            WARN() << "Uncompressed program binary too large (" << uncompressedSize << " bytes).";
+            return angle::Result::Continue;
+        }
+
+        // Compressed payload starts after the header.
+        const uint8_t *compressedData = ANGLE_UNSAFE_BUFFERS(
+            reinterpret_cast<const uint8_t *>(binary) + kProgramBinaryHeaderSize);
+        const size_t compressedSize = static_cast<size_t>(length) - kProgramBinaryHeaderSize;
+
+        // Decompress the payload.
+        if (!angle::DecompressBlob(compressedData, compressedSize,
+                                   static_cast<size_t>(uncompressedSize), &decompressedBuffer))
+        {
+            WARN() << "Failed to decompress program binary.";
+            return angle::Result::Continue;
+        }
+
+        // Validate CRC for decompressed data matches the expected CRC.
+        const uint32_t computedCRC =
+            angle::GenerateCRC32(decompressedBuffer.data(), decompressedBuffer.size());
+        if (computedCRC != expectedCRC)
+        {
+            WARN() << "CRC mismatch after decompression (expected CRC = " << expectedCRC
+                   << ", computed CRC = " << computedCRC << ")";
+            return angle::Result::Continue;
+        }
+
+        // Validate decompressed size.
+        if (decompressedBuffer.size() != static_cast<size_t>(uncompressedSize))
+        {
+            WARN() << "Decompressed size mismatch (expected size = " << uncompressedSize
+                   << ", actual size = " << decompressedBuffer.size() << ")";
+            return angle::Result::Continue;
+        }
+
+        streamData   = decompressedBuffer.data();
+        streamLength = static_cast<GLsizei>(decompressedBuffer.size());
+    }
+
+    BinaryInputStream stream(
+        ANGLE_UNSAFE_TODO(angle::Span(static_cast<const uint8_t *>(streamData), streamLength)));
+
     if (!deserialize(context, stream))
     {
         return angle::Result::Continue;
@@ -1513,17 +1610,20 @@ angle::Result Program::getBinary(Context *context,
         // TODO: This should be moved to the validation layer but computing the size of the binary
         // before saving it causes the save to happen twice.  It may be possible to write the binary
         // to a separate buffer, validate sizes and then copy it.
-        ANGLE_CHECK(context, false, err::kInsufficientBufferSize, GL_INVALID_OPERATION);
+        context->getMutableErrorSetForValidation()->validationError(
+            angle::EntryPoint::GLGetProgramBinary, GL_INVALID_OPERATION,
+            err::kInsufficientBufferSize);
+        return angle::Result::Stop;
     }
 
     if (binary)
     {
         char *ptr = reinterpret_cast<char *>(binary);
 
-        memcpy(ptr, streamState, streamLength);
-        ptr += streamLength;
+        ANGLE_UNSAFE_TODO(memcpy(ptr, streamState, streamLength));
+        ANGLE_UNSAFE_TODO(ptr += streamLength);
 
-        ASSERT(ptr - streamLength == binary);
+        ANGLE_UNSAFE_TODO(ASSERT(ptr - streamLength == binary));
 
         // Once the binary is retrieved, assume the application will never need the binary and
         // release the memory.  Note that implicit caching to blob cache is disabled when the
@@ -1615,7 +1715,7 @@ void Program::getAttachedShaders(GLsizei maxCount, GLsizei *count, ShaderProgram
     {
         if (shader != nullptr && total < maxCount)
         {
-            shaders[total] = shader->getHandle();
+            ANGLE_UNSAFE_TODO(shaders[total]) = shader->getHandle();
             ++total;
         }
     }
@@ -1693,7 +1793,7 @@ void Program::setTransformFeedbackVaryings(const Context *context,
     mState.mTransformFeedbackVaryingNames.resize(count);
     for (GLsizei i = 0; i < count; i++)
     {
-        mState.mTransformFeedbackVaryingNames[i] = varyings[i];
+        mState.mTransformFeedbackVaryingNames[i] = ANGLE_UNSAFE_TODO(varyings[i]);
     }
 
     mState.mTransformFeedbackBufferMode = bufferMode;
@@ -1925,6 +2025,26 @@ void Program::linkShaders()
             mState.mExecutable->mPod.tessGenPointMode   = tessEvaluationShader->tessGenPointMode;
         }
     }
+
+    // Cache the gl_ClipDistance and gl_CullDistance array sizes of each stage. They are needed to
+    // validate the built-in varyings between stages of different programs in a program pipeline.
+    for (ShaderType shaderType : AllShaderTypes())
+    {
+        const SharedCompiledShaderState &shader = shaders[shaderType];
+        if (!shader)
+        {
+            continue;
+        }
+
+        mState.mExecutable->mPod.clipDistanceSizes[shaderType] =
+            static_cast<uint8_t>(shader->clipDistanceSize);
+        mState.mExecutable->mPod.cullDistanceSizes[shaderType] =
+            static_cast<uint8_t>(shader->cullDistanceSize);
+        mState.mExecutable->mPod.inputClipDistanceSizes[shaderType] =
+            static_cast<uint8_t>(shader->inputClipDistanceSize);
+        mState.mExecutable->mPod.inputCullDistanceSizes[shaderType] =
+            static_cast<uint8_t>(shader->inputCullDistanceSize);
+    }
 }
 
 bool Program::linkVaryings()
@@ -1951,23 +2071,27 @@ bool Program::linkVaryings()
             {
                 return false;
             }
+
+            ASSERT(previousShader->clipDistanceSize < UINT8_MAX);
+            ASSERT(previousShader->cullDistanceSize < UINT8_MAX);
+            ASSERT(currentShader->inputClipDistanceSize < UINT8_MAX);
+            ASSERT(currentShader->inputCullDistanceSize < UINT8_MAX);
+
+            // Validate built-in varyings (gl_ClipDistance, gl_CullDistance) match between
+            // shader stages.
+            if (!LinkValidateBuiltInVaryings(
+                    outputVaryings, currentShader->inputVaryings, previousShaderType,
+                    currentShader->shaderType, previousShader->shaderVersion,
+                    currentShader->shaderVersion,
+                    static_cast<uint8_t>(previousShader->clipDistanceSize),
+                    static_cast<uint8_t>(previousShader->cullDistanceSize),
+                    static_cast<uint8_t>(currentShader->inputClipDistanceSize),
+                    static_cast<uint8_t>(currentShader->inputCullDistanceSize), mState.mInfoLog))
+            {
+                return false;
+            }
         }
         previousShaderType = currentShader->shaderType;
-    }
-
-    // TODO: http://anglebug.com/42262233 and http://anglebug.com/42262234
-    // Need to move logic of validating builtin varyings inside the for-loop above.
-    // This is because the built-in symbols `gl_ClipDistance` and `gl_CullDistance`
-    // can be redeclared in Geometry or Tessellation shaders as well.
-    const SharedCompiledShaderState &vertexShader   = mState.mAttachedShaders[ShaderType::Vertex];
-    const SharedCompiledShaderState &fragmentShader = mState.mAttachedShaders[ShaderType::Fragment];
-    if (vertexShader && fragmentShader &&
-        !LinkValidateBuiltInVaryings(vertexShader->outputVaryings, fragmentShader->inputVaryings,
-                                     vertexShader->shaderType, fragmentShader->shaderType,
-                                     vertexShader->shaderVersion, fragmentShader->shaderVersion,
-                                     mState.mInfoLog))
-    {
-        return false;
     }
 
     return true;
@@ -2189,9 +2313,9 @@ angle::Result Program::serialize(const Context *context)
 
     BinaryOutputStream stream;
 
-    stream.writeBytes(
+    stream.writeBytes(ANGLE_UNSAFE_TODO(
         angle::Span(reinterpret_cast<const uint8_t *>(angle::GetANGLEShaderProgramVersion()),
-                    angle::GetANGLEShaderProgramVersionHashSize()));
+                    angle::GetANGLEShaderProgramVersionHashSize())));
 
     stream.writeBool(angle::Is64Bit());
 
@@ -2258,14 +2382,70 @@ angle::Result Program::serialize(const Context *context)
     mProgram->save(context, &stream);
     ASSERT(mState.mExecutable->mPostLinkSubTasks.empty());
 
-    if (!mBinary.resize(stream.size()))
+    if (context->getFrontendFeatures().compressProgramBinaryBlob.enabled)
     {
-        ANGLE_PERF_WARNING(context->getState().getDebug(), GL_DEBUG_SEVERITY_LOW,
-                           "Failed to allocate enough memory to serialize a program. (%zu bytes)",
-                           stream.size());
-        return angle::Result::Stop;
+        const size_t uncompressedSize   = stream.size();
+        const uint8_t *uncompressedData = reinterpret_cast<const uint8_t *>(stream.data());
+        if (uncompressedSize > static_cast<size_t>(std::numeric_limits<GLsizei>::max()))
+        {
+            WARN() << "Program binary is too large to serialize (" << uncompressedSize
+                   << " bytes).";
+            return angle::Result::Stop;
+        }
+
+        // Compress the serialized payload directly into |mBinary|.
+        const uLong expectedCompressedSize =
+            zlib_internal::GzipExpectedCompressedSize(static_cast<uLong>(uncompressedSize));
+        if (!mBinary.resize(kProgramBinaryHeaderSize + expectedCompressedSize))
+        {
+            WARN() << "Failed to allocate enough memory to compress the expected blob size. ("
+                   << kProgramBinaryHeaderSize + expectedCompressedSize << " bytes).";
+            return angle::Result::Stop;
+        }
+
+        uLongf actualCompressedSize = expectedCompressedSize;
+        int zResult                 = zlib_internal::CompressHelper(
+            zlib_internal::GZIP, ANGLE_UNSAFE_BUFFERS(mBinary.data() + kProgramBinaryHeaderSize),
+            &actualCompressedSize, uncompressedData, static_cast<uLong>(uncompressedSize),
+            Z_BEST_SPEED, nullptr, nullptr);
+
+        if (zResult != Z_OK)
+        {
+            WARN() << "Failed to compress program binary (" << uncompressedSize
+                   << " bytes). Program binary will not be saved";
+            mBinary.destroy();
+            return angle::Result::Stop;
+        }
+
+        // Trim |mBinary| down to the header and the actual compressed data size.
+        ASSERT(actualCompressedSize <= expectedCompressedSize);
+        if (!mBinary.resize(kProgramBinaryHeaderSize + actualCompressedSize))
+        {
+            WARN() << "Failed to trim program binary to actual size. ("
+                   << kProgramBinaryHeaderSize + actualCompressedSize << " bytes).";
+            mBinary.destroy();
+            return angle::Result::Stop;
+        }
+
+        // Prepend the ProgramBinaryHeader.
+        ProgramBinaryHeader *header = reinterpret_cast<ProgramBinaryHeader *>(mBinary.data());
+        const uint32_t dataCRC      = angle::GenerateCRC32(uncompressedData, uncompressedSize);
+        header->setData(ProgramBinaryHeader::kProgramBinaryMagic, dataCRC,
+                        static_cast<uint64_t>(uncompressedSize));
     }
-    angle::SpanMemcpy(mBinary.span(), angle::Span(stream));
+    else
+    {
+        if (!mBinary.resize(stream.size()))
+        {
+            ANGLE_PERF_WARNING(
+                context->getState().getDebug(), GL_DEBUG_SEVERITY_LOW,
+                "Failed to allocate enough memory to serialize a program. (%zu bytes)",
+                stream.size());
+            return angle::Result::Stop;
+        }
+        angle::SpanMemcpy(mBinary.span(), angle::Span(stream));
+    }
+
     return angle::Result::Continue;
 }
 
@@ -2274,8 +2454,9 @@ bool Program::deserialize(const Context *context, BinaryInputStream &stream)
     std::vector<uint8_t> angleShaderProgramVersionString(
         angle::GetANGLEShaderProgramVersionHashSize());
     stream.readBytes(angleShaderProgramVersionString);
-    if (memcmp(angleShaderProgramVersionString.data(), angle::GetANGLEShaderProgramVersion(),
-               angleShaderProgramVersionString.size()) != 0)
+    if (ANGLE_UNSAFE_TODO(memcmp(angleShaderProgramVersionString.data(),
+                                 angle::GetANGLEShaderProgramVersion(),
+                                 angleShaderProgramVersionString.size())) != 0)
     {
         mState.mInfoLog << "Invalid program binary version.";
         return false;
@@ -2404,7 +2585,6 @@ void Program::cacheProgramBinaryIfNotAlready(const Context *context)
     ASSERT(mState.mExecutable->mPostLinkSubTasks.empty());
 
     // Save to the program cache.
-    std::lock_guard<angle::SimpleMutex> cacheLock(context->getProgramCacheMutex());
     MemoryProgramCache *cache = context->getMemoryProgramCache();
     // TODO: http://anglebug.com/42263141: Enable program caching for separable programs
     if (cache && !isSeparable() &&

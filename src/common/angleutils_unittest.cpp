@@ -6,9 +6,11 @@
 
 // angleutils_unittest.cpp: Unit tests for ANGLE's common utilities.
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 #include "common/angleutils.h"
+#include "common/span.h"
 
 #include <array>
 #include <condition_variable>
@@ -29,60 +31,101 @@ TEST(ArrayIndexString, MultipleArrayIndices)
     EXPECT_EQ("[56][34][12]", ArrayIndexString(indices));
 }
 
-// Tests that MakeStaticString is thread-safe.
-TEST(MakeStaticString, ThreadSafety)
+// Test that ArraySize works for C-style arrays and std::array.
+TEST(ArraySize, StandardUsage)
 {
-    constexpr size_t kThreadCount    = 16;
-    constexpr size_t kIterationCount = 1'000;
+    int cArray[5] = {0};
+    EXPECT_EQ(size_t(5), ArraySize(cArray));
 
-    std::array<std::thread, kThreadCount> threads;
+    std::array<int, 10> stdArray = {0};
+    EXPECT_EQ(size_t(10), ArraySize(stdArray));
+}
 
-    std::mutex mutex;
-    std::condition_variable condVar;
-    size_t readyCount = 0;
-
-    std::array<std::array<const char *, kIterationCount>, kThreadCount> results = {};
-
-    for (size_t i = 0; i < kThreadCount; ++i)
+// Test that Reversed iterates over a mutable std::vector in reverse order and allows
+// mutating elements in-place.
+TEST(Reversed, VectorAndMutation)
+{
+    std::vector<int> v = {3, 2, 1, 10, 5};
+    std::vector<int> result;
+    for (int &element : angle::Reversed(v))
     {
-        threads[i] = std::thread([&, i]() {
-            // Wait for all threads to start, so the following loop is as simultaneously
-            // executed as possible.
-            {
-                std::unique_lock<std::mutex> lock(mutex);
-                ++readyCount;
-                if (readyCount < kThreadCount)
-                {
-                    condVar.wait(lock, [&]() { return readyCount == kThreadCount; });
-                }
-                else
-                {
-                    condVar.notify_all();
-                }
-            }
-            for (size_t j = 0; j < kIterationCount; ++j)
-            {
-                results[i][j] = MakeStaticString("extension_" + std::to_string(j));
-            }
-        });
+        result.push_back(element);
+        element += 100;
     }
+    EXPECT_THAT(result, testing::ElementsAre(5, 10, 1, 2, 3));
+    EXPECT_THAT(v, testing::ElementsAre(103, 102, 101, 110, 105));
+}
 
-    for (size_t i = 0; i < kThreadCount; ++i)
+// Test that Reversed works with an empty std::vector.
+TEST(Reversed, EmptyVector)
+{
+    std::vector<int> v;
+    std::vector<int> result;
+    for (int element : angle::Reversed(v))
     {
-        threads[i].join();
+        result.push_back(element);
     }
+    EXPECT_TRUE(result.empty());
+}
 
-    // Verify all threads got valid, identical pointers for the same input strings.
-    for (size_t j = 0; j < kIterationCount; ++j)
+// Test that Reversed works with const containers.
+TEST(Reversed, ConstContainer)
+{
+    const std::vector<int> v = {3, 2, 1, 10, 5};
+    std::vector<int> result;
+    for (int element : angle::Reversed(v))
     {
-        EXPECT_NE(results[0][j], nullptr);
-        EXPECT_STREQ(results[0][j], ("extension_" + std::to_string(j)).c_str());
-        for (size_t i = 1; i < kThreadCount; ++i)
-        {
-            // Same input string should return the same interned pointer.
-            EXPECT_EQ(results[0][j], results[i][j]);
-        }
+        result.push_back(element);
     }
+    EXPECT_THAT(result, testing::ElementsAre(5, 10, 1, 2, 3));
+}
+
+// Test that Reversed works with std::array.
+TEST(Reversed, Array)
+{
+    std::array<int, 5> arr = {3, 2, 1, 10, 5};
+    std::vector<int> result;
+    for (int element : angle::Reversed(arr))
+    {
+        result.push_back(element);
+    }
+    EXPECT_THAT(result, testing::ElementsAre(5, 10, 1, 2, 3));
+}
+
+// Test that Reversed works with angle::Span.
+TEST(Reversed, Span)
+{
+    std::array<int, 5> arr = {3, 2, 1, 10, 5};
+    angle::Span<int> span(arr);
+    std::vector<int> result;
+    for (int element : angle::Reversed(span))
+    {
+        result.push_back(element);
+    }
+    EXPECT_THAT(result, testing::ElementsAre(5, 10, 1, 2, 3));
+}
+
+// Test that Reversed works with an empty angle::Span.
+TEST(Reversed, EmptySpan)
+{
+    angle::Span<int> span;
+    std::vector<int> result;
+    for (int element : angle::Reversed(span))
+    {
+        result.push_back(element);
+    }
+    EXPECT_TRUE(result.empty());
+}
+
+// Test that Reversed safely extends the lifetime of temporary rvalue containers.
+TEST(Reversed, TemporaryContainer)
+{
+    std::vector<int> result;
+    for (int element : angle::Reversed(std::vector<int>{3, 2, 1, 10, 5}))
+    {
+        result.push_back(element);
+    }
+    EXPECT_THAT(result, testing::ElementsAre(5, 10, 1, 2, 3));
 }
 
 }  // anonymous namespace

@@ -23,6 +23,7 @@
 #include "libANGLE/FramebufferAttachment.h"
 #include "libANGLE/Image.h"
 #include "libANGLE/Observer.h"
+#include "libANGLE/RefCountObject.h"
 #include "libANGLE/Stream.h"
 #include "libANGLE/angletypes.h"
 #include "libANGLE/formatutils.h"
@@ -47,6 +48,12 @@ class MemoryObject;
 class Sampler;
 class State;
 class Texture;
+
+enum class EnsureInitializedLevels
+{
+    BaseOnly,
+    AllEnabledLevels,
+};
 
 constexpr GLuint kInitialMaxLevel = 1000;
 
@@ -113,6 +120,10 @@ class TextureState final : private angle::NonCopyable
 
     // Returns the value called "q" in the GLES 3.0.4 spec section 3.8.10.
     GLuint getMipmapMaxLevel() const;
+
+    // Used by validation, returns the number of possible mip levels for this texture type based on
+    // level 0's definition.
+    GLuint getMaxPossibleMipmapLevelsFromLevelZero() const;
 
     // Returns true if base level changed.
     bool setBaseLevel(GLuint baseLevel);
@@ -181,9 +192,18 @@ class TextureState final : private angle::NonCopyable
 
     // Return the enabled mipmap level count.
     GLuint getEnabledLevelCount() const;
+    GLuint getCompatibleLevelCount(GLuint baseLevel,
+                                   GLuint maxLevel,
+                                   bool *anyIncompatibleLevelOut) const;
 
     bool getImmutableFormat() const { return mImmutableFormat; }
     GLuint getImmutableLevels() const { return mImmutableLevels; }
+    bool anyLevelsDefinedAtOrAbove(GLuint level, GLuint maxLevel) const;
+    bool isCompatibleWithLevelZero(GLint level,
+                                   GLsizei width,
+                                   GLsizei height,
+                                   GLsizei depth,
+                                   const InternalFormat &format) const;
 
     const std::vector<ImageDesc> &getImageDescs() const { return mImageDescs; }
 
@@ -200,6 +220,28 @@ class TextureState final : private angle::NonCopyable
     const FoveationState &getFoveationState() const { return mFoveationState; }
 
     GLenum getSurfaceCompressionFixedRate() const { return mCompressionFixedRate; }
+
+    const egl::ImageSourceAttributes &getEGLImageSourceAttributes() const
+    {
+        return mEGLImageSourceAttributes;
+    }
+
+    OwnerImageIndex toOwnerIndex(const ImageIndex &index) const
+    {
+        return mEGLImageSourceAttributes.toOwnerIndex(index);
+    }
+    OwnerLevel toOwnerLevel(LevelIndex level) const
+    {
+        return mEGLImageSourceAttributes.toOwnerLevel(level);
+    }
+    OwnerLayer toOwnerLayer(LayerIndex layer) const
+    {
+        return mEGLImageSourceAttributes.toOwnerLayer(layer);
+    }
+    OwnerLayer toOwnerDepth(const Offset &offset) const
+    {
+        return mEGLImageSourceAttributes.toOwnerDepth(offset);
+    }
 
   private:
     // Texture needs access to the ImageDesc functions.
@@ -300,6 +342,12 @@ class TextureState final : private angle::NonCopyable
     // GL_EXT_texture_compression_astc_decode_mode
     // GL_EXT_texture_compression_astc_decode_mode_rgb9e5
     GLenum mAstcDecodePrecision;
+
+    // |mEGLImageSourceAttributes.type| is only valid if this texture is an "EGLImage target" and
+    // the associated EGL Image was originally sourced from an OpenGL texture.  Such EGL Images can
+    // be a slice of the underlying resource.  The level and layer offset are used to track the
+    // location of the slice.
+    egl::ImageSourceAttributes mEGLImageSourceAttributes;
 };
 
 bool operator==(const TextureState &a, const TextureState &b);
@@ -420,8 +468,8 @@ class Texture final : public RefCountObject<TextureID>,
     void setBorderColor(const Context *context, const ColorGeneric &color);
     const ColorGeneric &getBorderColor() const;
 
-    angle::Result setBuffer(const Context *context, gl::Buffer *buffer, GLenum internalFormat);
-    angle::Result setBufferRange(const Context *context,
+    angle::Result setBuffer(Context *context, gl::Buffer *buffer, GLenum internalFormat);
+    angle::Result setBufferRange(Context *context,
                                  gl::Buffer *buffer,
                                  GLenum internalFormat,
                                  GLintptr offset,
@@ -519,17 +567,14 @@ class Texture final : public RefCountObject<TextureID>,
 
     angle::Result copyRenderbufferSubData(Context *context,
                                           const gl::Renderbuffer *srcBuffer,
-                                          GLint srcLevel,
                                           GLint srcX,
                                           GLint srcY,
-                                          GLint srcZ,
                                           GLint dstLevel,
                                           GLint dstX,
                                           GLint dstY,
                                           GLint dstZ,
                                           GLsizei srcWidth,
-                                          GLsizei srcHeight,
-                                          GLsizei srcDepth);
+                                          GLsizei srcHeight);
 
     angle::Result copyTextureSubData(Context *context,
                                      const gl::Texture *srcTexture,
@@ -641,6 +686,10 @@ class Texture final : public RefCountObject<TextureID>,
     bool isSamplerComplete(const Context *context, const Sampler *optionalSampler);
     bool isSamplerCompleteForCopyImage(const Context *context,
                                        const Sampler *optionalSampler) const;
+    // Check the rules in Framebuffer Attachment Completeness sections, excluding those related to
+    // framebuffer layers.  If a texture is immutable, always returns true, otherwise checks
+    // cube-completeness, mip-completeness, etc, if necessary.
+    bool isFramebufferAttachmentComplete(GLuint attachmentMipLevel, const char **error) const;
 
     GLenum getImplementationColorReadFormat(const Context *context) const;
     GLenum getImplementationColorReadType(const Context *context) const;
@@ -686,10 +735,8 @@ class Texture final : public RefCountObject<TextureID>,
     // Used specifically for FramebufferAttachmentObject.
     GLuint getId() const override;
 
-    GLuint getNativeID() const;
-
     // Needed for robust resource init.
-    angle::Result ensureInitialized(const Context *context);
+    angle::Result ensureInitialized(const Context *context, EnsureInitializedLevels levels);
     InitState initState(GLenum binding, const ImageIndex &imageIndex) const override;
     InitState initState() const { return mState.mInitState; }
     void setInitState(GLenum binding, const ImageIndex &imageIndex, InitState initState) override;
@@ -697,16 +744,18 @@ class Texture final : public RefCountObject<TextureID>,
 
     bool isBoundToFramebuffer(rx::UniqueSerial framebufferSerial) const
     {
-        for (size_t index = 0; index < mBoundFramebufferSerials.size(); ++index)
+        for (rx::UniqueSerial boundFramebufferSerial : mBoundFramebufferSerials)
         {
-            if (mBoundFramebufferSerials[index] == framebufferSerial)
+            if (boundFramebufferSerial == framebufferSerial)
+            {
                 return true;
+            }
         }
 
         return false;
     }
 
-    bool isEGLImageSource(const ImageIndex &index) const;
+    bool isEGLImageSource(const OwnerImageIndex &index) const;
 
     bool isDepthOrStencil() const
     {
@@ -807,6 +856,8 @@ class Texture final : public RefCountObject<TextureID>,
                                         TextureType type,
                                         GLuint levels,
                                         egl::Image *imageTarget);
+    angle::Result orphanImages(const gl::Context *context,
+                               egl::RefCountObjectReleaser<egl::Image> *outReleaseImage);
 
     void signalDirtyState(size_t dirtyBit);
 

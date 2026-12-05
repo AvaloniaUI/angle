@@ -6,11 +6,11 @@
 // vk_helpers:
 //   Helper utility classes that manage Vulkan resources.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/vulkan/vk_helpers.h"
+
+#include <array>
+
+#include "common/unsafe_buffers.h"
 
 #include "common/aligned_memory.h"
 #include "common/utilities.h"
@@ -57,6 +57,10 @@ constexpr VkMemoryAllocateFlagsInfo kMemoryAllocateDeviceAddressFlags = {
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
     0};
 
+// Start from 1 to be able to encode invalidate as if it happens before clear loadOp.
+// See RenderPassAttachment::restoreContentAfterClear() for details.
+constexpr uint32_t kInitialCmdCount = 1;
+
 EventStage GetImageAccessEventStage(Renderer *renderer, ImageAccess imageAccess)
 {
     const ImageMemoryBarrierData &barrierData = renderer->getImageMemoryBarrierData(imageAccess);
@@ -68,13 +72,13 @@ bool HasBothDepthAndStencilAspects(VkImageAspectFlags aspectFlags)
     return IsMaskFlagSet(aspectFlags, kDepthStencilAspects);
 }
 
-uint8_t GetContentDefinedLayerRangeBits(uint32_t layerStart,
+uint8_t GetContentDefinedLayerRangeBits(gl::OwnerLayer layerStart,
                                         uint32_t layerCount,
                                         uint32_t maxLayerCount)
 {
     uint8_t layerRangeBits = layerCount >= maxLayerCount ? static_cast<uint8_t>(~0u)
                                                          : angle::BitMask<uint8_t>(layerCount);
-    layerRangeBits <<= layerStart;
+    layerRangeBits <<= layerStart.get();
 
     return layerRangeBits;
 }
@@ -85,14 +89,39 @@ uint32_t GetImageLayerCountForView(const ImageHelper &image)
     return image.getExtents().depth > 1 ? image.getExtents().depth : image.getLayerCount();
 }
 
+bool IsClearValueEqual(VkImageAspectFlags aspect, const VkClearValue &a, const VkClearValue &b)
+{
+    if (aspect & VK_IMAGE_ASPECT_COLOR_BIT)
+    {
+        return ANGLE_UNSAFE_TODO(memcmp(&a.color, &b.color, sizeof(VkClearColorValue))) == 0;
+    }
+
+    bool depthEqual   = true;
+    bool stencilEqual = true;
+    if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+    {
+        depthEqual = (a.depthStencil.depth == b.depthStencil.depth);
+    }
+    if (aspect & VK_IMAGE_ASPECT_STENCIL_BIT)
+    {
+        stencilEqual = (a.depthStencil.stencil == b.depthStencil.stencil);
+    }
+    return depthEqual && stencilEqual;
+}
+
+void ReleaseImageView(ImageView *imageView, GarbageObjects *garbage)
+{
+    if (imageView->valid())
+    {
+        garbage->emplace_back(GetGarbage(imageView));
+    }
+}
+
 void ReleaseImageViews(ImageViewVector *imageViewVector, GarbageObjects *garbage)
 {
     for (ImageView &imageView : *imageViewVector)
     {
-        if (imageView.valid())
-        {
-            garbage->emplace_back(GetGarbage(&imageView));
-        }
+        ReleaseImageView(&imageView, garbage);
     }
     imageViewVector->clear();
 }
@@ -113,10 +142,7 @@ void ReleaseLayerLevelImageViews(LayerLevelImageViewVector *imageViewVector,
     {
         for (ImageView &imageView : layerViews)
         {
-            if (imageView.valid())
-            {
-                garbage->emplace_back(GetGarbage(&imageView));
-            }
+            ReleaseImageView(&imageView, garbage);
         }
     }
     imageViewVector->clear();
@@ -139,10 +165,7 @@ void ReleaseSubresourceImageViews(SubresourceImageViewMap *imageViews, GarbageOb
     for (auto &iter : *imageViews)
     {
         std::unique_ptr<ImageView> &imageView = iter.second;
-        if (imageView->valid())
-        {
-            garbage->emplace_back(GetGarbage(imageView.get()));
-        }
+        ReleaseImageView(imageView.get(), garbage);
     }
     imageViews->clear();
 }
@@ -173,7 +196,7 @@ ImageView *GetLevelImageView(ImageViewVector *imageViews, LevelIndex levelVk, ui
 
 ImageView *GetLevelLayerImageView(LayerLevelImageViewVector *imageViews,
                                   LevelIndex levelVk,
-                                  uint32_t layer,
+                                  LayerIndex layer,
                                   uint32_t levelCount,
                                   uint32_t layerCount)
 {
@@ -184,9 +207,9 @@ ImageView *GetLevelLayerImageView(LayerLevelImageViewVector *imageViews,
     {
         imageViews->resize(layerCount);
     }
-    ASSERT(imageViews->size() > layer);
+    ASSERT(imageViews->size() > layer.get());
 
-    return GetLevelImageView(&(*imageViews)[layer], levelVk, levelCount);
+    return GetLevelImageView(&(*imageViews)[layer.get()], levelVk, levelCount);
 }
 
 // Special rules apply to VkBufferImageCopy with depth/stencil. The components are tightly packed
@@ -223,8 +246,7 @@ const angle::Format &GetDepthStencilImageToBufferFormat(const angle::Format &ima
     }
 }
 
-VkClearValue GetRobustResourceClearValue(const angle::Format &intendedFormat,
-                                         const angle::Format &actualFormat)
+VkClearValue GetRobustResourceClearValue(const angle::Format &intendedFormat)
 {
     VkClearValue clearValue = {};
     if (intendedFormat.hasDepthOrStencilBits())
@@ -233,7 +255,7 @@ VkClearValue GetRobustResourceClearValue(const angle::Format &intendedFormat,
     }
     else
     {
-        clearValue.color = HasEmulatedImageChannels(intendedFormat, actualFormat)
+        clearValue.color = !intendedFormat.isBlock && intendedFormat.alphaBits == 0
                                ? kEmulatedInitColorValue
                                : kRobustInitColorValue;
     }
@@ -367,15 +389,13 @@ bool IsClearOfAllChannels(UpdateSource updateSource)
 template <typename Offset, typename Extent>
 gl::Box MakeUpdateBoundingBox(const Offset &offset,
                               const Extent &extents,
-                              uint32_t layerIndex,
+                              gl::OwnerLayer layerIndex,
                               uint32_t layerCount)
 {
     gl::Box updateBoundingBox = {offset, extents};
-    if (layerIndex > 0 || layerCount > 1)
-    {
-        updateBoundingBox.z     = layerIndex;
-        updateBoundingBox.depth = layerCount;
-    }
+    // 3D-image updates use the layer index/count for z/depth.
+    updateBoundingBox.z     = layerIndex.get();
+    updateBoundingBox.depth = layerCount;
     return updateBoundingBox;
 }
 
@@ -412,32 +432,48 @@ angle::Result InitDynamicDescriptorPool(ErrorContext *context,
 
 bool IsAnyLayout(VkImageLayout needle, const VkImageLayout *haystack, uint32_t haystackCount)
 {
-    const VkImageLayout *haystackEnd = haystack + haystackCount;
+    const VkImageLayout *haystackEnd = ANGLE_UNSAFE_TODO(haystack + haystackCount);
     return std::find(haystack, haystackEnd, needle) != haystackEnd;
 }
 
-gl::TexLevelMask AggregateSkipLevels(const gl::CubeFaceArray<gl::TexLevelMask> &skipLevels)
+gl::TexLevelMask AggregateSkipLevelsAnyFaceSkipped(const ImageSkipLevels &skipLevels)
 {
-    gl::TexLevelMask skipLevelsAllFaces = skipLevels[0];
-    for (size_t face = 1; face < gl::kCubeFaceCount; ++face)
+    gl::TexLevelMask skipLevelsAnyFace = skipLevels.skip[0];
+    if (skipLevels.isCubeMap)
     {
-        skipLevelsAllFaces |= skipLevels[face];
+        for (size_t face = 1; face < gl::kCubeFaceCount; ++face)
+        {
+            skipLevelsAnyFace |= skipLevels.skip[face];
+        }
+    }
+    return skipLevelsAnyFace;
+}
+
+gl::TexLevelMask AggregateSkipLevelsAllFacesSkipped(const ImageSkipLevels &skipLevels)
+{
+    gl::TexLevelMask skipLevelsAllFaces = skipLevels.skip[0];
+    if (skipLevels.isCubeMap)
+    {
+        for (size_t face = 1; face < gl::kCubeFaceCount; ++face)
+        {
+            skipLevelsAllFaces &= skipLevels.skip[face];
+        }
     }
     return skipLevelsAllFaces;
 }
 
 // Get layer mask for a particular image level.
-ImageLayerWriteMask GetImageLayerWriteMask(uint32_t layerStart, uint32_t layerCount)
+ImageLayerWriteMask GetImageLayerWriteMask(gl::OwnerLayer layerStart, uint32_t layerCount)
 {
     ImageLayerWriteMask layerMask = angle::BitMask<uint64_t>(layerCount);
-    uint32_t rotateShift          = layerStart % kMaxParallelLayerWrites;
+    uint32_t rotateShift          = layerStart.get() % kMaxParallelLayerWrites;
     layerMask = (layerMask << rotateShift) | (layerMask >> (kMaxParallelLayerWrites - rotateShift));
     return layerMask;
 }
 
-ImageSubresourceRange MakeImageSubresourceReadRange(gl::LevelIndex level,
+ImageSubresourceRange MakeImageSubresourceReadRange(gl::OwnerLevel level,
                                                     uint32_t levelCount,
-                                                    uint32_t layer,
+                                                    gl::OwnerLayer layer,
                                                     LayerMode layerMode,
                                                     ImageViewColorspace readColorspace,
                                                     ImageViewColorspace writeColorspace)
@@ -446,7 +482,7 @@ ImageSubresourceRange MakeImageSubresourceReadRange(gl::LevelIndex level,
 
     SetBitField(range.level, level.get());
     SetBitField(range.levelCount, levelCount);
-    SetBitField(range.layer, layer);
+    SetBitField(range.layer, layer.get());
     SetBitField(range.layerMode, layerMode);
     SetBitField(range.readColorspace, readColorspace == ImageViewColorspace::SRGB ? 1 : 0);
     SetBitField(range.writeColorspace, writeColorspace == ImageViewColorspace::SRGB ? 1 : 0);
@@ -454,8 +490,8 @@ ImageSubresourceRange MakeImageSubresourceReadRange(gl::LevelIndex level,
     return range;
 }
 
-ImageSubresourceRange MakeImageSubresourceDrawRange(gl::LevelIndex level,
-                                                    uint32_t layer,
+ImageSubresourceRange MakeImageSubresourceDrawRange(gl::OwnerLevel level,
+                                                    gl::OwnerLayer layer,
                                                     LayerMode layerMode,
                                                     ImageViewColorspace readColorspace,
                                                     ImageViewColorspace writeColorspace)
@@ -464,7 +500,7 @@ ImageSubresourceRange MakeImageSubresourceDrawRange(gl::LevelIndex level,
 
     SetBitField(range.level, level.get());
     SetBitField(range.levelCount, 1);
-    SetBitField(range.layer, layer);
+    SetBitField(range.layer, layer.get());
     SetBitField(range.layerMode, layerMode);
     SetBitField(range.readColorspace, readColorspace == ImageViewColorspace::SRGB ? 1 : 0);
     SetBitField(range.writeColorspace, writeColorspace == ImageViewColorspace::SRGB ? 1 : 0);
@@ -497,7 +533,7 @@ void GetVkClearDepthStencilValueFromBytes(uint8_t *intendedData,
     double depthValue  = 0;
 
     intendedFormat.pixelReadFunction(intendedData, reinterpret_cast<uint8_t *>(dsData));
-    memcpy(&depthValue, &dsData[0], sizeof(double));
+    ANGLE_UNSAFE_TODO(memcpy(&depthValue, &dsData[0], sizeof(double)));
     clearValueOut->depthStencil.depth   = static_cast<float>(depthValue);
     clearValueOut->depthStencil.stencil = dsData[2];
 }
@@ -544,8 +580,13 @@ constexpr VkImageUsageFlags kQCOMTileMemoryAllowedImageUsageBits =
     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 
-// Returns true if it is compatible with VK_QCOM_tile_memory_heap
-bool IsTileMemoryCompatible(const vk::Renderer *renderer, const VkImageCreateInfo &createInfo)
+// Returns true if it is compatible with VK_QCOM_tile_memory_heap.
+// If compatible and |transferSrcSupported| is non-null, also probes whether
+// TRANSFER_SRC_BIT can be combined with tile memory for this format, and sets
+// *transferSrcSupported accordingly.
+bool IsTileMemoryCompatible(const vk::Renderer *renderer,
+                            const VkImageCreateInfo &createInfo,
+                            bool *transferSrcSupported)
 {
     // First check general conditions specified in
     // https://github.com/KhronosGroup/Vulkan-Docs/blob/main/proposals/VK_QCOM_tile_memory_heap.adoc
@@ -564,6 +605,17 @@ bool IsTileMemoryCompatible(const vk::Renderer *renderer, const VkImageCreateInf
             renderer, createInfo.format, createInfo.imageType, createInfo.tiling, usage,
             createInfo.flags, nullptr, nullptr,
             vk::ImageHelper::FormatSupportCheck::OnlyQuerySuccess);
+
+        if (compatible && transferSrcSupported != nullptr)
+        {
+            // Probe whether TRANSFER_SRC_BIT is also supported alongside tile memory.
+            // If so, vkCmdCopyImage can be used during fallback instead of a shader-based blit.
+            VkImageUsageFlags transferSrcUsage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            *transferSrcSupported              = vk::ImageHelper::FormatSupportsUsage(
+                renderer, createInfo.format, createInfo.imageType, createInfo.tiling,
+                transferSrcUsage, createInfo.flags, nullptr, nullptr,
+                vk::ImageHelper::FormatSupportCheck::OnlyQuerySuccess);
+        }
     }
 
     return compatible;
@@ -596,7 +648,8 @@ void DeriveImageViewFormatsFromExternalCreateInfo(const void *externalCreateInfo
 
         for (uint32_t i = 0; i < imageFormatListCreateInfo->viewFormatCount; i++)
         {
-            imageFormats->push_back(*(imageFormatListCreateInfo->pViewFormats + i));
+            imageFormats->push_back(
+                *(ANGLE_UNSAFE_TODO(imageFormatListCreateInfo->pViewFormats + i)));
         }
     }
 }
@@ -698,8 +751,8 @@ RenderPassAttachment::RenderPassAttachment()
 }
 
 void RenderPassAttachment::init(ImageHelper *image,
-                                gl::LevelIndex levelIndex,
-                                uint32_t layerIndex,
+                                gl::OwnerLevel levelIndex,
+                                gl::OwnerLayer layerIndex,
                                 uint32_t layerCount,
                                 VkImageAspectFlagBits aspect)
 {
@@ -719,33 +772,40 @@ void RenderPassAttachment::reset()
     mAccess = ResourceAccess::Unused;
 
     mInvalidatedCmdCount = kInfiniteCmdCount;
-    mDisabledCmdCount    = kInfiniteCmdCount;
+    mDisabledCmdCount    = 0;
+    mClearedCmdCount     = kInfiniteCmdCount;
+    mClearValue          = {};
     mInvalidateArea      = gl::Rectangle();
 }
 
 void RenderPassAttachment::onAccess(ResourceAccess access, uint32_t currentCmdCount)
 {
+    ASSERT(currentCmdCount >= mDisabledCmdCount || mDisabledCmdCount == kInfiniteCmdCount);
+
     // Update the access for optimizing this render pass's loadOp
     UpdateAccess(&mAccess, access);
 
-    // Update the invalidate state for optimizing this render pass's storeOp
-    if (onAccessImpl(access, currentCmdCount))
+    if (HasResourceWriteAccess(access))
     {
-        // The attachment is no longer invalid, so restore its content.
-        restoreContent();
+        // This will reset any invalidate or clear status after the next write command.
+        mDisabledCmdCount = kInfiniteCmdCount;
+    }
+    else if (mDisabledCmdCount == kInfiniteCmdCount)
+    {
+        // Disable only if was not already disabled.
+        // Required to freeze any current invalidate or clear status.
+        mDisabledCmdCount = currentCmdCount;
     }
 }
 
 void RenderPassAttachment::invalidate(const gl::Rectangle &invalidateArea,
-                                      bool isAttachmentEnabled,
                                       uint32_t currentCmdCount)
 {
     // Keep track of the command count in the render pass at the time of invalidation.  If there are
     // more commands in the future, invalidate must be undone.
-    mInvalidatedCmdCount = currentCmdCount;
+    mInvalidatedCmdCount = getWrittenCmdCount(currentCmdCount);
 
-    // Also track the command count if the attachment is currently disabled.
-    mDisabledCmdCount = isAttachmentEnabled ? kInfiniteCmdCount : currentCmdCount;
+    // The disabled command count is tracked by onAccess() and setClearedImpl() methods.
 
     // Set/extend the invalidate area.
     ExtendRenderPassInvalidateArea(invalidateArea, &mInvalidateArea);
@@ -780,11 +840,13 @@ void RenderPassAttachment::finalizeLoadStore(ErrorContext *context,
     const bool notLoaded = *loadOp == RenderPassLoadOp::DontCare && !hasUnresolveAttachment;
     if (isInvalidated(currentCmdCount) || (notLoaded && !HasResourceWriteAccess(mAccess)))
     {
+        ASSERT(!hasWriteAfterInvalidate(currentCmdCount));
         *storeOp          = RenderPassStoreOp::DontCare;
         *isInvalidatedOut = true;
     }
     else if (hasWriteAfterInvalidate(currentCmdCount))
     {
+        ASSERT(HasResourceWriteAccess(mAccess) || mInvalidatedCmdCount < kInitialCmdCount);
         // The attachment was invalidated, but is now valid.  Let the image know the contents are
         // now defined so a future render pass would use loadOp=LOAD.
         restoreContent();
@@ -815,9 +877,13 @@ void RenderPassAttachment::finalizeLoadStore(ErrorContext *context,
                     // afterwards)
                     break;
                 case RenderPassLoadOp::Load:
-                    // Make sure the attachment is neither loaded nor stored (as it's neither used
-                    // nor invalidated), if possible.
-                    if (supportsLoadStoreOpNone)
+                    // If the render pass has an active subpass resolve attachment, keep loadOp
+                    // as Load so the resolve operation can read the source data; Otherwise,
+                    // loadOp can be optimized to None.
+                    // storeOp can still be optimized to None regardless of active subpass resolve
+                    // attachment, because the attachment was not modified (mAccess ==
+                    // ResourceAccess::Unused)
+                    if (supportsLoadStoreOpNone && !hasResolveAttachment)
                     {
                         *loadOp = RenderPassLoadOp::None;
                     }
@@ -830,15 +896,16 @@ void RenderPassAttachment::finalizeLoadStore(ErrorContext *context,
                     // loadOp=DontCare should be covered by storeOp=DontCare below.
                     break;
                 case RenderPassLoadOp::None:
+                    break;
                 default:
-                    // loadOp=None is never decided upfront.
                     UNREACHABLE();
                     break;
             }
         }
     }
 
-    if (mAccess == ResourceAccess::Unused || (mAccess == ResourceAccess::ReadOnly && notLoaded))
+    if ((mAccess == ResourceAccess::Unused && !hasUnresolveAttachment) ||
+        (mAccess == ResourceAccess::ReadOnly && notLoaded))
     {
         // If we are loading or clearing the attachment, but the attachment has not been used,
         // and the data has also not been stored back into attachment, then just skip the
@@ -852,7 +919,8 @@ void RenderPassAttachment::finalizeLoadStore(ErrorContext *context,
             (*loadOp == RenderPassLoadOp::Load || *loadOp == RenderPassLoadOp::Clear);
         if (*storeOp == RenderPassStoreOp::DontCare && !attachmentNeedsToBeResolved)
         {
-            if (supportsLoadStoreOpNone && !isInvalidated(currentCmdCount))
+            ASSERT(*loadOp != RenderPassLoadOp::None);
+            if (supportsLoadStoreOpNone && *loadOp == RenderPassLoadOp::DontCare)
             {
                 *loadOp  = RenderPassLoadOp::None;
                 *storeOp = RenderPassStoreOp::None;
@@ -883,52 +951,93 @@ void RenderPassAttachment::restoreContent()
     }
 }
 
+uint32_t RenderPassAttachment::getWrittenCmdCount(uint32_t currentCmdCount) const
+{
+    ASSERT(currentCmdCount != kInfiniteCmdCount);
+    ASSERT(currentCmdCount >= mDisabledCmdCount || mDisabledCmdCount == kInfiniteCmdCount);
+    return std::min(mDisabledCmdCount, currentCmdCount);
+}
+
 bool RenderPassAttachment::hasWriteAfterInvalidate(uint32_t currentCmdCount) const
 {
-    return (mInvalidatedCmdCount != kInfiniteCmdCount &&
-            std::min(mDisabledCmdCount, currentCmdCount) != mInvalidatedCmdCount);
+    ASSERT(mInvalidatedCmdCount == kInfiniteCmdCount ||
+           getWrittenCmdCount(currentCmdCount) >= mInvalidatedCmdCount);
+    return getWrittenCmdCount(currentCmdCount) > mInvalidatedCmdCount;
 }
 
 bool RenderPassAttachment::isInvalidated(uint32_t currentCmdCount) const
 {
-    return mInvalidatedCmdCount != kInfiniteCmdCount &&
-           std::min(mDisabledCmdCount, currentCmdCount) == mInvalidatedCmdCount;
+    ASSERT(mInvalidatedCmdCount == kInfiniteCmdCount ||
+           getWrittenCmdCount(currentCmdCount) >= mInvalidatedCmdCount);
+    return getWrittenCmdCount(currentCmdCount) == mInvalidatedCmdCount;
 }
 
-bool RenderPassAttachment::onAccessImpl(ResourceAccess access, uint32_t currentCmdCount)
+void RenderPassAttachment::setClearLoadOp(const VkClearValue &clearValue)
 {
-    if (mInvalidatedCmdCount == kInfiniteCmdCount)
-    {
-        // If never invalidated or no longer invalidated, return early.
-        return false;
-    }
-    if (HasResourceWriteAccess(access))
-    {
-        // Drawing to this attachment is being enabled.  Assume that drawing will immediately occur
-        // after this attachment is enabled, and that means that the attachment will no longer be
-        // invalidated.
-        mInvalidatedCmdCount = kInfiniteCmdCount;
-        mDisabledCmdCount    = kInfiniteCmdCount;
-        // Return true to indicate that the store op should remain STORE and that
-        // mVkImageContentDefined should be set to true;
-        return true;
-    }
-    // Drawing to this attachment is being disabled.
-    if (hasWriteAfterInvalidate(currentCmdCount))
-    {
-        // The attachment was previously drawn while enabled, and so is no longer invalidated.
-        mInvalidatedCmdCount = kInfiniteCmdCount;
-        mDisabledCmdCount    = kInfiniteCmdCount;
-        // Return true to indicate that the store op should remain STORE and that
-        // mVkImageContentDefined should be set to true;
-        return true;
-    }
+    // We must not attempt to set clear load op if there was any write access.
+    ASSERT(!HasResourceWriteAccess(mAccess));
+    ASSERT(mDisabledCmdCount <= kInitialCmdCount);
+    ASSERT(mClearedCmdCount == kInitialCmdCount || mClearedCmdCount == kInfiniteCmdCount);
+    // Attachment is disabled at the renderpass start until it is explicitly enabled.
+    constexpr AttachmentClearFlags kAttachmentDisabled;
+    setClearedImpl(kAttachmentDisabled, kInitialCmdCount, clearValue);
+}
 
-    // Use the latest CmdCount at the start of being disabled.  At the end of the render pass,
-    // cmdCountDisabled is <= the actual command count, and so it's compared with
-    // cmdCountInvalidated.  If the same, the attachment is still invalidated.
-    mDisabledCmdCount = currentCmdCount;
+void RenderPassAttachment::setCleared(AttachmentClearFlags flags,
+                                      uint32_t clearedCmdCount,
+                                      const VkClearValue &clearValue)
+{
+    ASSERT(clearedCmdCount > mClearedCmdCount || mClearedCmdCount == kInfiniteCmdCount);
+    // The onAccess() call is expected to reset the disabled command count.
+    ASSERT(mDisabledCmdCount == kInfiniteCmdCount);
+    // Clear is a write operation which still may happen (for depth and stencil) when attachment is
+    // disabled for draw (the test is disabled but not masked out).
+    ASSERT(flags[AttachmentClearFlag::Enabled] || (mAspect & IMAGE_ASPECT_DEPTH_STENCIL) != 0);
+    setClearedImpl(flags, clearedCmdCount, clearValue);
+}
+
+void RenderPassAttachment::setClearedImpl(AttachmentClearFlags flags,
+                                          uint32_t clearedCmdCount,
+                                          const VkClearValue &clearValue)
+{
+    if (!flags[AttachmentClearFlag::Enabled])
+    {
+        // Always update the disabled command count since clear is a write operation.
+        mDisabledCmdCount = clearedCmdCount;
+    }
+    mClearedCmdCount = clearedCmdCount;
+    mClearValue      = clearValue;
+}
+
+bool RenderPassAttachment::isAttachmentCleared(uint32_t currentCmdCount) const
+{
+    ASSERT(mClearedCmdCount == kInfiniteCmdCount ||
+           getWrittenCmdCount(currentCmdCount) >= mClearedCmdCount);
+    return getWrittenCmdCount(currentCmdCount) == mClearedCmdCount;
+}
+
+bool RenderPassAttachment::handleRedundantClear(uint32_t currentCmdCount,
+                                                const VkClearValue &clearValue)
+{
+    if (isAttachmentCleared(currentCmdCount) && IsClearValueEqual(mAspect, mClearValue, clearValue))
+    {
+        restoreContentAfterClear(currentCmdCount);
+        return true;
+    }
     return false;
+}
+
+void RenderPassAttachment::restoreContentAfterClear(uint32_t currentCmdCount)
+{
+    ASSERT(isAttachmentCleared(currentCmdCount));
+    ASSERT(mInvalidatedCmdCount == kInfiniteCmdCount || mClearedCmdCount >= mInvalidatedCmdCount);
+    if (mClearedCmdCount == mInvalidatedCmdCount)
+    {
+        ASSERT(mInvalidatedCmdCount > 0);
+        --mInvalidatedCmdCount;
+        ASSERT(hasWriteAfterInvalidate(currentCmdCount));
+    }
+    ASSERT(!isInvalidated(currentCmdCount));
 }
 
 // CommandBufferHelperCommon implementation.
@@ -938,9 +1047,7 @@ CommandBufferHelperCommon::CommandBufferHelperCommon()
 
 CommandBufferHelperCommon::~CommandBufferHelperCommon() {}
 
-void CommandBufferHelperCommon::initializeImpl()
-{
-}
+void CommandBufferHelperCommon::initializeImpl() {}
 
 void CommandBufferHelperCommon::resetImpl(ErrorContext *context)
 {
@@ -950,6 +1057,9 @@ void CommandBufferHelperCommon::resetImpl(ErrorContext *context)
 
     ASSERT(mRefCountedEvents.empty());
     ASSERT(mRefCountedEventCollector.empty());
+
+    ASSERT(mPipelineBarriers.isEmpty());
+    ASSERT(mEventBarriers.isEmpty());
 }
 
 template <class DerivedT>
@@ -1031,18 +1141,23 @@ void CommandBufferHelperCommon::bufferWrite(Context *context,
 {
     VkPipelineStageFlags writePipelineStageFlags =
         GetBufferMemoryBarrierData(writeStage).pipelineStageFlags;
-    bufferWriteImpl(context, writeAccessType, writePipelineStageFlags, writeStage, buffer);
+    bufferWriteImpl(context, writeAccessType, writePipelineStageFlags, writeStage, buffer,
+                    kNoMemoryBarrierBits);
+    retainResourceForWrite(buffer);
 }
 
 void CommandBufferHelperCommon::bufferWrite(Context *context,
                                             VkAccessFlags writeAccessType,
                                             const gl::ShaderBitSet &writeShaderStages,
-                                            BufferHelper *buffer)
+                                            BufferHelper *buffer,
+                                            const GLbitfield memoryBarrierBits)
 {
     VkPipelineStageFlags writePipelineStageFlags =
         ConvertShaderBitSetToVkPipelineStageFlags(writeShaderStages);
     PipelineStage firstWriteStage = GetPipelineStage(writeShaderStages.first());
-    bufferWriteImpl(context, writeAccessType, writePipelineStageFlags, firstWriteStage, buffer);
+    bufferWriteImpl(context, writeAccessType, writePipelineStageFlags, firstWriteStage, buffer,
+                    memoryBarrierBits);
+    retainResourceForWrite(buffer);
 }
 
 void CommandBufferHelperCommon::bufferRead(Context *context,
@@ -1052,20 +1167,23 @@ void CommandBufferHelperCommon::bufferRead(Context *context,
 {
     VkPipelineStageFlags readPipelineStageFlags =
         GetBufferMemoryBarrierData(readStage).pipelineStageFlags;
-    bufferReadImpl(context, readAccessType, readPipelineStageFlags, readStage, buffer);
+    bufferReadImpl(context, readAccessType, readPipelineStageFlags, readStage, buffer,
+                   kNoMemoryBarrierBits);
 }
 
 void CommandBufferHelperCommon::bufferRead(Context *context,
                                            VkAccessFlags readAccessType,
                                            const gl::ShaderBitSet &readShaderStages,
-                                           BufferHelper *buffer)
+                                           BufferHelper *buffer,
+                                           const GLbitfield memoryBarrierBits)
 {
     for (const gl::ShaderType shaderType : readShaderStages)
     {
         PipelineStage readStage = GetPipelineStage(shaderType);
         VkPipelineStageFlags readPipelineStageFlags =
             GetBufferMemoryBarrierData(readStage).pipelineStageFlags;
-        bufferReadImpl(context, readAccessType, readPipelineStageFlags, readStage, buffer);
+        bufferReadImpl(context, readAccessType, readPipelineStageFlags, readStage, buffer,
+                       memoryBarrierBits);
     }
 }
 
@@ -1073,10 +1191,11 @@ void CommandBufferHelperCommon::bufferWriteImpl(Context *context,
                                                 VkAccessFlags writeAccessType,
                                                 VkPipelineStageFlags writePipelineStageFlags,
                                                 PipelineStage writeStage,
-                                                BufferHelper *buffer)
+                                                BufferHelper *buffer,
+                                                const GLbitfield memoryBarrierBits)
 {
     buffer->recordWriteBarrier(context, writeAccessType, writePipelineStageFlags, writeStage,
-                               mQueueSerial, &mPipelineBarriers, &mEventBarriers,
+                               mQueueSerial, memoryBarrierBits, &mPipelineBarriers, &mEventBarriers,
                                &mRefCountedEventCollector);
 
     // Make sure host-visible buffer writes result in a barrier inserted at the end of the frame to
@@ -1087,18 +1206,20 @@ void CommandBufferHelperCommon::bufferWriteImpl(Context *context,
         mIsAnyHostVisibleBufferWritten = true;
     }
 
-    buffer->recordWriteEvent(context, writeAccessType, writePipelineStageFlags, mQueueSerial,
-                             writeStage, &mRefCountedEvents);
+    buffer->recordWriteEvent(context, writeAccessType, writePipelineStageFlags, writeStage,
+                             &mRefCountedEvents);
 }
 
 void CommandBufferHelperCommon::bufferReadImpl(Context *context,
                                                VkAccessFlags readAccessType,
                                                VkPipelineStageFlags readPipelineStageFlags,
                                                PipelineStage readStage,
-                                               BufferHelper *buffer)
+                                               BufferHelper *buffer,
+                                               const GLbitfield memoryBarrierBits)
 {
     buffer->recordReadBarrier(context, readAccessType, readPipelineStageFlags, readStage,
-                              &mPipelineBarriers, &mEventBarriers, &mRefCountedEventCollector);
+                              memoryBarrierBits, &mPipelineBarriers, &mEventBarriers,
+                              &mRefCountedEventCollector);
     ASSERT(!usesBufferForWrite(*buffer));
 
     buffer->recordReadEvent(context, readAccessType, readPipelineStageFlags, readStage,
@@ -1119,16 +1240,17 @@ void CommandBufferHelperCommon::imageReadImpl(Context *context,
 }
 
 void CommandBufferHelperCommon::imageWriteImpl(Context *context,
-                                               gl::LevelIndex level,
-                                               uint32_t layerStart,
+                                               gl::OwnerLevel level,
+                                               gl::OwnerLayer layerStart,
                                                uint32_t layerCount,
                                                VkImageAspectFlags aspectFlags,
                                                ImageAccess imageAccess,
                                                BarrierType barrierType,
                                                ImageHelper *image)
 {
-    image->onWrite(level, 1, layerStart, layerCount, aspectFlags);
-    if (image->isWriteBarrierNecessary(imageAccess, level, 1, layerStart, layerCount))
+    const LevelIndex levelVk = image->toVkLevel(level);
+    image->onWrite(levelVk, 1, layerStart, layerCount, aspectFlags);
+    if (image->isWriteBarrierNecessary(imageAccess, levelVk, 1, layerStart, layerCount))
     {
         updateImageLayoutAndBarrier(context, image, aspectFlags, imageAccess, barrierType);
     }
@@ -1243,6 +1365,37 @@ angle::Result OutsideRenderPassCommandBufferHelper::reset(
     return initializeCommandBuffer(context);
 }
 
+void OutsideRenderPassCommandBufferHelper::abandon(
+    ErrorContext *context,
+    SecondaryCommandBufferCollector *commandBufferCollector)
+{
+    // reset call assumes we have flushed out barriers. But this may not be the case when error
+    // happened.
+    mPipelineBarriers.reset();
+    mEventBarriers.reset();
+
+    (void)reset(context, commandBufferCollector);
+}
+
+void OutsideRenderPassCommandBufferHelper::bufferWriteWhileUsedInRenderPass(
+    Context *context,
+    VkAccessFlags writeAccessType,
+    const gl::ShaderBitSet &writeShaderStages,
+    BufferHelper *buffer,
+    const GLbitfield memoryBarrierBits)
+{
+    ASSERT(buffer->getResourceUse() > mQueueSerial);
+    VkPipelineStageFlags writePipelineStageFlags =
+        ConvertShaderBitSetToVkPipelineStageFlags(writeShaderStages);
+    PipelineStage firstWriteStage = GetPipelineStage(writeShaderStages.first());
+    bufferWriteImpl(context, writeAccessType, writePipelineStageFlags, firstWriteStage, buffer,
+                    memoryBarrierBits);
+    // Do not update mUse since the open render pass already tracks a strictly larger QueueSerial
+    // covering this command buffer's lifetime. Still update mWriteUse if smaller than mQueueSerial
+    // so subsequent maps/copies synchronize with this write.
+    buffer->mergeWriteOnlyQueueSerial(mQueueSerial);
+}
+
 void OutsideRenderPassCommandBufferHelper::imageRead(Context *context,
                                                      VkImageAspectFlags aspectFlags,
                                                      ImageAccess imageAccess,
@@ -1266,15 +1419,19 @@ void OutsideRenderPassCommandBufferHelper::imageRead(Context *context,
 }
 
 void OutsideRenderPassCommandBufferHelper::imageWrite(Context *context,
-                                                      gl::LevelIndex level,
-                                                      uint32_t layerStart,
+                                                      gl::OwnerLevel level,
+                                                      gl::OwnerLayer layerStart,
                                                       uint32_t layerCount,
                                                       VkImageAspectFlags aspectFlags,
                                                       ImageAccess imageAccess,
-                                                      ImageHelper *image)
+                                                      ImageHelper *image,
+                                                      const GLbitfield memoryBarrierBits)
 {
-    imageWriteImpl(context, level, layerStart, layerCount, aspectFlags, imageAccess,
-                   BarrierType::Event, image);
+    const BarrierType barrierType = (memoryBarrierBits & kImageMemoryBarrierBits) != 0
+                                        ? BarrierType::Pipeline
+                                        : BarrierType::Event;
+    imageWriteImpl(context, level, layerStart, layerCount, aspectFlags, imageAccess, barrierType,
+                   image);
     retainImageWithEvent(context, image);
 }
 
@@ -1460,7 +1617,6 @@ void RenderPassFramebuffer::PackViews(FramebufferAttachmentsVector<VkImageView> 
 // RenderPassCommandBufferHelper implementation.
 RenderPassCommandBufferHelper::RenderPassCommandBufferHelper()
     : mCurrentSubpassCommandBufferIndex(0),
-      mCounter(0),
       mClearValues{},
       mRenderPassStarted(false),
       mTransformFeedbackCounterBuffers{},
@@ -1468,7 +1624,7 @@ RenderPassCommandBufferHelper::RenderPassCommandBufferHelper()
       mValidTransformFeedbackBufferCount(0),
       mRebindTransformFeedbackBuffers(false),
       mIsTransformFeedbackActiveUnpaused(false),
-      mPreviousSubpassesCmdCount(0),
+      mPreviousSubpassesCmdCount(kInitialCmdCount),
       mDepthStencilAttachmentIndex(kAttachmentIndexInvalid),
       mColorAttachmentsCount(0),
       mImageOptimizeForPresent(nullptr),
@@ -1520,7 +1676,7 @@ angle::Result RenderPassCommandBufferHelper::reset(
     mRebindTransformFeedbackBuffers        = false;
     mHasShaderStorageOutput                = false;
     mHasGLMemoryBarrierIssued              = false;
-    mPreviousSubpassesCmdCount             = 0;
+    mPreviousSubpassesCmdCount             = kInitialCmdCount;
     mColorAttachmentsCount                 = PackedAttachmentCount(0);
     mDepthStencilAttachmentIndex           = kAttachmentIndexInvalid;
     mImageOptimizeForPresent               = nullptr;
@@ -1544,6 +1700,17 @@ angle::Result RenderPassCommandBufferHelper::reset(
     return initializeCommandBuffer(context);
 }
 
+void RenderPassCommandBufferHelper::abandon(ErrorContext *context,
+                                            SecondaryCommandBufferCollector *commandBufferCollector)
+{
+    // reset call assumes we have flushed out barriers. But this may not be the case when error
+    // happened.
+    mPipelineBarriers.reset();
+    mEventBarriers.reset();
+
+    (void)reset(context, commandBufferCollector);
+}
+
 void RenderPassCommandBufferHelper::imageRead(ContextVk *contextVk,
                                               VkImageAspectFlags aspectFlags,
                                               ImageAccess imageAccess,
@@ -1556,20 +1723,24 @@ void RenderPassCommandBufferHelper::imageRead(ContextVk *contextVk,
 }
 
 void RenderPassCommandBufferHelper::imageWrite(ContextVk *contextVk,
-                                               gl::LevelIndex level,
-                                               uint32_t layerStart,
+                                               gl::OwnerLevel level,
+                                               gl::OwnerLayer layerStart,
                                                uint32_t layerCount,
                                                VkImageAspectFlags aspectFlags,
                                                ImageAccess imageAccess,
-                                               ImageHelper *image)
+                                               ImageHelper *image,
+                                               const GLbitfield memoryBarrierBits)
 {
-    imageWriteImpl(contextVk, level, layerStart, layerCount, aspectFlags, imageAccess,
-                   BarrierType::Event, image);
+    const BarrierType barrierType = (memoryBarrierBits & kImageMemoryBarrierBits) != 0
+                                        ? BarrierType::Pipeline
+                                        : BarrierType::Event;
+    imageWriteImpl(contextVk, level, layerStart, layerCount, aspectFlags, imageAccess, barrierType,
+                   image);
     retainImageWithEvent(contextVk, image);
 }
 
-void RenderPassCommandBufferHelper::colorImagesDraw(gl::LevelIndex level,
-                                                    uint32_t layerStart,
+void RenderPassCommandBufferHelper::colorImagesDraw(gl::OwnerLevel level,
+                                                    gl::OwnerLayer layerStart,
                                                     uint32_t layerCount,
                                                     ImageHelper *image,
                                                     ImageHelper *resolveImage,
@@ -1592,8 +1763,8 @@ void RenderPassCommandBufferHelper::colorImagesDraw(gl::LevelIndex level,
     }
 }
 
-void RenderPassCommandBufferHelper::depthStencilImagesDraw(gl::LevelIndex level,
-                                                           uint32_t layerStart,
+void RenderPassCommandBufferHelper::depthStencilImagesDraw(gl::OwnerLevel level,
+                                                           gl::OwnerLayer layerStart,
                                                            uint32_t layerCount,
                                                            ImageHelper *image,
                                                            ImageHelper *resolveImage)
@@ -1633,7 +1804,8 @@ void RenderPassCommandBufferHelper::fragmentShadingRateImageRead(ImageHelper *im
     image->onRenderPassAttach(mQueueSerial);
 
     // Initialize RenderPassAttachment for fragment shading rate attachment.
-    mFragmentShadingRateAtachment.init(image, gl::LevelIndex(0), 0, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+    mFragmentShadingRateAtachment.init(image, gl::OwnerLevel(0), gl::OwnerLayer(0), 1,
+                                       VK_IMAGE_ASPECT_COLOR_BIT);
     image->getRenderPassUsage().flags(this).set(RenderPassUsage::RenderTargetAttachment);
 }
 
@@ -1657,16 +1829,14 @@ void RenderPassCommandBufferHelper::onStencilAccess(ResourceAccess access)
 void RenderPassCommandBufferHelper::updateDepthReadOnlyMode(RenderPassUsageFlags dsUsageFlags)
 {
     ASSERT(mRenderPassStarted);
-    updateStartedRenderPassWithDepthStencilMode(&mDepthResolveAttachment, hasDepthWriteOrClear(),
-                                                dsUsageFlags,
+    updateStartedRenderPassWithDepthStencilMode(hasDepthWriteOrClear(), dsUsageFlags,
                                                 RenderPassUsage::DepthReadOnlyAttachment);
 }
 
 void RenderPassCommandBufferHelper::updateStencilReadOnlyMode(RenderPassUsageFlags dsUsageFlags)
 {
     ASSERT(mRenderPassStarted);
-    updateStartedRenderPassWithDepthStencilMode(&mStencilResolveAttachment,
-                                                hasStencilWriteOrClear(), dsUsageFlags,
+    updateStartedRenderPassWithDepthStencilMode(hasStencilWriteOrClear(), dsUsageFlags,
                                                 RenderPassUsage::StencilReadOnlyAttachment);
 }
 
@@ -1686,7 +1856,6 @@ void RenderPassCommandBufferHelper::updateDepthStencilReadOnlyMode(
 }
 
 void RenderPassCommandBufferHelper::updateStartedRenderPassWithDepthStencilMode(
-    RenderPassAttachment *resolveAttachment,
     bool renderPassHasWriteOrClear,
     RenderPassUsageFlags dsUsageFlags,
     RenderPassUsage readOnlyAttachmentUsage)
@@ -1698,7 +1867,7 @@ void RenderPassCommandBufferHelper::updateStartedRenderPassWithDepthStencilMode(
     // Determine read-only mode for depth or stencil
     const bool readOnlyMode =
         mDepthStencilAttachmentIndex != kAttachmentIndexInvalid &&
-        resolveAttachment->getImage() == nullptr &&
+        mDepthResolveAttachment.getImage() == nullptr &&
         (dsUsageFlags.test(readOnlyAttachmentUsage) || !renderPassHasWriteOrClear);
 
     // If readOnlyMode is false, we are switching out of read only mode due to depth/stencil write.
@@ -1751,7 +1920,7 @@ void RenderPassCommandBufferHelper::finalizeColorImageLayout(
         if (context->getFeatures().preferDynamicRendering.enabled &&
             mRenderPassDesc.hasColorFramebufferFetch())
         {
-            // Note MSRTT emulation is not implemented with dynamic rendering.
+            // Note: dynamic rendering uses a different VkImageLayout for framebuffer fetch.
             ASSERT(imageAccess == ImageAccess::ColorWrite);
             imageAccess = ImageAccess::ColorWriteAndInput;
         }
@@ -1879,7 +2048,7 @@ void RenderPassCommandBufferHelper::finalizeDepthStencilImageLayout(Context *con
         renderPassUsageFlags[RenderPassUsage::StencilTextureSampler];
     const bool isReadOnlyDepth   = renderPassUsageFlags[RenderPassUsage::DepthReadOnlyAttachment];
     const bool isReadOnlyStencil = renderPassUsageFlags[RenderPassUsage::StencilReadOnlyAttachment];
-    BarrierType barrierType = BarrierType::Event;
+    BarrierType barrierType      = BarrierType::Event;
 
     if (isDepthAttachmentAndSampler || isStencilAttachmentAndSampler)
     {
@@ -2227,7 +2396,33 @@ angle::Result RenderPassCommandBufferHelper::beginRenderPass(
     *commandBufferOut            = &getCommandBuffer();
 
     mRenderPassStarted = true;
-    mCounter++;
+
+    for (PackedAttachmentIndex index(0); index < colorAttachmentCount; ++index)
+    {
+        RenderPassLoadOp loadOp =
+            static_cast<RenderPassLoadOp>(renderPassAttachmentOps[index].loadOp);
+        if (loadOp == RenderPassLoadOp::Clear)
+        {
+            mColorAttachments[index].setClearLoadOp(clearValues[index]);
+        }
+    }
+
+    if (depthStencilAttachmentIndex != kAttachmentIndexInvalid)
+    {
+        RenderPassLoadOp depthLoadOp = static_cast<RenderPassLoadOp>(
+            renderPassAttachmentOps[depthStencilAttachmentIndex].loadOp);
+        if (depthLoadOp == RenderPassLoadOp::Clear)
+        {
+            mDepthAttachment.setClearLoadOp(clearValues[depthStencilAttachmentIndex]);
+        }
+
+        RenderPassLoadOp stencilLoadOp = static_cast<RenderPassLoadOp>(
+            renderPassAttachmentOps[depthStencilAttachmentIndex].stencilLoadOp);
+        if (stencilLoadOp == RenderPassLoadOp::Clear)
+        {
+            mStencilAttachment.setClearLoadOp(clearValues[depthStencilAttachmentIndex]);
+        }
+    }
 
     return beginRenderPassCommandBuffer(contextVk);
 }
@@ -2344,8 +2539,9 @@ void RenderPassCommandBufferHelper::beginTransformFeedback(size_t validBufferCou
 
     for (size_t index = 0; index < validBufferCount; index++)
     {
-        mTransformFeedbackCounterBuffers[index]       = counterBuffers[index];
-        mTransformFeedbackCounterBufferOffsets[index] = counterBufferOffsets[index];
+        mTransformFeedbackCounterBuffers[index] = ANGLE_UNSAFE_TODO(counterBuffers[index]);
+        mTransformFeedbackCounterBufferOffsets[index] =
+            ANGLE_UNSAFE_TODO(counterBufferOffsets[index]);
     }
 }
 
@@ -2356,42 +2552,53 @@ void RenderPassCommandBufferHelper::endTransformFeedback()
 }
 
 void RenderPassCommandBufferHelper::invalidateRenderPassColorAttachment(
-    const gl::State &state,
-    size_t colorIndexGL,
     PackedAttachmentIndex attachmentIndex,
     const gl::Rectangle &invalidateArea)
 {
-    // Color write is enabled if:
-    //
-    // - Draw buffer is enabled (this is implicit, as invalidate only affects enabled draw buffers)
-    // - Color output is not entirely masked
-    // - Rasterizer-discard is not enabled
-    const gl::BlendStateExt &blendStateExt = state.getBlendStateExt();
-    const bool isColorWriteEnabled =
-        blendStateExt.getColorMaskIndexed(colorIndexGL) != 0 && !state.isRasterizerDiscardEnabled();
-    mColorAttachments[attachmentIndex].invalidate(invalidateArea, isColorWriteEnabled,
-                                                  getRenderPassWriteCommandCount());
+    mColorAttachments[attachmentIndex].invalidate(invalidateArea, getRenderPassWriteCommandCount());
 }
 
 void RenderPassCommandBufferHelper::invalidateRenderPassDepthAttachment(
-    const gl::DepthStencilState &dsState,
     const gl::Rectangle &invalidateArea)
 {
-    const bool isDepthWriteEnabled = dsState.depthTest && dsState.depthMask;
-    mDepthAttachment.invalidate(invalidateArea, isDepthWriteEnabled,
-                                getRenderPassWriteCommandCount());
+    mDepthAttachment.invalidate(invalidateArea, getRenderPassWriteCommandCount());
 }
 
 void RenderPassCommandBufferHelper::invalidateRenderPassStencilAttachment(
-    const gl::DepthStencilState &dsState,
-    GLuint framebufferStencilSize,
     const gl::Rectangle &invalidateArea)
 {
-    const bool isStencilWriteEnabled =
-        dsState.stencilTest && (!dsState.isStencilNoOp(framebufferStencilSize) ||
-                                !dsState.isStencilBackNoOp(framebufferStencilSize));
-    mStencilAttachment.invalidate(invalidateArea, isStencilWriteEnabled,
-                                  getRenderPassWriteCommandCount());
+    mStencilAttachment.invalidate(invalidateArea, getRenderPassWriteCommandCount());
+}
+
+void RenderPassCommandBufferHelper::setColorAttachmentCleared(PackedAttachmentIndex index,
+                                                              uint32_t cmdCountAfterClear,
+                                                              const VkClearValue &clearValue)
+{
+    ASSERT(index < mColorAttachmentsCount);
+    // Color clear is only possible when color write is enabled
+    const auto colorClearFlags = AttachmentClearFlags().set(AttachmentClearFlag::Enabled);
+    mColorAttachments[index].setCleared(colorClearFlags, cmdCountAfterClear, clearValue);
+}
+
+void RenderPassCommandBufferHelper::setDepthAttachmentCleared(const gl::State &state,
+                                                              uint32_t cmdCountAfterClear,
+                                                              const VkClearValue &clearValue)
+{
+    ASSERT(!state.getDepthStencilState().isDepthMaskedOut());
+    const auto depthClearFlags =
+        AttachmentClearFlags().set(AttachmentClearFlag::Enabled, state.isDepthTestEnabled());
+    mDepthAttachment.setCleared(depthClearFlags, cmdCountAfterClear, clearValue);
+}
+
+void RenderPassCommandBufferHelper::setStencilAttachmentCleared(const gl::State &state,
+                                                                GLuint framebufferStencilSize,
+                                                                uint32_t cmdCountAfterClear,
+                                                                const VkClearValue &clearValue)
+{
+    ASSERT(!state.getDepthStencilState().isStencilMaskedOut(framebufferStencilSize));
+    const auto stencilClearFlags = AttachmentClearFlags().set(
+        AttachmentClearFlag::Enabled, state.isStencilWriteEnabled(framebufferStencilSize));
+    mStencilAttachment.setCleared(stencilClearFlags, cmdCountAfterClear, clearValue);
 }
 
 angle::Result RenderPassCommandBufferHelper::flushToPrimary(Context *context,
@@ -2500,8 +2707,8 @@ angle::Result RenderPassCommandBufferHelper::flushToPrimary(Context *context,
 void RenderPassCommandBufferHelper::addColorResolveAttachment(size_t colorIndexGL,
                                                               ImageHelper *image,
                                                               VkImageView view,
-                                                              gl::LevelIndex level,
-                                                              uint32_t layerStart,
+                                                              gl::OwnerLevel level,
+                                                              gl::OwnerLayer layerStart,
                                                               uint32_t layerCount)
 {
     mFramebuffer.addColorResolveAttachment(colorIndexGL, view);
@@ -2520,8 +2727,8 @@ void RenderPassCommandBufferHelper::addColorResolveAttachment(size_t colorIndexG
 void RenderPassCommandBufferHelper::addDepthStencilResolveAttachment(ImageHelper *image,
                                                                      VkImageView view,
                                                                      VkImageAspectFlags aspects,
-                                                                     gl::LevelIndex level,
-                                                                     uint32_t layerStart,
+                                                                     gl::OwnerLevel level,
+                                                                     gl::OwnerLayer layerStart,
                                                                      uint32_t layerCount)
 {
     mFramebuffer.addDepthStencilResolveAttachment(view);
@@ -2570,12 +2777,16 @@ void RenderPassCommandBufferHelper::updateRenderPassColorClear(PackedAttachmentI
 {
     mAttachmentOps.setClearOp(colorIndexVk);
     mClearValues.storeColor(colorIndexVk, clearValue);
+    mColorAttachments[colorIndexVk].setClearLoadOp(clearValue);
+    mColorAttachments[colorIndexVk].restoreContentAfterClear(getRenderPassWriteCommandCount());
 }
 
 void RenderPassCommandBufferHelper::updateRenderPassDepthStencilClear(
     VkImageAspectFlags aspectFlags,
     const VkClearValue &clearValue)
 {
+    uint32_t currentCmdCount = getRenderPassWriteCommandCount();
+
     // Don't overwrite prior clear values for individual aspects.
     VkClearValue combinedClearValue = mClearValues[mDepthStencilAttachmentIndex];
 
@@ -2583,12 +2794,16 @@ void RenderPassCommandBufferHelper::updateRenderPassDepthStencilClear(
     {
         mAttachmentOps.setClearOp(mDepthStencilAttachmentIndex);
         combinedClearValue.depthStencil.depth = clearValue.depthStencil.depth;
+        mDepthAttachment.setClearLoadOp(clearValue);
+        mDepthAttachment.restoreContentAfterClear(currentCmdCount);
     }
 
     if ((aspectFlags & VK_IMAGE_ASPECT_STENCIL_BIT) != 0)
     {
         mAttachmentOps.setClearStencilOp(mDepthStencilAttachmentIndex);
         combinedClearValue.depthStencil.stencil = clearValue.depthStencil.stencil;
+        mStencilAttachment.setClearLoadOp(clearValue);
+        mStencilAttachment.restoreContentAfterClear(currentCmdCount);
     }
 
     // Bypass special D/S handling. This clear values array stores values packed.
@@ -2864,11 +3079,9 @@ DynamicBuffer::~DynamicBuffer()
 
 angle::Result DynamicBuffer::allocateNewBuffer(ErrorContext *context)
 {
-    context->getPerfCounters().dynamicBufferAllocations++;
-
     // Allocate the buffer
     ASSERT(!mBuffer);
-    mBuffer = std::make_unique<BufferHelper>();
+    RendererScoped<BufferHelper> buffer(context->getRenderer());
 
     VkBufferCreateInfo createInfo    = {};
     createInfo.sType                 = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -2879,11 +3092,19 @@ angle::Result DynamicBuffer::allocateNewBuffer(ErrorContext *context)
     createInfo.queueFamilyIndexCount = 0;
     createInfo.pQueueFamilyIndices   = nullptr;
 
-    return mBuffer->init(context, createInfo, mMemoryPropertyFlags);
+    ANGLE_TRY(buffer.get().init(context, createInfo, mMemoryPropertyFlags));
+
+    mBuffer = std::make_unique<BufferHelper>(buffer.release());
+    return angle::Result::Continue;
 }
 
 bool DynamicBuffer::allocateFromCurrentBuffer(size_t sizeInBytes, BufferHelper **bufferHelperOut)
 {
+    if (mBuffer == nullptr)
+    {
+        return false;
+    }
+
     mNextAllocationOffset =
         roundUp<uint32_t>(mNextAllocationOffset, static_cast<uint32_t>(mAlignment));
 
@@ -3127,7 +3348,7 @@ void BufferPool::initWithFlags(Renderer *renderer,
     mInitialSize             = renderer->getPreferredInitialBufferBlockSize(memoryTypeIndex);
     mPreferredSize           = renderer->getPreferredLargeBufferBlockSize(memoryTypeIndex);
     mSize                    = mInitialSize;
-    mHostVisible = ((memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0);
+    mHostVisible             = ((memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0);
     mBufferBlocks.reserve(32);
 }
 
@@ -3141,7 +3362,7 @@ void BufferPool::pruneEmptyBuffers(Renderer *renderer)
 {
     // Walk through mBuffers and move empty buffers to mEmptyBuffer and remove null
     // pointers for allocation performance.
-    bool needsCompact = false;
+    bool needsCompact          = false;
     size_t nonEmptyBufferCount = 0;
     for (std::unique_ptr<BufferBlock> &block : mBufferBlocks)
     {
@@ -3208,12 +3429,17 @@ VkResult BufferPool::allocateNewBuffer(ErrorContext *context, VkDeviceSize sizeI
     // First ensure we are not exceeding the heapSize to avoid the validation error.
     VK_RESULT_CHECK(sizeInBytes <= heapSize, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-    // Double the size until the requirement is met. This also helps reduce fragmentation. Since
-    // this is global pool, we have less worry about memory waste.
-    // If this is the first buffer block allocation from an empty pool, the initial size is used.
-    // However, the preferred size will be used for future blocks in the same pool.
+    // The first block of an empty pool uses the initial size. Each following block is twice the
+    // largest live block, up to the preferred size, so block sizes grow geometrically. Blocks are
+    // appended to mBufferBlocks in non-decreasing size order, so the last block is the largest.
     ASSERT(mInitialSize <= mPreferredSize);
-    VkDeviceSize newSize = mBufferBlocks.empty() ? mInitialSize : mPreferredSize;
+    VkDeviceSize newSize = mInitialSize;
+    if (!mBufferBlocks.empty())
+    {
+        newSize =
+            std::max(newSize, std::min(mBufferBlocks.back()->getMemorySize() * 2, mPreferredSize));
+    }
+    // Double the size until the requirement is met.
     while (newSize < sizeInBytes)
     {
         newSize <<= 1;
@@ -3261,7 +3487,9 @@ VkResult BufferPool::allocateNewBuffer(ErrorContext *context, VkDeviceSize sizeI
     }
 
     mTotalMemorySize += block->getMemorySize();
-    // Append the bufferBlock into the pool
+    // Append the bufferBlock into the pool. Blocks are kept in non-decreasing size order.
+    ASSERT(mBufferBlocks.empty() ||
+           mBufferBlocks.back()->getMemorySize() <= block->getMemorySize());
     mBufferBlocks.push_back(std::move(block));
     context->getPerfCounters().allocateNewBufferBlockCalls++;
 
@@ -3278,7 +3506,7 @@ VkResult BufferPool::allocateBuffer(ErrorContext *context,
     VkDeviceSize offset;
     VkDeviceSize alignedSize = roundUp(sizeInBytes, alignment);
 
-    if (alignedSize >= kMaxBufferSizeForSuballocation)
+    if (alignedSize >= mPreferredSize)
     {
         VkDeviceSize heapSize =
             context->getRenderer()->getMemoryProperties().getHeapSizeForMemoryType(
@@ -3365,6 +3593,9 @@ VkResult BufferPool::allocateBuffer(ErrorContext *context,
         {
             VK_RESULT_TRY(block->allocate(alignedSize, alignment, &allocation, &offset));
             suballocation->init(block.get(), allocation, offset, alignedSize);
+            // Reused empty blocks are at least mSize, so the size order of mBufferBlocks holds.
+            ASSERT(mBufferBlocks.empty() ||
+                   mBufferBlocks.back()->getMemorySize() <= block->getMemorySize());
             mBufferBlocks.push_back(std::move(block));
             mEmptyBufferBlocks.pop_back();
             mNumberOfNewBuffersNeededSinceLastPrune++;
@@ -3566,6 +3797,15 @@ void DescriptorPoolHelper::cleanupPendingGarbage()
     }
 }
 
+void DescriptorPoolHelper::forceFinishPendingGarbage()
+{
+    while (!mPendingGarbageList.empty())
+    {
+        mFinishedGarbageList.push_back(std::move(mPendingGarbageList.front()));
+        mPendingGarbageList.pop_front();
+    }
+}
+
 bool DescriptorPoolHelper::recycleFromGarbage(Renderer *renderer,
                                               DescriptorSetPointer *descriptorSetOut)
 {
@@ -3662,7 +3902,7 @@ angle::Result DynamicDescriptorPool::init(ErrorContext *context,
     ASSERT(mDescriptorPools.empty());
     ASSERT(mCachedDescriptorSetLayout == VK_NULL_HANDLE);
     mPoolSizes.reserve(setSizeCount);
-    mPoolSizes.assign(setSizes, setSizes + setSizeCount);
+    mPoolSizes.assign(setSizes, ANGLE_UNSAFE_TODO(setSizes + setSizeCount));
     mCachedDescriptorSetLayout = descriptorSetLayout.getHandle();
 
     DescriptorPoolPointer newPool = DescriptorPoolPointer::MakeShared(context->getDevice());
@@ -3688,7 +3928,11 @@ void DynamicDescriptorPool::destroy(VkDevice device)
 
     for (DescriptorPoolPointer &pool : mDescriptorPools)
     {
-        pool->cleanupPendingGarbage();
+        // Usually all pending garbage should have been finished when DynamicDescriptorPool is
+        // destroyed. But when context runs into error and submit code path early out, we could have
+        // unfinished garbage in the pending list. So force all pending garbage to be cleared rather
+        // than being left in place until the pool itself is deleted.
+        pool->forceFinishPendingGarbage();
         pool->destroyGarbage();
         ASSERT(pool.unique());
     }
@@ -3701,9 +3945,8 @@ bool DynamicDescriptorPool::allocateFromExistingPool(ErrorContext *context,
                                                      const DescriptorSetLayout &descriptorSetLayout,
                                                      DescriptorSetPointer *descriptorSetOut)
 {
-    for (size_t poolIndex = 0; poolIndex < mDescriptorPools.size(); ++poolIndex)
+    for (DescriptorPoolPointer &pool : mDescriptorPools)
     {
-        DescriptorPoolPointer &pool = mDescriptorPools[poolIndex];
         if (!pool || !pool->valid())
         {
             continue;
@@ -3833,7 +4076,17 @@ angle::Result DynamicDescriptorPool::getOrAllocateDescriptorSet(
     ASSERT(context->getFeatures().descriptorSetCache.enabled);
     bool success;
 
-    // First scan the descriptorSet cache.
+    // If desc matches the most recently resolved entry, reuse it directly without hashing
+    // desc or probing mDescriptorSetCache.
+    if (!mLRUList.empty() && mLRUList.front().sharedCacheKey->getDesc() == desc)
+    {
+        *descriptorSetOut = mLRUList.front().descriptorSet;
+        ASSERT(!(*newSharedCacheKeyOut));
+        mCacheStats.hit();
+        return angle::Result::Continue;
+    }
+
+    // Scan the descriptorSet cache.
     DescriptorSetLRUListIterator listIterator;
     if (mDescriptorSetCache.getDescriptorSet(desc, &listIterator))
     {
@@ -3980,7 +4233,7 @@ void DynamicDescriptorPool::destroyUnusedPool(Renderer *renderer,
 void DynamicDescriptorPool::checkAndDestroyUnusedPool(Renderer *renderer)
 {
     ASSERT(renderer->getFeatures().descriptorSetCache.enabled);
-    for (auto pool : mDescriptorPools)
+    for (const DescriptorPoolPointer &pool : mDescriptorPools)
     {
         pool->cleanupPendingGarbage();
     }
@@ -4010,8 +4263,7 @@ void DynamicDescriptorPool::checkAndDestroyUnusedPool(Renderer *renderer)
 // For ASSERT only
 bool DynamicDescriptorPool::hasCachedDescriptorSet(const DescriptorSetDesc &desc) const
 {
-    DescriptorSetLRUListIterator listIterator;
-    return mDescriptorSetCache.getDescriptorSet(desc, &listIterator);
+    return mDescriptorSetCache.hasCachedDescriptorSet(desc);
 }
 
 // For testing only!
@@ -4233,7 +4485,8 @@ void QueryResult::setResults(uint64_t *results, uint32_t queryCount)
     {
         for (uint32_t perQueryIndex = 0; perQueryIndex < mIntsPerResult; ++perQueryIndex)
         {
-            mResults[perQueryIndex] += results[query * mIntsPerResult + perQueryIndex];
+            mResults[perQueryIndex] +=
+                ANGLE_UNSAFE_TODO(results[query * mIntsPerResult + perQueryIndex]);
         }
     }
 }
@@ -4365,7 +4618,8 @@ void QueryHelper::resetQueryPoolImpl(ContextVk *contextVk,
     Renderer *renderer = contextVk->getRenderer();
     if (renderer->getFeatures().supportsHostQueryReset.enabled)
     {
-        vkResetQueryPoolEXT(contextVk->getDevice(), queryPool.getHandle(), mQuery, mQueryCount);
+        VK_CALL(vkResetQueryPoolEXT, contextVk->getDevice(), queryPool.getHandle(), mQuery,
+                mQueryCount);
     }
     else
     {
@@ -4489,7 +4743,7 @@ VkResult QueryHelper::getResultImpl(ContextVk *contextVk,
 
     VkDevice device = contextVk->getDevice();
     VkResult result = getQueryPool().getResults(device, mQuery, mQueryCount, sizeof(results),
-                                                results.data(), sizeof(uint64_t), flags);
+                                                results.data(), resultOut->getDataSize(), flags);
 
     if (result == VK_SUCCESS)
     {
@@ -4634,7 +4888,7 @@ BufferHelper &BufferHelper::operator=(BufferHelper &&other)
         mCurrentReadEvents = std::move(other.mCurrentReadEvents);
     }
     mXFBOrComputeWriteHeuristicBits = std::move(other.mXFBOrComputeWriteHeuristicBits);
-    mSerial                  = other.mSerial;
+    mSerial                         = other.mSerial;
 
     // BufferHelper is usually std::move()'ed when the GL buffer backing is internally recreated as
     // an optimization, or for other internal buffer allocation reasons.  It should never happen for
@@ -4711,7 +4965,7 @@ angle::Result BufferHelper::init(ErrorContext *context,
 
     if (renderer->getFeatures().allocateNonZeroMemory.enabled)
     {
-        ANGLE_TRY(initializeNonZeroMemory(context, createInfo->usage, createInfo->size));
+        ANGLE_TRY(initializeNonZeroMemory(context, createInfo->usage, sizeOut));
     }
 
     return angle::Result::Continue;
@@ -4865,16 +5119,33 @@ void BufferHelper::initializeBarrierTracker(ErrorContext *context)
     mIsReleasedToExternal    = false;
     mCurrentWriteEvent.release(renderer);
     mCurrentReadEvents.release(renderer);
-    mSerial                  = renderer->getResourceSerialFactory().generateBufferSerial();
-    mCurrentWriteAccess      = 0;
-    mCurrentReadAccess       = 0;
-    mCurrentWriteStages      = 0;
-    mCurrentReadStages       = 0;
+    mSerial             = renderer->getResourceSerialFactory().generateBufferSerial();
+    mCurrentWriteAccess = 0;
+    mCurrentReadAccess  = 0;
+    mCurrentWriteStages = 0;
+    mCurrentReadStages  = 0;
+}
+
+angle::Result BufferHelper::initializeRobustMemory(ErrorContext *context,
+                                                   VkBufferUsageFlags usage,
+                                                   VkDeviceSize size)
+{
+    constexpr int kInitZeroValue = 0;
+    return initializeMemoryWithValueImpl(context, usage, size, kInitZeroValue);
 }
 
 angle::Result BufferHelper::initializeNonZeroMemory(ErrorContext *context,
                                                     VkBufferUsageFlags usage,
                                                     VkDeviceSize size)
+{
+    constexpr int kInitNonZeroValue = 55;
+    return initializeMemoryWithValueImpl(context, usage, size, kInitNonZeroValue);
+}
+
+angle::Result BufferHelper::initializeMemoryWithValueImpl(ErrorContext *context,
+                                                          VkBufferUsageFlags usage,
+                                                          VkDeviceSize size,
+                                                          const int value)
 {
     Renderer *renderer = context->getRenderer();
 
@@ -4884,9 +5155,8 @@ angle::Result BufferHelper::initializeNonZeroMemory(ErrorContext *context,
     if (!isHostVisible() && (usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0)
     {
         ASSERT((usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0);
-        // Staging buffer memory is non-zero-initialized in 'init'.
         StagingBuffer stagingBuffer;
-        ANGLE_TRY(stagingBuffer.init(context, size, StagingUsage::Both));
+        ANGLE_TRY(stagingBuffer.init(context, size, StagingUsage::Both, value));
 
         // Queue a DMA copy.
         VkBufferCopy copyRegion = {};
@@ -4902,7 +5172,7 @@ angle::Result BufferHelper::initializeNonZeroMemory(ErrorContext *context,
         commandBuffer.copyBuffer(stagingBuffer.getBuffer(), getBuffer(), 1, &copyRegion);
 
         renderer->insertSubmitDebugMarkerInCommandBuffer(commandBuffer,
-                                                         QueueSubmitReason::InitNonZeroMemory);
+                                                         QueueSubmitReason::InitializeMemory);
         ANGLE_VK_TRY(context, commandBuffer.end());
 
         QueueSerial queueSerial;
@@ -4917,11 +5187,9 @@ angle::Result BufferHelper::initializeNonZeroMemory(ErrorContext *context,
     }
     else if (isHostVisible())
     {
-        // Can map the memory.
-        // Pick an arbitrary value to initialize non-zero memory for sanitization.
-        constexpr int kNonZeroInitValue = 55;
-        uint8_t *mapPointer             = mSuballocation.getMappedMemory();
-        memset(mapPointer, kNonZeroInitValue, static_cast<size_t>(getSize()));
+        // Can map the memory to initialize non-zero memory for sanitization.
+        uint8_t *mapPointer = mSuballocation.getMappedMemory();
+        ANGLE_UNSAFE_TODO(memset(mapPointer, value, static_cast<size_t>(size)));
         if (!isCoherent())
         {
             mSuballocation.flush(renderer);
@@ -5089,7 +5357,7 @@ angle::Result BufferHelper::mapWithOffset(ErrorContext *context, uint8_t **ptrOu
 {
     uint8_t *mapBufPointer;
     ANGLE_TRY(map(context, &mapBufPointer));
-    *ptrOut = mapBufPointer + offset;
+    *ptrOut = ANGLE_UNSAFE_TODO(mapBufPointer + offset);
     return angle::Result::Continue;
 }
 
@@ -5157,14 +5425,25 @@ void BufferHelper::recordReadBarrier(Context *context,
                                      VkAccessFlags readAccessType,
                                      VkPipelineStageFlags readPipelineStageFlags,
                                      PipelineStage stageIndex,
+                                     const GLbitfield memoryBarrierBits,
                                      PipelineBarrierArray *pipelineBarriers,
                                      EventBarrierArray *eventBarriers,
                                      RefCountedEventCollector *eventCollector)
 {
+    const bool forcePipelineBarrier = (memoryBarrierBits & kBufferMemoryBarrierBits) != 0;
+    if (forcePipelineBarrier && mCurrentWriteEvent.valid())
+    {
+        // Turn events into pipelineBarriers
+        mCurrentWriteAccess |= mCurrentWriteEvent.getAccessFlags();
+        mCurrentWriteStages |=
+            mCurrentWriteEvent.getEvent().getPipelineStageMask(context->getRenderer());
+        mCurrentWriteEvent.releaseToEventCollector(eventCollector);
+    }
+
     // If the type of read already tracked by mCurrentReadEvents, it means we must already inserted
     // the barrier when mCurrentReadEvents is set. No new barrier is needed.
     EventStage eventStage = GetBufferMemoryBarrierData(stageIndex).eventStage;
-    if (mCurrentReadEvents.hasEventAndAccess(eventStage, readAccessType))
+    if (!forcePipelineBarrier && mCurrentReadEvents.hasEventAndAccess(eventStage, readAccessType))
     {
         ASSERT((context->getRenderer()->getPipelineStageMask(eventStage) &
                 readPipelineStageFlags) == readPipelineStageFlags);
@@ -5174,7 +5453,7 @@ void BufferHelper::recordReadBarrier(Context *context,
 
     // If the type of read already tracked by mCurrentReadAccess, it means we must already inserted
     // the barrier when mCurrentReadAccess is set. No new barrier is needed.
-    if ((mCurrentReadAccess & readAccessType) == readAccessType &&
+    if (!forcePipelineBarrier && (mCurrentReadAccess & readAccessType) == readAccessType &&
         (mCurrentReadStages & readPipelineStageFlags) == readPipelineStageFlags)
     {
         return;
@@ -5251,10 +5530,12 @@ void BufferHelper::recordWriteBarrier(Context *context,
                                       VkPipelineStageFlags writeStage,
                                       PipelineStage stageIndex,
                                       const QueueSerial &queueSerial,
+                                      const GLbitfield memoryBarrierBits,
                                       PipelineBarrierArray *pipelineBarriers,
                                       EventBarrierArray *eventBarriers,
                                       RefCountedEventCollector *eventCollector)
 {
+    const bool forcePipelineBarrier = (memoryBarrierBits & kBufferMemoryBarrierBits) != 0;
     Renderer *renderer = context->getRenderer();
 
     updatePipelineStageWriteHistory(context, stageIndex);
@@ -5262,10 +5543,11 @@ void BufferHelper::recordWriteBarrier(Context *context,
     // Barrier against prior read VkEvents.
     if (!mCurrentReadEvents.empty())
     {
-        // If we already have a event in the same command buffer, fall back to pipeline. Otherwise
-        // you may run into wait an event that has not been set. This may be can be removed once we
-        // fix https://issuetracker.google.com/392968868
-        if (usedByCommandBuffer(queueSerial))
+        // If we already have an event in the same command buffer or in an open render pass with a
+        // larger queue serial, fall back to pipeline barrier. Otherwise you may run into waiting on
+        // an event that has not been set. This may be removed once we fix
+        // https://issuetracker.google.com/392968868
+        if (forcePipelineBarrier || getResourceUse() >= queueSerial)
         {
             for (EventStage eventStage : mCurrentReadEvents.getBitMask())
             {
@@ -5293,13 +5575,14 @@ void BufferHelper::recordWriteBarrier(Context *context,
         const VkPipelineStageFlags srcStageFlags =
             renderer->getPipelineStageMask(mCurrentWriteEvent.getEventStage());
 
-        // If we already have a write event in the same command buffer, fall back to pipeline
-        // barrier. Using VkEvent to track multiple writes either requires tracking multiple write
-        // events or has to replace existing event with another event that tracks more pipeline
-        // stage bits. Both are a bit complex. Without evidence showing we are hitting performance
-        // issue in real world situation, this will just use pipeline barriers to track extra stages
-        // that not captured by mCurrentWriteEvent.
-        if (writtenByCommandBuffer(queueSerial))
+        // If we already have a write event in the same command buffer (or in an open render pass
+        // with a larger queue serial), fall back to pipeline barrier. Using VkEvent to track
+        // multiple writes either requires tracking multiple write events or has to replace existing
+        // event with another event that tracks more pipeline stage bits. Both are a bit complex.
+        // Without evidence showing we are hitting performance issue in real world situation, this
+        // will just use pipeline barriers to track extra stages that not captured by
+        // mCurrentWriteEvent.
+        if (forcePipelineBarrier || getWriteResourceUse() >= queueSerial)
         {
             mCurrentWriteStages |= srcStageFlags;
             mCurrentWriteAccess |= mCurrentWriteEvent.getAccessFlags();
@@ -5340,7 +5623,6 @@ void BufferHelper::recordWriteBarrier(Context *context,
 void BufferHelper::recordWriteEvent(Context *context,
                                     VkAccessFlags writeAccessType,
                                     VkPipelineStageFlags writePipelineStageFlags,
-                                    const QueueSerial &writeQueueSerial,
                                     PipelineStage writeStage,
                                     RefCountedEventArray *refCountedEventArray)
 {
@@ -5380,8 +5662,6 @@ void BufferHelper::recordWriteEvent(Context *context,
         mCurrentWriteAccess = writeAccessType;
         mCurrentWriteStages = writePipelineStageFlags;
     }
-
-    setWriteQueueSerial(writeQueueSerial);
 }
 
 void BufferHelper::fillWithColor(const angle::Color<uint8_t> &color,
@@ -5439,16 +5719,16 @@ void BufferHelper::fillWithPattern(const void *pattern,
     ASSERT((size % patternSize) == 0);
     ASSERT((offset % patternSize) == 0);
 
-    uint8_t *buffer = getMappedMemory() + offset;
-    std::memcpy(buffer, pattern, patternSize);
+    uint8_t *buffer = ANGLE_UNSAFE_TODO(getMappedMemory() + offset);
+    ANGLE_UNSAFE_TODO(std::memcpy(buffer, pattern, patternSize));
     size_t remaining = size - patternSize;
     while (remaining > patternSize)
     {
-        std::memcpy(buffer + patternSize, buffer, patternSize);
+        ANGLE_UNSAFE_TODO(std::memcpy(buffer + patternSize, buffer, patternSize));
         remaining -= patternSize;
         patternSize *= 2;
     }
-    std::memcpy(buffer + patternSize, buffer, remaining);
+    ANGLE_UNSAFE_TODO(std::memcpy(buffer + patternSize, buffer, remaining));
     return;
 }
 
@@ -5463,7 +5743,7 @@ VkDeviceAddress BufferHelper::getDeviceAddress(Context *context)
     info.pNext      = NULL;
     VkDevice device = context->getDevice();
 
-    return vkGetBufferDeviceAddressKHR(device, &info);
+    return VK_CALL(vkGetBufferDeviceAddressKHR, device, &info);
 }
 
 // Used for ImageHelper non-zero memory allocation when useVmaForImageSuballocation is disabled.
@@ -5478,7 +5758,7 @@ angle::Result InitMappableDeviceMemory(ErrorContext *context,
 
     uint8_t *mapPointer;
     ANGLE_VK_TRY(context, deviceMemory->map(device, 0, VK_WHOLE_SIZE, 0, &mapPointer));
-    memset(mapPointer, value, static_cast<size_t>(size));
+    ANGLE_UNSAFE_TODO(memset(mapPointer, value, static_cast<size_t>(size)));
 
     // if the memory type is not host coherent, we perform an explicit flush.
     if ((memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
@@ -5487,7 +5767,7 @@ angle::Result InitMappableDeviceMemory(ErrorContext *context,
         mappedRange.sType               = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
         mappedRange.memory              = deviceMemory->getHandle();
         mappedRange.size                = VK_WHOLE_SIZE;
-        ANGLE_VK_TRY(context, vkFlushMappedMemoryRanges(device, 1, &mappedRange));
+        ANGLE_VK_TRY(context, VK_CALL(vkFlushMappedMemoryRanges, device, 1, &mappedRange));
     }
 
     deviceMemory->unmap(device);
@@ -5496,8 +5776,9 @@ angle::Result InitMappableDeviceMemory(ErrorContext *context,
 }
 
 // ImageHelper implementation.
-ImageHelper::ImageHelper()
+ImageHelper::ImageHelper(VkImageType imageType)
 {
+    mImageType = imageType;
     resetCachedProperties();
     // Reserve reasonable amount of space to avoid storage reallocation.
     mSubresourceUpdates.reserve(12);
@@ -5511,31 +5792,31 @@ ImageHelper::~ImageHelper()
 
 void ImageHelper::resetCachedProperties()
 {
-    mImageType                   = VK_IMAGE_TYPE_2D;
-    mTilingMode                  = VK_IMAGE_TILING_OPTIMAL;
-    mCreateFlags                 = kVkImageCreateFlagsNone;
-    mRequestedUsage              = 0;
-    mExtents                     = {};
-    mRotatedAspectRatio          = false;
-    mIntendedFormatID            = angle::FormatID::NONE;
-    mActualFormatID              = angle::FormatID::NONE;
-    mSamples                     = 1;
-    mImageSerial                 = kInvalidImageSerial;
-    mCurrentAccess               = ImageAccess::Undefined;
-    mCurrentDeviceQueueIndex     = kInvalidDeviceQueueIndex;
-    mIsReleasedToExternal        = false;
-    mIsForeignImage              = false;
-    mLastNonShaderReadOnlyAccess = ImageAccess::Undefined;
-    mCurrentShaderReadStageMask  = 0;
-    mFirstAllocatedLevel         = gl::LevelIndex(0);
-    mLayerCount                  = 0;
-    mLevelCount                  = 0;
-    mTotalStagedBufferUpdateSize = 0;
-    mAllocationSize              = 0;
-    mMemoryAllocationType        = MemoryAllocationType::InvalidEnum;
-    mMemoryTypeIndex             = kInvalidMemoryTypeIndex;
-    mTileMemoryCompatible        = false;
-    mUseTileMemory               = false;
+    mTilingMode                    = VK_IMAGE_TILING_OPTIMAL;
+    mCreateFlags                   = kVkImageCreateFlagsNone;
+    mRequestedUsage                = 0;
+    mExtents                       = {};
+    mRotatedAspectRatio            = false;
+    mIntendedFormatID              = angle::FormatID::NONE;
+    mActualFormatID                = angle::FormatID::NONE;
+    mSamples                       = 1;
+    mImageSerial                   = kInvalidImageSerial;
+    mCurrentAccess                 = ImageAccess::Undefined;
+    mCurrentDeviceQueueIndex       = kInvalidDeviceQueueIndex;
+    mIsReleasedToExternal          = false;
+    mIsForeignImage                = false;
+    mLastNonShaderReadOnlyAccess   = ImageAccess::Undefined;
+    mCurrentShaderReadStageMask    = 0;
+    mFirstAllocatedLevel           = gl::OwnerLevel(0);
+    mLayerCount                    = 0;
+    mLevelCount                    = 0;
+    mTotalStagedBufferUpdateSize   = 0;
+    mAllocationSize                = 0;
+    mMemoryAllocationType          = MemoryAllocationType::InvalidEnum;
+    mMemoryTypeIndex               = kInvalidMemoryTypeIndex;
+    mTileMemoryCompatible          = false;
+    mUseTileMemory                 = false;
+    mTileMemorySupportsTransferSrc = false;
     mViewFormats.clear();
     mYcbcrConversionDesc.reset();
     mCurrentSingleClearValue.reset();
@@ -5575,13 +5856,13 @@ ANGLE_INLINE void ImageHelper::setEntireContentUndefined()
 
 ANGLE_INLINE void ImageHelper::setContentDefined(LevelIndex levelStart,
                                                  uint32_t levelCount,
-                                                 uint32_t layerStart,
+                                                 LayerIndex layerStart,
                                                  uint32_t layerCount,
                                                  VkImageAspectFlags aspectFlags)
 {
     // Mark the range as defined.  Layers above 8 are discarded, and are always assumed to have
     // defined contents.
-    if (layerStart >= kMaxContentDefinedLayerCount)
+    if (layerStart.get() >= kMaxContentDefinedLayerCount)
     {
         return;
     }
@@ -5698,7 +5979,7 @@ angle::Result ImageHelper::init(ErrorContext *context,
                                 const Format &format,
                                 GLint samples,
                                 VkImageUsageFlags usage,
-                                gl::LevelIndex firstLevel,
+                                gl::OwnerLevel firstLevel,
                                 uint32_t mipLevels,
                                 uint32_t layerCount,
                                 bool isRobustResourceInitEnabled,
@@ -5753,7 +6034,7 @@ angle::Result ImageHelper::initAncillarySwapchain(ErrorContext *context,
                                                   angle::FormatID actualFormatID,
                                                   GLint samples,
                                                   VkImageUsageFlags usage,
-                                                  gl::LevelIndex firstLevel,
+                                                  gl::OwnerLevel firstLevel,
                                                   uint32_t mipLevels,
                                                   uint32_t layerCount,
                                                   bool isRobustResourceInitEnabled,
@@ -5782,7 +6063,7 @@ angle::Result ImageHelper::initExternal(ErrorContext *context,
                                         VkImageCreateFlags additionalCreateFlags,
                                         ImageAccess initialAccess,
                                         const void *externalImageCreateInfo,
-                                        gl::LevelIndex firstLevel,
+                                        gl::OwnerLevel firstLevel,
                                         uint32_t mipLevels,
                                         uint32_t layerCount,
                                         bool isRobustResourceInitEnabled,
@@ -5798,7 +6079,7 @@ angle::Result ImageHelper::initExternal(ErrorContext *context,
 
     Renderer *renderer = context->getRenderer();
 
-    mImageType           = gl_vk::GetImageType(textureType);
+    ASSERT(mImageType == gl_vk::GetImageType(textureType));
     mExtents             = extents;
     mRotatedAspectRatio  = false;
     mIntendedFormatID    = intendedFormatID;
@@ -5833,9 +6114,9 @@ angle::Result ImageHelper::initExternal(ErrorContext *context,
     {
         imageCreateInfoPNext = compressionControl;
         ASSERT(GetImageFormatListCreateInfo(imageCreateInfoPNext) == nullptr);
-        imageCreateInfoPNext = DeriveCreateInfoPNext(context, actualFormatID, imageCreateInfoPNext,
-                                                     &imageFormatListInfoStorage, &imageFormats,
-                                                     formatReinterpretability, &mCreateFlags);
+        imageCreateInfoPNext = DeriveCreateInfoPNext(
+            context, intendedFormatID, actualFormatID, imageCreateInfoPNext,
+            &imageFormatListInfoStorage, &imageFormats, formatReinterpretability, &mCreateFlags);
     }
     else
     {
@@ -5873,6 +6154,15 @@ angle::Result ImageHelper::initExternal(ErrorContext *context,
         }
     }
 
+    // Adreno 702 reads back all-ones texels written into a non-MUTABLE_FORMAT R8G8B8A8_SINT image
+    // as +1 instead of -1; MUTABLE_FORMAT avoids it.
+    if (renderer->getFeatures().mutableFormatForIntColorImages.enabled &&
+        externalImageCreateInfo == nullptr && actualFormat.isInt() &&
+        !actualFormat.hasDepthOrStencilBits())
+    {
+        mCreateFlags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
+
     if (hasProtectedContent)
     {
         mCreateFlags |= VK_IMAGE_CREATE_PROTECTED_BIT;
@@ -5904,21 +6194,34 @@ angle::Result ImageHelper::initExternal(ErrorContext *context,
         (renderer->getFeatures().simulateTileMemoryForTesting.enabled ||
          renderer->getFeatures().supportsTileMemoryHeap.enabled) &&
         !HasEmulatedImageChannels(angle::Format::Get(mIntendedFormatID),
-                                  angle::Format::Get(mActualFormatID)))
+                                  angle::Format::Get(mActualFormatID)) &&
+        !renderer->getFeatures().allocateNonZeroMemory.enabled)
     {
         ASSERT(initialAccess == ImageAccess::Undefined);
         ASSERT(angle::Format::Get(actualFormatID).hasDepthOrStencilBits());
         ASSERT(imageCreateInfoPNext == nullptr);
 
         // Remove transfer bits when determining tile memory compatible or not, since tile memory
-        // does not support transfers.
+        // does not support transfers by default.
         imageInfo.usage &= ~kImageUsageTransferBits;
-        mTileMemoryCompatible = IsTileMemoryCompatible(renderer, imageInfo);
+        mTileMemoryCompatible =
+            IsTileMemoryCompatible(renderer, imageInfo, &mTileMemorySupportsTransferSrc);
         if (mTileMemoryCompatible)
         {
             if (renderer->getFeatures().supportsTileMemoryHeap.enabled)
             {
                 imageInfo.usage |= VK_IMAGE_USAGE_TILE_MEMORY_BIT_QCOM;
+                if (mTileMemorySupportsTransferSrc)
+                {
+                    imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                }
+            }
+            else if (renderer->getFeatures().simulateTileMemoryTransferSrcForTesting.enabled)
+            {
+                // Use SwiftShader to test VK_IMAGE_USAGE_TRANSFER_SRC_BIT capability
+                ASSERT(renderer->getFeatures().simulateTileMemoryForTesting.enabled);
+                mTileMemorySupportsTransferSrc = true;
+                imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             }
             mUseTileMemory = true;
         }
@@ -5957,6 +6260,7 @@ angle::Result ImageHelper::initExternal(ErrorContext *context,
 // static
 const void *ImageHelper::DeriveCreateInfoPNext(
     ErrorContext *context,
+    angle::FormatID intendedFormatID,
     angle::FormatID actualFormatID,
     const void *pNext,
     VkImageFormatListCreateInfoKHR *imageFormatListInfoStorage,
@@ -5981,15 +6285,25 @@ const void *ImageHelper::DeriveCreateInfoPNext(
 
     // With the introduction of sRGB related GLES extensions any sample/render target could be
     // respecified causing it to be interpreted in a different colorspace.
-    Renderer *renderer                = context->getRenderer();
-    const angle::Format &actualFormat = angle::Format::Get(actualFormatID);
-    angle::FormatID additionalFormatID =
-        actualFormat.isSRGB ? ConvertToLinear(actualFormatID) : ConvertToSRGB(actualFormatID);
-
-    // Allow linear and sRGB variants if image format list is supported and format features match
-    if (renderer->getFeatures().supportsImageFormatList.enabled &&
-        renderer->haveSameFormatFeatureBits(actualFormatID, additionalFormatID))
+    // Allow linear and sRGB variants if the _intended_ format requires it.  sRGB override should be
+    // ignored even if the fallback format supports it.
+    //
+    // For most formats, whether sRGB override is possible is covered by whether
+    // GL_EXT_texture_format_sRGB_override is supported.  However, R8 and RG8 may not support
+    // override, and they are controlled by GL_EXT_texture_sRGB_R8 and GL_EXT_texture_sRGB_RG8
+    // respectively.
+    Renderer *renderer                 = context->getRenderer();
+    const bool isR8WithoutSrgbSupport  = intendedFormatID == angle::FormatID::R8_UNORM &&
+                                         !renderer->getNativeExtensions().textureSRGBR8EXT;
+    const bool isRG8WithoutSrgbSupport = intendedFormatID == angle::FormatID::R8G8_UNORM &&
+                                         !renderer->getNativeExtensions().textureSRGBRG8EXT;
+    if (IsOverridableLinearOrSRGBFormat(intendedFormatID) && !isR8WithoutSrgbSupport &&
+        !isRG8WithoutSrgbSupport)
     {
+        const angle::Format &actualFormat = angle::Format::Get(actualFormatID);
+        angle::FormatID additionalFormatID =
+            actualFormat.isSRGB ? ConvertToLinear(actualFormatID) : ConvertToSRGB(actualFormatID);
+
         // Add the VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT to VkImage create flag
         *createFlagsOut |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 
@@ -6040,8 +6354,9 @@ bool ImageHelper::FormatSupportsUsage(const Renderer *renderer,
     imageFormatProperties2.sType                    = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
     imageFormatProperties2.pNext                    = propertiesPNext;
 
-    VkResult result = vkGetPhysicalDeviceImageFormatProperties2(
-        renderer->getPhysicalDevice(), &imageFormatInfo, &imageFormatProperties2);
+    VkResult result =
+        VK_CALL(vkGetPhysicalDeviceImageFormatProperties2, renderer->getPhysicalDevice(),
+                &imageFormatInfo, &imageFormatProperties2);
 
     if (formatSupportCheck == FormatSupportCheck::RequireMultisampling)
     {
@@ -6104,6 +6419,7 @@ void ImageHelper::releaseImage(Renderer *renderer)
     mUse.reset();
     mImageSerial          = kInvalidImageSerial;
     mMemoryAllocationType = MemoryAllocationType::InvalidEnum;
+    mCurrentSingleClearValue.reset();
     setEntireContentUndefined();
 }
 
@@ -6183,6 +6499,8 @@ angle::Result ImageHelper::initializeNonZeroMemory(ErrorContext *context,
         return angle::Result::Continue;
     }
 
+    ASSERT(canTransferTo());
+
     // Since we are going to do a one off out of order submission, there shouldn't any pending
     // setEvent.
     ASSERT(!mCurrentEvent.valid());
@@ -6207,7 +6525,10 @@ angle::Result ImageHelper::initializeNonZeroMemory(ErrorContext *context,
         // If format is compressed, set its contents through buffer copies.
 
         // The staging buffer memory is non-zero-initialized in 'init'.
-        ANGLE_TRY(stagingBuffer.init(context, size, StagingUsage::Write));
+        // Pick an arbitrary value to initialize non-zero memory for sanitization.
+        // Note that 0x3F3F3F3F as float is about 0.75.
+        constexpr int kInitNonZeroValue = 0x3F;
+        ANGLE_TRY(stagingBuffer.init(context, size, StagingUsage::Write, kInitNonZeroValue));
 
         for (LevelIndex level(0); level < LevelIndex(mLevelCount); ++level)
         {
@@ -6215,6 +6536,7 @@ angle::Result ImageHelper::initializeNonZeroMemory(ErrorContext *context,
 
             gl_vk::GetExtent(getLevelExtents(level), &copyRegion.imageExtent);
             copyRegion.imageSubresource.aspectMask = getAspectFlags();
+            copyRegion.imageSubresource.mipLevel   = level.get();
             copyRegion.imageSubresource.layerCount = mLayerCount;
 
             // If image has depth and stencil, copy to each individually per Vulkan spec.
@@ -6274,7 +6596,7 @@ angle::Result ImageHelper::initializeNonZeroMemory(ErrorContext *context,
     }
 
     renderer->insertSubmitDebugMarkerInCommandBuffer(commandBuffer,
-                                                     QueueSubmitReason::InitNonZeroMemory);
+                                                     QueueSubmitReason::InitializeMemory);
     ANGLE_VK_TRY(context, commandBuffer.end());
 
     QueueSerial queueSerial;
@@ -6295,8 +6617,7 @@ angle::Result ImageHelper::initializeNonZeroMemory(ErrorContext *context,
 VkResult ImageHelper::initMemory(ErrorContext *context,
                                  VkMemoryPropertyFlags flags,
                                  VkMemoryPropertyFlags excludedFlags,
-                                 const VkMemoryRequirements *memoryRequirements,
-                                 const bool allocateDedicatedMemory,
+                                 VkMemoryRequirements *memoryRequirements,
                                  MemoryAllocationType allocationType,
                                  VkMemoryPropertyFlags *flagsOut,
                                  VkDeviceSize *sizeOut)
@@ -6306,6 +6627,8 @@ VkResult ImageHelper::initMemory(ErrorContext *context,
     // To allocate memory here, if possible, we use the image memory suballocator which uses VMA.
     ASSERT(excludedFlags < VK_MEMORY_PROPERTY_FLAG_BITS_MAX_ENUM);
     Renderer *renderer = context->getRenderer();
+    bool allocateDedicatedMemory = renderer->getImageMemorySuballocator().needsDedicatedMemory(
+        renderer, memoryRequirements->size);
 
     // First try allocate tile memory if requested
     ASSERT(!mDeviceMemory.valid());
@@ -6320,8 +6643,21 @@ VkResult ImageHelper::initMemory(ErrorContext *context,
         else
         {
             ASSERT(renderer->getFeatures().simulateTileMemoryForTesting.enabled);
-            AllocateImageMemory(context, mMemoryAllocationType, flags, flagsOut, nullptr, &mImage,
-                                &mMemoryTypeIndex, &mDeviceMemory, &mAllocationSize);
+            // For testing purpose, we cap the tile memory allocation size to 64M. If exceed, we
+            // force allocation to fail so that the allocation failure path also get testing
+            // coverage.
+            bool simulateAllocationFailure = memoryRequirements->size > 64ull * 1024ull * 1024ull;
+            if (simulateAllocationFailure)
+            {
+                ASSERT(!mDeviceMemory.valid());
+                WARN() << "Simulating tile memory allocation failed for image "
+                       << mImage.getHandle();
+            }
+            else
+            {
+                AllocateImageMemory(context, mMemoryAllocationType, flags, flagsOut, nullptr,
+                                    &mImage, &mMemoryTypeIndex, &mDeviceMemory, &mAllocationSize);
+            }
         }
 
         if (mDeviceMemory.valid())
@@ -6330,7 +6666,25 @@ VkResult ImageHelper::initMemory(ErrorContext *context,
         }
         else
         {
+            INFO() << "tile memory allocation failed for image " << mImage.getHandle();
+            // Tile-memory allocation failed. The tile-memory image was created without transfer
+            // usage. So recreate the VkImage with the originally requested usage before falling
+            // back to regular memory below.
+            VkImageCreateInfo imageCreateInfo = mVkImageCreateInfo;
+            imageCreateInfo.usage             = mRequestedUsage;
+            Image newImage;
+            VK_RESULT_TRY(newImage.init(context->getDevice(), imageCreateInfo));
+
+            mImage.destroy(renderer->getDevice());
+            mImage             = std::move(newImage);
+            mVkImageCreateInfo = imageCreateInfo;
+            mImageSerial       = renderer->getResourceSerialFactory().generateImageSerial();
             mUseTileMemory = false;
+
+            // memory requirements may have changed
+            mImage.getMemoryRequirements(renderer->getDevice(), memoryRequirements);
+            allocateDedicatedMemory = renderer->getImageMemorySuballocator().needsDedicatedMemory(
+                renderer, memoryRequirements->size);
         }
     }
 
@@ -6365,11 +6719,10 @@ VkResult ImageHelper::initMemory(ErrorContext *context,
     return VK_SUCCESS;
 }
 
-angle::Result ImageHelper::initMemoryAndNonZeroFillIfNeeded(
-    ErrorContext *context,
-    bool hasProtectedContent,
-    VkMemoryPropertyFlags flags,
-    MemoryAllocationType allocationType)
+angle::Result ImageHelper::initMemoryAndNonZeroFillIfNeeded(ErrorContext *context,
+                                                            bool hasProtectedContent,
+                                                            VkMemoryPropertyFlags flags,
+                                                            MemoryAllocationType allocationType)
 {
     Renderer *renderer = context->getRenderer();
     VkMemoryPropertyFlags outputFlags;
@@ -6383,12 +6736,9 @@ angle::Result ImageHelper::initMemoryAndNonZeroFillIfNeeded(
     // Get memory requirements for the allocation.
     VkMemoryRequirements memoryRequirements;
     mImage.getMemoryRequirements(renderer->getDevice(), &memoryRequirements);
-    bool allocateDedicatedMemory =
-        renderer->getImageMemorySuballocator().needsDedicatedMemory(memoryRequirements.size);
 
-    ANGLE_VK_TRY(context,
-                 initMemory(context, flags, 0, &memoryRequirements, allocateDedicatedMemory,
-                            allocationType, &outputFlags, &outputSize));
+    ANGLE_VK_TRY(context, initMemory(context, flags, 0, &memoryRequirements, allocationType,
+                                     &outputFlags, &outputSize));
 
     // Memory can only be non-zero initialized if the TRANSFER_DST usage is set.  This is normally
     // the case, but not with |initImplicitMultisampledRenderToTexture| which creates a
@@ -6410,8 +6760,8 @@ angle::Result ImageHelper::initExternalMemory(ErrorContext *context,
                                               VkMemoryPropertyFlags flags)
 {
     // Vulkan allows up to 4 memory planes.
-    constexpr size_t kMaxMemoryPlanes                                     = 4;
-    constexpr VkImageAspectFlagBits kMemoryPlaneAspects[kMaxMemoryPlanes] = {
+    constexpr size_t kMaxMemoryPlanes                                                        = 4;
+    static constexpr std::array<VkImageAspectFlagBits, kMaxMemoryPlanes> kMemoryPlaneAspects = {
         VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
         VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT,
         VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT,
@@ -6432,10 +6782,31 @@ angle::Result ImageHelper::initExternalMemory(ErrorContext *context,
     {
         bindImagePlaneMemoryInfo.planeAspect = kMemoryPlaneAspects[memoryPlane];
 
-        ANGLE_VK_TRY(context, AllocateImageMemoryWithRequirements(
-                                  context, mMemoryAllocationType, flags, memoryRequirements,
-                                  extraAllocationInfo[memoryPlane], bindImagePlaneMemoryInfoPtr,
-                                  &mImage, &mMemoryTypeIndex, &mDeviceMemory));
+        VkMemoryRequirements planeMemoryRequirements = memoryRequirements;
+        if (extraAllocationInfoCount > 1)
+        {
+            VkImagePlaneMemoryRequirementsInfo planeMemoryRequirementsInfo = {};
+            planeMemoryRequirementsInfo.sType =
+                VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO;
+            planeMemoryRequirementsInfo.planeAspect = kMemoryPlaneAspects[memoryPlane];
+
+            VkImageMemoryRequirementsInfo2 imageMemoryRequirementsInfo = {};
+            imageMemoryRequirementsInfo.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+            imageMemoryRequirementsInfo.pNext = &planeMemoryRequirementsInfo;
+            imageMemoryRequirementsInfo.image = mImage.getHandle();
+
+            VkMemoryRequirements2 planeMemoryRequirements2 = {};
+            planeMemoryRequirements2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+            mImage.getMemoryRequirements2(context->getDevice(), imageMemoryRequirementsInfo,
+                                          &planeMemoryRequirements2);
+            planeMemoryRequirements = planeMemoryRequirements2.memoryRequirements;
+        }
+
+        ANGLE_VK_TRY(context,
+                     AllocateImageMemoryWithRequirements(
+                         context, mMemoryAllocationType, flags, planeMemoryRequirements,
+                         ANGLE_UNSAFE_TODO(extraAllocationInfo[memoryPlane]),
+                         bindImagePlaneMemoryInfoPtr, &mImage, &mMemoryTypeIndex, &mDeviceMemory));
     }
     mCurrentDeviceQueueIndex = currentDeviceQueueIndex;
     mIsReleasedToExternal    = false;
@@ -6459,7 +6830,7 @@ angle::Result ImageHelper::fallbackFromTileMemory(ContextVk *contextVk)
     contextVk->getShareGroup()->imageWillFallbackFromTileMemory(this);
 
     // Move the necessary information from this ImageHelper to prevImage
-    std::unique_ptr<ImageHelper> prevImage = std::make_unique<ImageHelper>();
+    std::unique_ptr<ImageHelper> prevImage = std::make_unique<ImageHelper>(mImageType);
     // Move storage from this object to prevImage
     prevImage->copyStateAndMoveStorageFrom(this);
 
@@ -6473,20 +6844,85 @@ angle::Result ImageHelper::fallbackFromTileMemory(ContextVk *contextVk)
     // reallocate device memory.
     VkMemoryRequirements memoryRequirements;
     mImage.getMemoryRequirements(renderer->getDevice(), &memoryRequirements);
-    bool allocateDedicatedMemory =
-        renderer->getImageMemorySuballocator().needsDedicatedMemory(memoryRequirements.size);
+
     VkMemoryPropertyFlags memoryPropertyFlagsOut;
     VkDeviceSize deviceMemorySizeOut;
     ANGLE_VK_TRY(contextVk, initMemory(contextVk, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0x0,
-                                       &memoryRequirements, allocateDedicatedMemory, allocationType,
-                                       &memoryPropertyFlagsOut, &deviceMemorySizeOut));
+                                       &memoryRequirements, allocationType, &memoryPropertyFlagsOut,
+                                       &deviceMemorySizeOut));
 
     // Copy data from the previous image.
     if (prevImage->isVkImageContentDefined())
     {
-        ANGLE_TRY(
-            utilsVk.copyImageFromTileMemory(contextVk, getAspectFlags(), this, prevImage.get()));
-        ASSERT(isVkImageContentDefined());
+        const angle::Format &actualFormat = prevImage->getActualFormat();
+        VkImageAspectFlags aspectFlags    = 0;
+        if (actualFormat.depthBits > 0 &&
+            IsAnySubresourceContentDefined(prevImage->mVkImageContentDefined))
+        {
+            aspectFlags |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        if (actualFormat.stencilBits > 0 &&
+            IsAnySubresourceContentDefined(prevImage->mVkImageStencilContentDefined))
+        {
+            aspectFlags |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        ASSERT(aspectFlags != 0);
+
+        if (prevImage->mTileMemorySupportsTransferSrc)
+        {
+            // If image has depth and stencil, copy to each individually per Vulkan spec
+            // VUID-VkImageMemoryBarrier-image-03320.
+            if (isCombinedDepthStencilFormat())
+            {
+                aspectFlags = kDepthStencilAspects;
+            }
+            // Use vkCmdCopyImage for a bit-exact copy instead of sampling tile memory through a
+            // shader.
+            CommandResources resources;
+            resources.onImageTransferRead(aspectFlags, prevImage.get());
+            resources.onImageTransferWrite(gl::OwnerLevel(0), 1, gl::OwnerLayer(0), 1, aspectFlags,
+                                           this);
+
+            OutsideRenderPassCommandBuffer *commandBuffer;
+            ANGLE_TRY(contextVk->getOutsideRenderPassCommandBuffer(resources, &commandBuffer));
+
+            VkImageCopy region                   = {};
+            region.srcSubresource.aspectMask     = aspectFlags;
+            region.srcSubresource.mipLevel       = 0;
+            region.srcSubresource.baseArrayLayer = 0;
+            region.srcSubresource.layerCount     = 1;
+            region.dstSubresource                = region.srcSubresource;
+            region.extent.width                  = mExtents.width;
+            region.extent.height                 = mExtents.height;
+            region.extent.depth                  = 1;
+
+            commandBuffer->copyImage(prevImage->getImage(), prevImage->getCurrentLayout(renderer),
+                                     getImage(), getCurrentLayout(renderer), 1, &region);
+
+            // Seal mOutsideRenderPassCommands so the copy lands in the same vkQueueSubmit as
+            // the tile memory render pass (mirrors what copyImageFromTileMemory does below).
+            ANGLE_TRY(contextVk->flushCommandsAndEndRenderPassWithoutSubmit(
+                RenderPassClosureReason::TileMemorySimulatedClear));
+
+            // Restore the added extra content defined bits due to extra aspectFlags for copyImage.
+            mVkImageContentDefined[0]        = prevImage->mVkImageContentDefined[0];
+            mVkImageStencilContentDefined[0] = prevImage->mVkImageStencilContentDefined[0];
+        }
+        else
+        {
+            ANGLE_TRY(
+                utilsVk.copyImageFromTileMemory(contextVk, aspectFlags, this, prevImage.get()));
+        }
+
+        // If RenderPassLoadStoreOpNone is not supported, load/store will be used and it will result
+        // in both aspect data being valid. It is less optimal, but most driver supports it already.
+        if (contextVk->getFeatures().supportsRenderPassLoadStoreOpNone.enabled)
+        {
+            ASSERT(IsAnySubresourceContentDefined(mVkImageContentDefined) ==
+                   IsAnySubresourceContentDefined(prevImage->mVkImageContentDefined));
+            ASSERT(IsAnySubresourceContentDefined(mVkImageStencilContentDefined) ==
+                   IsAnySubresourceContentDefined(prevImage->mVkImageStencilContentDefined));
+        }
     }
 
     prevImage->releaseImage(renderer);
@@ -6499,6 +6935,20 @@ angle::Result ImageHelper::fallbackFromTileMemory(ContextVk *contextVk)
     return angle::Result::Continue;
 }
 
+void ImageHelper::getImageSubresourceLayout(Renderer *renderer,
+                                            VkSubresourceLayout2 *subresourceLayout)
+{
+    ASSERT(renderer->getFeatures().supportsImageCompressionControl.enabled);
+    ASSERT(subresourceLayout != nullptr);
+
+    VkImageSubresource2 imageSubresource         = {};
+    imageSubresource.sType                       = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT;
+    imageSubresource.imageSubresource.aspectMask = getAspectFlags();
+
+    VK_CALL(vkGetImageSubresourceLayout2EXT, renderer->getDevice(), mImage.getHandle(),
+            &imageSubresource, subresourceLayout);
+}
+
 angle::Result ImageHelper::initLayerImageView(ContextVk *contextVk,
                                               gl::TextureType textureType,
                                               VkImageAspectFlags aspectMask,
@@ -6506,7 +6956,7 @@ angle::Result ImageHelper::initLayerImageView(ContextVk *contextVk,
                                               ImageView *imageViewOut,
                                               LevelIndex baseMipLevelVk,
                                               uint32_t levelCount,
-                                              uint32_t baseArrayLayer,
+                                              LayerIndex baseArrayLayer,
                                               uint32_t layerCount) const
 {
     return initLayerImageViewImpl(
@@ -6523,7 +6973,7 @@ angle::Result ImageHelper::initLayerImageViewWithUsage(ContextVk *contextVk,
                                                        ImageView *imageViewOut,
                                                        LevelIndex baseMipLevelVk,
                                                        uint32_t levelCount,
-                                                       uint32_t baseArrayLayer,
+                                                       LayerIndex baseArrayLayer,
                                                        uint32_t layerCount,
                                                        VkImageUsageFlags imageUsageFlags,
                                                        GLenum astcDecodePrecision) const
@@ -6543,7 +6993,7 @@ angle::Result ImageHelper::initLayerImageViewWithYuvModeOverride(
     ImageView *imageViewOut,
     LevelIndex baseMipLevelVk,
     uint32_t levelCount,
-    uint32_t baseArrayLayer,
+    LayerIndex baseArrayLayer,
     uint32_t layerCount,
     gl::YuvSamplingMode yuvSamplingMode,
     VkImageUsageFlags imageUsageFlags,
@@ -6563,7 +7013,7 @@ angle::Result ImageHelper::initLayerImageViewImpl(ContextVk *contextVk,
                                                   ImageView *imageViewOut,
                                                   LevelIndex baseMipLevelVk,
                                                   uint32_t levelCount,
-                                                  uint32_t baseArrayLayer,
+                                                  LayerIndex baseArrayLayer,
                                                   uint32_t layerCount,
                                                   VkFormat imageFormat,
                                                   VkImageUsageFlags usageFlags,
@@ -6594,7 +7044,7 @@ angle::Result ImageHelper::initLayerImageViewImpl(ContextVk *contextVk,
     viewInfo.subresourceRange.aspectMask     = aspectMask;
     viewInfo.subresourceRange.baseMipLevel   = baseMipLevelVk.get();
     viewInfo.subresourceRange.levelCount     = levelCount;
-    viewInfo.subresourceRange.baseArrayLayer = baseArrayLayer;
+    viewInfo.subresourceRange.baseArrayLayer = baseArrayLayer.get();
     viewInfo.subresourceRange.layerCount     = layerCount;
 
     VkImageViewUsageCreateInfo imageViewUsageCreateInfo = {};
@@ -6629,7 +7079,7 @@ angle::Result ImageHelper::initLayerImageViewImpl(ContextVk *contextVk,
         ASSERT((contextVk->getFeatures().supportsYUVSamplerConversion.enabled));
         yuvConversionInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO;
         yuvConversionInfo.pNext = nullptr;
-        ANGLE_TRY(contextVk->getShareGroup()->getYuvConversionCache().getSamplerYcbcrConversion(
+        ANGLE_TRY(contextVk->getYuvConversionCache().getSamplerYcbcrConversion(
             contextVk, conversionDesc, &yuvConversionInfo.conversion));
         AddToPNextChain(&viewInfo, &yuvConversionInfo);
 
@@ -6651,7 +7101,7 @@ angle::Result ImageHelper::initReinterpretedLayerImageView(ContextVk *contextVk,
                                                            ImageView *imageViewOut,
                                                            LevelIndex baseMipLevelVk,
                                                            uint32_t levelCount,
-                                                           uint32_t baseArrayLayer,
+                                                           LayerIndex baseArrayLayer,
                                                            uint32_t layerCount,
                                                            VkImageUsageFlags imageUsageFlags,
                                                            angle::FormatID imageViewFormat,
@@ -6690,7 +7140,6 @@ void ImageHelper::destroy(Renderer *renderer)
     mDeviceMemory.destroy(device);
     mVmaAllocation.destroy(renderer->getAllocator());
     mCurrentAccess        = ImageAccess::Undefined;
-    mImageType            = VK_IMAGE_TYPE_2D;
     mLayerCount           = 0;
     mLevelCount           = 0;
     mMemoryAllocationType = MemoryAllocationType::InvalidEnum;
@@ -6751,13 +7200,12 @@ angle::Result ImageHelper::init2DStaging(ErrorContext *context,
 {
     gl_vk::GetExtent(glExtents, &mExtents);
 
-    return initStaging(context, hasProtectedContent, VK_IMAGE_TYPE_2D, mExtents, intendedFormatID,
-                       actualFormatID, 1, usage, 1, layerCount);
+    return initStaging(context, hasProtectedContent, mExtents, intendedFormatID, actualFormatID, 1,
+                       usage, 1, layerCount);
 }
 
 angle::Result ImageHelper::initStaging(ErrorContext *context,
                                        bool hasProtectedContent,
-                                       VkImageType imageType,
                                        const VkExtent3D &extents,
                                        angle::FormatID intendedFormatID,
                                        angle::FormatID actualFormatID,
@@ -6771,7 +7219,6 @@ angle::Result ImageHelper::initStaging(ErrorContext *context,
     ASSERT(!IsAnySubresourceContentDefined(mVkImageStencilContentDefined));
     vk::Renderer *renderer = context->getRenderer();
 
-    mImageType          = imageType;
     mExtents            = extents;
     mRotatedAspectRatio = false;
     mIntendedFormatID   = intendedFormatID;
@@ -6783,8 +7230,8 @@ angle::Result ImageHelper::initStaging(ErrorContext *context,
     mRequestedUsage     = usage;
 
     // Validate that mLayerCount is compatible with the image type
-    ASSERT(imageType != VK_IMAGE_TYPE_3D || mLayerCount == 1);
-    ASSERT(imageType != VK_IMAGE_TYPE_2D || mExtents.depth == 1);
+    ASSERT(mImageType != VK_IMAGE_TYPE_3D || mLayerCount == 1);
+    ASSERT(mImageType != VK_IMAGE_TYPE_2D || mExtents.depth == 1);
 
     mCurrentAccess = ImageAccess::Undefined;
 
@@ -6826,7 +7273,6 @@ angle::Result ImageHelper::initStaging(ErrorContext *context,
 angle::Result ImageHelper::initImplicitMultisampledRenderToTexture(
     ErrorContext *context,
     bool hasProtectedContent,
-    gl::TextureType textureType,
     GLint samples,
     const ImageHelper &resolveImage,
     const VkExtent3D &multisampleImageExtents,
@@ -6872,6 +7318,12 @@ angle::Result ImageHelper::initImplicitMultisampledRenderToTexture(
     // Multisampled images have only 1 level
     constexpr uint32_t kLevelCount = 1;
 
+    // The resolve image is either 2D or a cubemap.  For the implicit MSAA image, use a 2D array
+    // image instead of a cubemap since multisampling together with
+    // VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT is not allowed in Vulkan.
+    ASSERT(resolveImage.getLayerCount() == 1 || resolveImage.getLayerCount() == gl::kCubeFaceCount);
+    const gl::TextureType textureType =
+        resolveImage.getLayerCount() == 1 ? gl::TextureType::_2D : gl::TextureType::_2DArray;
     ANGLE_TRY(initExternal(context, textureType, multisampleImageExtents,
                            resolveImage.getIntendedFormatID(), resolveImage.getActualFormatID(),
                            samples, kMultisampledUsageFlags, kMultisampledCreateFlags,
@@ -6966,7 +7418,19 @@ void ImageHelper::setCurrentImageAccess(Renderer *renderer, ImageAccess newAcces
     mCurrentShaderReadStageMask = IsShaderReadOnlyAccess(newAccess)
                                       ? renderer->getImageMemoryBarrierData(newAccess).dstStageMask
                                       : 0;
-    mCurrentAccess = newAccess;
+    mCurrentAccess              = newAccess;
+
+    // This function is called in situations where ANGLE has to override its previous tracking of
+    // the image access, in some cases because it was accessed outside of ANGLE.  Update
+    // content-defined tracking, assuming external accesses have defined the contents.
+    if (newAccess == ImageAccess::Undefined)
+    {
+        setEntireContentUndefined();
+    }
+    else
+    {
+        setEntireContentDefined();
+    }
 }
 
 VkImageLayout ImageHelper::getCurrentLayout(Renderer *renderer) const
@@ -7035,9 +7499,9 @@ bool ImageHelper::isReadBarrierNecessary(Renderer *renderer, ImageAccess newAcce
 }
 
 bool ImageHelper::isReadSubresourceBarrierNecessary(ImageAccess newAccess,
-                                                    gl::LevelIndex levelStart,
+                                                    LevelIndex levelStart,
                                                     uint32_t levelCount,
-                                                    uint32_t layerStart,
+                                                    gl::OwnerLayer layerStart,
                                                     uint32_t layerCount) const
 {
     // In case an image has both read and write permissions, the written subresources since the last
@@ -7048,11 +7512,17 @@ bool ImageHelper::isReadSubresourceBarrierNecessary(ImageAccess newAccess,
         return true;
     }
 
+    // Updates are tracked by layer, which are always [0, 1) for 3D images.
+    if (mImageType == VK_IMAGE_TYPE_3D)
+    {
+        layerStart = gl::OwnerLayer(0);
+        layerCount = 1;
+    }
+
     ImageLayerWriteMask layerMask = GetImageLayerWriteMask(layerStart, layerCount);
     for (uint32_t levelOffset = 0; levelOffset < levelCount; levelOffset++)
     {
-        uint32_t level = levelStart.get() + levelOffset;
-        if (areLevelSubresourcesWrittenWithinMaskRange(level, layerMask))
+        if (areLevelSubresourcesWrittenWithinMaskRange(levelStart + levelOffset, layerMask))
         {
             return true;
         }
@@ -7062,9 +7532,9 @@ bool ImageHelper::isReadSubresourceBarrierNecessary(ImageAccess newAccess,
 }
 
 bool ImageHelper::isWriteBarrierNecessary(ImageAccess newAccess,
-                                          gl::LevelIndex levelStart,
+                                          LevelIndex levelStart,
                                           uint32_t levelCount,
-                                          uint32_t layerStart,
+                                          gl::OwnerLayer layerStart,
                                           uint32_t layerCount) const
 {
     // If transitioning to a different layout, we need always need a barrier.
@@ -7078,13 +7548,19 @@ bool ImageHelper::isWriteBarrierNecessary(ImageAccess newAccess,
         return true;
     }
 
+    // Updates are tracked by layer, which are always [0, 1) for 3D images.
+    if (mImageType == VK_IMAGE_TYPE_3D)
+    {
+        layerStart = gl::OwnerLayer(0);
+        layerCount = 1;
+    }
+
     // If we are writing to the same parts of the image (level/layer), we need a barrier. Otherwise,
     // it can be done in parallel.
     ImageLayerWriteMask layerMask = GetImageLayerWriteMask(layerStart, layerCount);
     for (uint32_t levelOffset = 0; levelOffset < levelCount; levelOffset++)
     {
-        uint32_t level = levelStart.get() + levelOffset;
-        if (areLevelSubresourcesWrittenWithinMaskRange(level, layerMask))
+        if (areLevelSubresourcesWrittenWithinMaskRange(levelStart + levelOffset, layerMask))
         {
             return true;
         }
@@ -7193,12 +7669,12 @@ VkImageMemoryBarrier ImageHelper::releaseToForeign(Renderer *renderer)
     return barrier;
 }
 
-LevelIndex ImageHelper::toVkLevel(gl::LevelIndex levelIndexGL) const
+LevelIndex ImageHelper::toVkLevel(gl::OwnerLevel levelIndexGL) const
 {
     return gl_vk::GetLevelIndex(levelIndexGL, mFirstAllocatedLevel);
 }
 
-gl::LevelIndex ImageHelper::toGLLevel(LevelIndex levelIndexVk) const
+gl::OwnerLevel ImageHelper::toGLLevel(LevelIndex levelIndexVk) const
 {
     return vk_gl::GetLevelIndex(levelIndexVk, mFirstAllocatedLevel);
 }
@@ -7217,9 +7693,9 @@ ANGLE_INLINE void ImageHelper::initImageMemoryBarrierStruct(
         renderer->getImageMemoryBarrierData(mCurrentAccess);
     const ImageMemoryBarrierData &transitionTo = renderer->getImageMemoryBarrierData(newAccess);
 
-    imageMemoryBarrier->sType         = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    imageMemoryBarrier->srcAccessMask = transitionFrom.srcAccessMask;
-    imageMemoryBarrier->dstAccessMask = transitionTo.dstAccessMask;
+    imageMemoryBarrier->sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    imageMemoryBarrier->srcAccessMask       = transitionFrom.srcAccessMask;
+    imageMemoryBarrier->dstAccessMask       = transitionTo.dstAccessMask;
     imageMemoryBarrier->oldLayout           = renderer->getVkImageLayout(mCurrentAccess);
     imageMemoryBarrier->newLayout           = renderer->getVkImageLayout(newAccess);
     imageMemoryBarrier->srcQueueFamilyIndex = mCurrentDeviceQueueIndex.familyIndex();
@@ -7369,22 +7845,29 @@ void ImageHelper::recordBarrierOneOffImpl(Renderer *renderer,
                 acquireNextImageSemaphoreOut);
 }
 
-void ImageHelper::setSubresourcesWrittenSinceBarrier(gl::LevelIndex levelStart,
+void ImageHelper::setSubresourcesWrittenSinceBarrier(LevelIndex levelStart,
                                                      uint32_t levelCount,
-                                                     uint32_t layerStart,
+                                                     gl::OwnerLayer layerStart,
                                                      uint32_t layerCount)
 {
+    // Updates are tracked by layer, which are always [0, 1) for 3D images.
+    if (mImageType == VK_IMAGE_TYPE_3D)
+    {
+        layerStart = gl::OwnerLayer(0);
+        layerCount = 1;
+    }
+
     for (uint32_t levelOffset = 0; levelOffset < levelCount; levelOffset++)
     {
-        uint32_t level = levelStart.get() + levelOffset;
+        LevelIndex level = levelStart + levelOffset;
         if (layerCount >= kMaxParallelLayerWrites)
         {
-            mSubresourcesWrittenSinceBarrier[level].set();
+            mSubresourcesWrittenSinceBarrier[level.get()].set();
         }
         else
         {
             ImageLayerWriteMask layerMask = GetImageLayerWriteMask(layerStart, layerCount);
-            mSubresourcesWrittenSinceBarrier[level] |= layerMask;
+            mSubresourcesWrittenSinceBarrier[level.get()] |= layerMask;
         }
     }
 }
@@ -7400,13 +7883,14 @@ void ImageHelper::resetSubresourcesWrittenSinceBarrier()
 void ImageHelper::recordWriteBarrier(Context *context,
                                      VkImageAspectFlags aspectMask,
                                      ImageAccess newAccess,
-                                     gl::LevelIndex levelStart,
+                                     gl::OwnerLevel levelStart,
                                      uint32_t levelCount,
-                                     uint32_t layerStart,
+                                     gl::OwnerLayer layerStart,
                                      uint32_t layerCount,
                                      OutsideRenderPassCommandBufferHelper *commands)
 {
-    if (isWriteBarrierNecessary(newAccess, levelStart, levelCount, layerStart, layerCount))
+    if (isWriteBarrierNecessary(newAccess, toVkLevel(levelStart), levelCount, layerStart,
+                                layerCount))
     {
         ASSERT(!mCurrentEvent.valid() || !commands->hasSetEventPendingFlush(mCurrentEvent));
         VkSemaphore acquireNextImageSemaphore;
@@ -7420,21 +7904,23 @@ void ImageHelper::recordWriteBarrier(Context *context,
         }
     }
 
-    setSubresourcesWrittenSinceBarrier(levelStart, levelCount, layerStart, layerCount);
+    setSubresourcesWrittenSinceBarrier(toVkLevel(levelStart), levelCount, layerStart, layerCount);
 }
 
 void ImageHelper::recordReadSubresourceBarrier(Context *context,
                                                VkImageAspectFlags aspectMask,
                                                ImageAccess newAccess,
-                                               gl::LevelIndex levelStart,
+                                               gl::OwnerLevel levelStart,
                                                uint32_t levelCount,
-                                               uint32_t layerStart,
+                                               gl::OwnerLayer layerStart,
                                                uint32_t layerCount,
                                                OutsideRenderPassCommandBufferHelper *commands)
 {
+    const LevelIndex levelStartVk = toVkLevel(levelStart);
+
     // This barrier is used for an image with both read/write permissions, including during mipmap
     // generation and self-copy.
-    if (isReadSubresourceBarrierNecessary(newAccess, levelStart, levelCount, layerStart,
+    if (isReadSubresourceBarrierNecessary(newAccess, levelStartVk, levelCount, layerStart,
                                           layerCount))
     {
         ASSERT(!mCurrentEvent.valid() || !commands->hasSetEventPendingFlush(mCurrentEvent));
@@ -7450,7 +7936,7 @@ void ImageHelper::recordReadSubresourceBarrier(Context *context,
     }
 
     // Levels/layers being read from are also registered to avoid RAW and WAR hazards.
-    setSubresourcesWrittenSinceBarrier(levelStart, levelCount, layerStart, layerCount);
+    setSubresourcesWrittenSinceBarrier(levelStartVk, levelCount, layerStart, layerCount);
 }
 
 void ImageHelper::recordReadBarrier(Context *context,
@@ -7499,7 +7985,7 @@ void ImageHelper::updateLayoutAndBarrier(Context *context,
     if (hasQueueChange)
     {
         // Fallback to pipelineBarrier if the VkQueue has changed.
-        barrierType              = BarrierType::Pipeline;
+        barrierType = BarrierType::Pipeline;
         if (mCurrentDeviceQueueIndex == kForeignDeviceQueueIndex)
         {
             context->onForeignImageUse(this);
@@ -7670,11 +8156,18 @@ void ImageHelper::updateLayoutAndBarrier(Context *context,
             // If we are transition into shaderRead layout, remember the last non-shaderRead layout
             // here.
             const bool isCurrentAccessShaderReadOnly = IsShaderReadOnlyAccess(mCurrentAccess);
-            if (isNewAccessShaderReadOnly && !isCurrentAccessShaderReadOnly)
+            if (isNewAccessShaderReadOnly)
             {
-                mLastNonShaderReadOnlyEvent.release(context);
-                mLastNonShaderReadOnlyAccess = mCurrentAccess;
-                mCurrentShaderReadStageMask  = dstStageMask;
+                if (!isCurrentAccessShaderReadOnly)
+                {
+                    mLastNonShaderReadOnlyEvent.release(context);
+                    mLastNonShaderReadOnlyAccess = mCurrentAccess;
+                    mCurrentShaderReadStageMask  = dstStageMask;
+                }
+                else
+                {
+                    mCurrentShaderReadStageMask |= dstStageMask;
+                }
             }
 
             if (barrierType == BarrierType::Event)
@@ -7773,7 +8266,7 @@ void ImageHelper::clearColor(Renderer *renderer,
                              const VkClearColorValue &color,
                              LevelIndex baseMipLevelVk,
                              uint32_t levelCount,
-                             uint32_t baseArrayLayer,
+                             LayerIndex baseArrayLayer,
                              uint32_t layerCount,
                              OutsideRenderPassCommandBuffer *commandBuffer)
 {
@@ -7786,18 +8279,19 @@ void ImageHelper::clearColor(Renderer *renderer,
     range.aspectMask              = VK_IMAGE_ASPECT_COLOR_BIT;
     range.baseMipLevel            = baseMipLevelVk.get();
     range.levelCount              = levelCount;
-    range.baseArrayLayer          = baseArrayLayer;
+    range.baseArrayLayer          = baseArrayLayer.get();
     range.layerCount              = layerCount;
 
     if (mImageType == VK_IMAGE_TYPE_3D)
     {
-        ASSERT(baseArrayLayer == 0);
-        ASSERT(layerCount == 1 ||
-               layerCount == static_cast<uint32_t>(getLevelExtents(baseMipLevelVk).depth));
+        ASSERT(baseArrayLayer == LayerIndex(0));
+        ASSERT(layerCount == static_cast<uint32_t>(getLevelExtents(baseMipLevelVk).depth));
         range.layerCount = 1;
     }
 
     commandBuffer->clearColorImage(mImage, getCurrentLayout(renderer), color, 1, &range);
+
+    onWrite(baseMipLevelVk, 1, baseArrayLayer, layerCount, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
 void ImageHelper::clearDepthStencil(Renderer *renderer,
@@ -7805,7 +8299,7 @@ void ImageHelper::clearDepthStencil(Renderer *renderer,
                                     const VkClearDepthStencilValue &depthStencil,
                                     LevelIndex baseMipLevelVk,
                                     uint32_t levelCount,
-                                    uint32_t baseArrayLayer,
+                                    LayerIndex baseArrayLayer,
                                     uint32_t layerCount,
                                     OutsideRenderPassCommandBuffer *commandBuffer)
 {
@@ -7817,26 +8311,27 @@ void ImageHelper::clearDepthStencil(Renderer *renderer,
     range.aspectMask              = clearAspectFlags;
     range.baseMipLevel            = baseMipLevelVk.get();
     range.levelCount              = levelCount;
-    range.baseArrayLayer          = baseArrayLayer;
+    range.baseArrayLayer          = baseArrayLayer.get();
     range.layerCount              = layerCount;
 
     if (mImageType == VK_IMAGE_TYPE_3D)
     {
-        ASSERT(baseArrayLayer == 0);
-        ASSERT(layerCount == 1 ||
-               layerCount == static_cast<uint32_t>(getLevelExtents(baseMipLevelVk).depth));
+        ASSERT(baseArrayLayer == LayerIndex(0));
+        ASSERT(layerCount == static_cast<uint32_t>(getLevelExtents(baseMipLevelVk).depth));
         range.layerCount = 1;
     }
 
     commandBuffer->clearDepthStencilImage(mImage, getCurrentLayout(renderer), depthStencil, 1,
                                           &range);
+
+    onWrite(baseMipLevelVk, 1, baseArrayLayer, layerCount, clearAspectFlags);
 }
 
 void ImageHelper::clear(Renderer *renderer,
                         VkImageAspectFlags aspectFlags,
                         const VkClearValue &value,
                         LevelIndex mipLevel,
-                        uint32_t baseArrayLayer,
+                        LayerIndex baseArrayLayer,
                         uint32_t layerCount,
                         OutsideRenderPassCommandBuffer *commandBuffer)
 {
@@ -7856,11 +8351,44 @@ void ImageHelper::clear(Renderer *renderer,
     }
 }
 
+angle::Result ImageHelper::clearPartial(ContextVk *contextVk,
+                                        VkImageAspectFlags aspectFlags,
+                                        const VkClearValue &value,
+                                        LevelIndex mipLevel,
+                                        LayerIndex baseArrayLayer,
+                                        uint32_t layerCount,
+                                        const gl::Rectangle &clearArea,
+                                        OutsideRenderPassCommandBufferHelper **commandBuffer)
+{
+    // clearTexture() uses LOAD_OP_CLEAR in a render pass to clear the texture. If
+    // the texture has the depth dimension or multiple layers, the clear will be
+    // performed layer by layer.
+    UtilsVk::ClearTextureParameters params = {};
+    params.aspectFlags                     = aspectFlags;
+    params.level                           = mipLevel;
+    params.clearArea                       = clearArea;
+    params.clearValue                      = value;
+
+    for (gl::OwnerLayer layerIndex = baseArrayLayer; layerIndex < baseArrayLayer + layerCount;
+         ++layerIndex)
+    {
+        params.layer = layerIndex;
+        // Note: clearTexture() starts a render pass that automatically marks the
+        // contents of the subresource as defined.  onWrite is
+        // unnecessary.
+        ANGLE_TRY(contextVk->getUtils().clearTexture(contextVk, this, params));
+    }
+
+    // Queue serial index becomes invalid after starting render pass for the op
+    // above. Therefore, the outside command buffer should be re-acquired.
+    return contextVk->getOutsideRenderPassCommandBufferHelper({}, commandBuffer);
+}
+
 angle::Result ImageHelper::clearEmulatedChannels(ContextVk *contextVk,
                                                  VkColorComponentFlags colorMaskFlags,
                                                  const VkClearValue &value,
                                                  LevelIndex mipLevel,
-                                                 uint32_t baseArrayLayer,
+                                                 LayerIndex baseArrayLayer,
                                                  uint32_t layerCount)
 {
     const gl::Extents levelExtents = getLevelExtents(mipLevel);
@@ -7925,24 +8453,21 @@ void ImageHelper::Copy(Renderer *renderer,
 // static
 angle::Result ImageHelper::CopyImageSubData(const gl::Context *context,
                                             ImageHelper *srcImage,
-                                            GLint srcLevel,
+                                            gl::OwnerLevel srcLevelGL,
                                             GLint srcX,
                                             GLint srcY,
-                                            GLint srcZ,
+                                            gl::OwnerLayer srcZ,
                                             ImageHelper *dstImage,
-                                            GLint dstLevel,
+                                            gl::OwnerLevel dstLevelGL,
                                             GLint dstX,
                                             GLint dstY,
-                                            GLint dstZ,
+                                            gl::OwnerLayer dstZ,
                                             GLsizei srcWidth,
                                             GLsizei srcHeight,
                                             GLsizei srcDepth)
 {
     ContextVk *contextVk = GetImpl(context);
     Renderer *renderer   = contextVk->getRenderer();
-
-    const gl::LevelIndex srcLevelGL = gl::LevelIndex(srcLevel);
-    const gl::LevelIndex dstLevelGL = gl::LevelIndex(dstLevel);
 
     if (CanCopyWithTransferForCopyImage(renderer, srcImage, dstImage))
     {
@@ -7956,20 +8481,20 @@ angle::Result ImageHelper::CopyImageSubData(const gl::Context *context,
 
         region.srcSubresource.aspectMask     = aspectFlags;
         region.srcSubresource.mipLevel       = srcImage->toVkLevel(srcLevelGL).get();
-        region.srcSubresource.baseArrayLayer = isSrc3D ? 0 : srcZ;
+        region.srcSubresource.baseArrayLayer = isSrc3D ? 0 : srcZ.get();
         region.srcSubresource.layerCount     = isSrc3D ? 1 : srcDepth;
 
         region.dstSubresource.aspectMask     = aspectFlags;
         region.dstSubresource.mipLevel       = dstImage->toVkLevel(dstLevelGL).get();
-        region.dstSubresource.baseArrayLayer = isDst3D ? 0 : dstZ;
+        region.dstSubresource.baseArrayLayer = isDst3D ? 0 : dstZ.get();
         region.dstSubresource.layerCount     = isDst3D ? 1 : srcDepth;
 
         region.srcOffset.x   = srcX;
         region.srcOffset.y   = srcY;
-        region.srcOffset.z   = isSrc3D ? srcZ : 0;
+        region.srcOffset.z   = isSrc3D ? srcZ.get() : 0;
         region.dstOffset.x   = dstX;
         region.dstOffset.y   = dstY;
-        region.dstOffset.z   = isDst3D ? dstZ : 0;
+        region.dstOffset.z   = isDst3D ? dstZ.get() : 0;
         region.extent.width  = srcWidth;
         region.extent.height = srcHeight;
         region.extent.depth  = (isSrc3D || isDst3D) ? srcDepth : 1;
@@ -7977,16 +8502,13 @@ angle::Result ImageHelper::CopyImageSubData(const gl::Context *context,
         CommandResources resources;
         if (srcImage == dstImage)
         {
-            resources.onImageSelfCopy(srcLevelGL, 1, region.srcSubresource.baseArrayLayer,
-                                      region.srcSubresource.layerCount, dstLevelGL, 1,
-                                      region.dstSubresource.baseArrayLayer,
-                                      region.dstSubresource.layerCount, aspectFlags, srcImage);
+            resources.onImageSelfCopy(srcLevelGL, 1, srcZ, srcDepth, dstLevelGL, 1, dstZ, srcDepth,
+                                      aspectFlags, srcImage);
         }
         else
         {
             resources.onImageTransferRead(aspectFlags, srcImage);
-            resources.onImageTransferWrite(dstLevelGL, 1, region.dstSubresource.baseArrayLayer,
-                                           region.dstSubresource.layerCount, aspectFlags, dstImage);
+            resources.onImageTransferWrite(dstLevelGL, 1, dstZ, srcDepth, aspectFlags, dstImage);
         }
 
         OutsideRenderPassCommandBuffer *commandBuffer;
@@ -7998,9 +8520,53 @@ angle::Result ImageHelper::CopyImageSubData(const gl::Context *context,
         ASSERT(dstImage->getCurrentImageAccess() == ImageAccess::TransferDst ||
                dstImage->getCurrentImageAccess() == ImageAccess::TransferSrcDst);
 
-        commandBuffer->copyImage(srcImage->getImage(), srcImage->getCurrentLayout(renderer),
-                                 dstImage->getImage(), dstImage->getCurrentLayout(renderer), 1,
-                                 &region);
+        // Some drivers copy wrong data when the formats differ and the region covers more than
+        // one layer; issue one copy per layer instead.  No barriers are needed between them.
+        const bool splitPerLayer =
+            renderer->getFeatures().splitCrossFormatLayeredImageCopy.enabled &&
+            srcImage->getActualFormatID() != dstImage->getActualFormatID() &&
+            !srcImage->getActualFormat().isBlock && !dstImage->getActualFormat().isBlock &&
+            srcDepth > 1 && !(isSrc3D && isDst3D);
+
+        if (!splitPerLayer)
+        {
+            commandBuffer->copyImage(srcImage->getImage(), srcImage->getCurrentLayout(renderer),
+                                     dstImage->getImage(), dstImage->getCurrentLayout(renderer), 1,
+                                     &region);
+        }
+        else
+        {
+            VkImageCopy layerRegion               = region;
+            layerRegion.srcSubresource.layerCount = 1;
+            layerRegion.dstSubresource.layerCount = 1;
+            layerRegion.extent.depth              = 1;
+
+            for (uint32_t layer = 0; layer < static_cast<uint32_t>(srcDepth); ++layer)
+            {
+                // copyImage() records a single region, so issue one call per layer.
+                commandBuffer->copyImage(srcImage->getImage(), srcImage->getCurrentLayout(renderer),
+                                         dstImage->getImage(), dstImage->getCurrentLayout(renderer),
+                                         1, &layerRegion);
+
+                if (isSrc3D)
+                {
+                    ++layerRegion.srcOffset.z;
+                }
+                else
+                {
+                    ++layerRegion.srcSubresource.baseArrayLayer;
+                }
+
+                if (isDst3D)
+                {
+                    ++layerRegion.dstOffset.z;
+                }
+                else
+                {
+                    ++layerRegion.dstSubresource.baseArrayLayer;
+                }
+            }
+        }
     }
     else if (!srcImage->getIntendedFormat().isBlock && !dstImage->getIntendedFormat().isBlock)
     {
@@ -8008,14 +8574,14 @@ angle::Result ImageHelper::CopyImageSubData(const gl::Context *context,
         // images.  A compute shader is used in such a case to perform the copy.
         UtilsVk &utilsVk = contextVk->getUtils();
 
-        UtilsVk::CopyImageBitsParameters params;
+        UtilsVk::CopyImageBitsParameters params = {};
         params.srcOffset[0]   = srcX;
         params.srcOffset[1]   = srcY;
-        params.srcOffset[2]   = srcZ;
+        params.srcOffset[2]   = srcZ.get();
         params.srcLevel       = srcLevelGL;
         params.dstOffset[0]   = dstX;
         params.dstOffset[1]   = dstY;
-        params.dstOffset[2]   = dstZ;
+        params.dstOffset[2]   = dstZ.get();
         params.dstLevel       = dstLevelGL;
         params.copyExtents[0] = srcWidth;
         params.copyExtents[1] = srcHeight;
@@ -8039,10 +8605,14 @@ angle::Result ImageHelper::generateMipmapsWithBlit(ContextVk *contextVk,
 {
     Renderer *renderer = contextVk->getRenderer();
 
+    const uint32_t layerCountOrDepth =
+        mImageType == VK_IMAGE_TYPE_3D ? getLevelExtents(baseLevel + 1).depth : mLayerCount;
+
     CommandResources resources;
-    gl::LevelIndex baseLevelGL = toGLLevel(baseLevel);
-    resources.onImageTransferWrite(baseLevelGL + 1, maxLevel.get(), 0, mLayerCount,
-                                   VK_IMAGE_ASPECT_COLOR_BIT, this);
+    gl::OwnerLevel baseLevelGL = toGLLevel(baseLevel);
+    resources.onImageTransferWrite(
+        baseLevelGL + 1, std::min(mLevelCount - 1, maxLevel.get()) - baseLevel.get(),
+        gl::OwnerLayer(0), layerCountOrDepth, VK_IMAGE_ASPECT_COLOR_BIT, this);
 
     OutsideRenderPassCommandBuffer *commandBuffer;
     ANGLE_TRY(contextVk->getOutsideRenderPassCommandBuffer(resources, &commandBuffer));
@@ -8167,10 +8737,9 @@ angle::Result ImageHelper::generateMipmapsWithBlit(ContextVk *contextVk,
     }
     else
     {
-        // Make sure the following commands know a transfer operation has happened since the last
-        // barrier, and what subresource it has affected.
+        // onImageTransferWrite already declares that the image is being written to.  Set the access
+        // to TransferSrcDst for correct future synchronization.
         setCurrentImageAccess(renderer, ImageAccess::TransferSrcDst);
-        onWrite(baseLevelGL + 1, mLevelCount - 1, 0, mLayerCount, VK_IMAGE_ASPECT_COLOR_BIT);
     }
 
     contextVk->trackImageWithOutsideRenderPassEvent(this);
@@ -8213,12 +8782,10 @@ void ImageHelper::resolve(Renderer *renderer,
 }
 
 void ImageHelper::removeSingleSubresourceStagedUpdates(ContextVk *contextVk,
-                                                       gl::LevelIndex levelIndexGL,
-                                                       uint32_t layerIndex,
+                                                       gl::OwnerLevel levelIndexGL,
+                                                       gl::OwnerLayer layerIndex,
                                                        uint32_t layerCount)
 {
-    mCurrentSingleClearValue.reset();
-
     // Find any staged updates for this index and remove them from the pending list.
     SubresourceUpdates *levelUpdates = getLevelUpdates(levelIndexGL);
     if (levelUpdates == nullptr)
@@ -8229,7 +8796,7 @@ void ImageHelper::removeSingleSubresourceStagedUpdates(ContextVk *contextVk,
     for (size_t index = 0; index < levelUpdates->size();)
     {
         auto update = levelUpdates->begin() + index;
-        if (update->matchesLayerRange(layerIndex, layerCount))
+        if (matchesLayerRange(*update, levelIndexGL, layerIndex, layerCount))
         {
             // Update total staging buffer size
             mTotalStagedBufferUpdateSize -= update->updateSource == UpdateSource::Buffer
@@ -8240,47 +8807,24 @@ void ImageHelper::removeSingleSubresourceStagedUpdates(ContextVk *contextVk,
         }
         else
         {
+            // The layer range should either match the update, or not intersect with it.  If this
+            // assertion fails, the update should be pertially removed, but is retained which is
+            // incorrect.
+            ASSERT(!intersectsLayerRange(*update, levelIndexGL, layerIndex, layerCount));
             index++;
         }
     }
 }
 
-void ImageHelper::removeSingleStagedClearAfterInvalidate(gl::LevelIndex levelIndexGL,
-                                                         uint32_t layerIndex,
-                                                         uint32_t layerCount)
-{
-    // When this function is called, it's expected that there may be at most one
-    // ClearAfterInvalidate update pending to this subresource, and that's a color clear due to
-    // emulated channels after invalidate.  This function removes that update.
-
-    SubresourceUpdates *levelUpdates = getLevelUpdates(levelIndexGL);
-    if (levelUpdates == nullptr)
-    {
-        return;
-    }
-
-    for (size_t index = 0; index < levelUpdates->size(); ++index)
-    {
-        auto update = levelUpdates->begin() + index;
-        if (update->updateSource == UpdateSource::ClearAfterInvalidate &&
-            update->matchesLayerRange(layerIndex, layerCount))
-        {
-            // It's a clear, so doesn't need to be released.
-            levelUpdates->erase(update);
-            // There's only one such clear possible.
-            return;
-        }
-    }
-}
 
 void ImageHelper::removeStagedUpdates(ErrorContext *context,
-                                      gl::LevelIndex levelGLStart,
-                                      gl::LevelIndex levelGLEnd)
+                                      gl::OwnerLevel levelGLStart,
+                                      gl::OwnerLevel levelGLEnd)
 {
     assertSubresourceUpdateRefCountsConsistent();
 
     // Remove all updates to levels [start, end].
-    for (gl::LevelIndex level = levelGLStart; level <= levelGLEnd; ++level)
+    for (gl::OwnerLevel level = levelGLStart; level <= levelGLEnd; ++level)
     {
         SubresourceUpdates *levelUpdates = getLevelUpdates(level);
         if (levelUpdates == nullptr)
@@ -8304,25 +8848,74 @@ void ImageHelper::removeStagedUpdates(ErrorContext *context,
     assertSubresourceUpdateRefCountsConsistent();
 }
 
-angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
-                                                      const gl::ImageIndex &index,
-                                                      const gl::Extents &glExtents,
-                                                      const gl::Offset &offset,
-                                                      const gl::InternalFormat &formatInfo,
-                                                      const gl::PixelUnpackState &unpack,
-                                                      GLenum type,
-                                                      const uint8_t *pixels,
-                                                      const Format &vkFormat,
-                                                      ImageFormatSupport formatSupport,
-                                                      const GLuint inputRowPitch,
-                                                      const GLuint inputDepthPitch,
-                                                      const GLuint inputSkipBytes,
-                                                      ApplyImageUpdate applyUpdate,
-                                                      bool *updateAppliedImmediatelyOut)
+void ImageHelper::redefineLevels(ErrorContext *context,
+                                 gl::OwnerLevel levelGLStart,
+                                 gl::OwnerLevel levelGLEnd)
+{
+    removeStagedUpdates(context, levelGLStart, levelGLEnd);
+
+    if (valid())
+    {
+        for (gl::OwnerLevel level = levelGLStart; level <= levelGLEnd; ++level)
+        {
+            if (level >= getFirstAllocatedLevel() && level <= getLastAllocatedLevel())
+            {
+                invalidateEntireLevelContent(context, level);
+                if ((getAspectFlags() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0)
+                {
+                    invalidateEntireLevelStencilContent(context, level);
+                }
+            }
+        }
+    }
+
+    // The image needs to be recreated, so previous clear is no longer effective.
+    mCurrentSingleClearValue.reset();
+}
+
+void ImageHelper::redefineSingleSubresource(ContextVk *contextVk,
+                                            gl::OwnerLevel levelIndexGL,
+                                            gl::OwnerLayer layerIndex,
+                                            uint32_t layerCount)
+{
+    removeSingleSubresourceStagedUpdates(contextVk, levelIndexGL, layerIndex, layerCount);
+
+    if (valid())
+    {
+        if (levelIndexGL >= getFirstAllocatedLevel() && levelIndexGL <= getLastAllocatedLevel())
+        {
+            invalidateSubresourceContent(contextVk, levelIndexGL, layerIndex, layerCount, nullptr);
+            if ((getAspectFlags() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0)
+            {
+                invalidateSubresourceStencilContent(contextVk, levelIndexGL, layerIndex, layerCount,
+                                                    nullptr);
+            }
+        }
+    }
+
+    // The image needs to be recreated, so previous clear is no longer effective.
+    mCurrentSingleClearValue.reset();
+}
+
+angle::Result ImageHelper::stageSubresourceUpdate(ContextVk *contextVk,
+                                                  const gl::OwnerImageIndex &index,
+                                                  const gl::Extents &glExtents,
+                                                  const gl::Offset &offset,
+                                                  const gl::InternalFormat &formatInfo,
+                                                  GLenum type,
+                                                  const uint8_t *pixels,
+                                                  const Format &vkFormat,
+                                                  ImageFormatSupport formatSupport,
+                                                  const GLuint inputRowPitch,
+                                                  const GLuint inputDepthPitch,
+                                                  const GLuint inputSkipBytes,
+                                                  ApplyImageUpdate applyUpdate,
+                                                  bool *updateAppliedImmediatelyOut)
 {
     *updateAppliedImmediatelyOut = false;
 
     const angle::Format &storageFormat = vkFormat.getActualImageFormat(formatSupport);
+    angle::FormatID storageFormatID    = storageFormat.id;
 
     size_t outputRowPitch;
     size_t outputDepthPitch;
@@ -8333,6 +8926,17 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
 
     LoadImageFunctionInfo loadFunctionInfo = vkFormat.getTextureLoadFunction(formatSupport, type);
     LoadImageFunction stencilLoadFunction  = nullptr;
+
+    // In case the flag for BGR565 usage is enabled, we should make sure that the actual format ID
+    // for the image is also BGR565. Otherwise, the loading functions for RGB565 should be used for
+    // correct data conversions.
+    if (mActualFormatID == angle::FormatID::R5G6B5_UNORM &&
+        storageFormatID == angle::FormatID::B5G6R5_UNORM)
+    {
+        ASSERT(mIntendedFormatID == angle::FormatID::R5G6B5_UNORM);
+        loadFunctionInfo = Format::GetRGB565TextureLoadFunction(contextVk->getRenderer())(type);
+        storageFormatID  = angle::FormatID::R5G6B5_UNORM;
+    }
 
     bool useComputeTransCoding = false;
     if (storageFormat.isBlock)
@@ -8360,10 +8964,10 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
                                            glExtents.height, &bufferImageHeight));
 
         if (contextVk->getFeatures().supportsComputeTranscodeEtcToBc.enabled &&
-            IsETCFormat(vkFormat.getIntendedFormatID()) && IsBCFormat(storageFormat.id))
+            IsETCFormat(vkFormat.getIntendedFormatID()) && IsBCFormat(storageFormatID))
         {
             useComputeTransCoding =
-                shouldUseComputeForTransCoding(vk::LevelIndex(index.getLevelIndex()));
+                shouldUseComputeForTransCoding(toVkLevel(index.getLevelIndex()));
             if (!useComputeTransCoding)
             {
                 loadFunctionInfo = GetEtcToBcTransCodingFunc(vkFormat.getIntendedFormatID());
@@ -8375,7 +8979,7 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
         ASSERT(storageFormat.pixelBytes != 0);
         const bool stencilOnly = formatInfo.sizedInternalFormat == GL_STENCIL_INDEX8;
 
-        if (!stencilOnly && storageFormat.id == angle::FormatID::D24_UNORM_S8_UINT)
+        if (!stencilOnly && storageFormatID == angle::FormatID::D24_UNORM_S8_UINT)
         {
             switch (type)
             {
@@ -8387,7 +8991,7 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
                     break;
             }
         }
-        if (!stencilOnly && storageFormat.id == angle::FormatID::D32_FLOAT_S8X24_UINT)
+        if (!stencilOnly && storageFormatID == angle::FormatID::D32_FLOAT_S8X24_UINT)
         {
             // If depth is D32FLOAT_S8, we must pack D32F tightly (no stencil) for CopyBufferToImage
             outputRowPitch = sizeof(float) * glExtents.width;
@@ -8446,7 +9050,7 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
         }
     }
 
-    const uint8_t *source = pixels + static_cast<ptrdiff_t>(inputSkipBytes);
+    const uint8_t *source = ANGLE_UNSAFE_TODO(pixels + static_cast<ptrdiff_t>(inputSkipBytes));
 
     // If possible, copy the buffer to the image directly on the host, to avoid having to use a temp
     // image (and do a double copy).
@@ -8470,8 +9074,8 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
     uint8_t *stagingPointer;
     VkDeviceSize stagingOffset;
     ANGLE_TRY(contextVk->initBufferForImageCopy(currentBuffer, allocationSize,
-                                                MemoryCoherency::CachedNonCoherent,
-                                                storageFormat.id, &stagingOffset, &stagingPointer));
+                                                MemoryCoherency::CachedNonCoherent, storageFormatID,
+                                                &stagingOffset, &stagingPointer));
 
     loadFunctionInfo.loadFunction(
         contextVk->getImageLoadContext(), glExtents.width, glExtents.height, glExtents.depth,
@@ -8482,28 +9086,38 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
     {
         gl::YuvFormatInfo yuvInfo(formatInfo.internalFormat, glExtents);
 
-        constexpr VkImageAspectFlagBits kPlaneAspectFlags[3] = {
+        static constexpr std::array<VkImageAspectFlagBits, 3> kPlaneAspectFlags = {
             VK_IMAGE_ASPECT_PLANE_0_BIT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_ASPECT_PLANE_2_BIT};
 
         // We only support mip level 0 and layerCount of 1 for YUV formats.
-        ASSERT(index.getLevelIndex() == 0);
+        ASSERT(index.getLevelIndex().get() == 0);
         ASSERT(index.getLayerCount() == 1);
+
+        int hSub = 1, vSub = 1;
+        gl::GetSubSampleFactor(formatInfo.internalFormat, &hSub, &vSub);
 
         for (uint32_t plane = 0; plane < yuvInfo.planeCount; plane++)
         {
+            gl::Offset planeOffset = offset;
+            if (plane > 0)
+            {
+                planeOffset.x = offset.x / hSub;
+                planeOffset.y = offset.y / vSub;
+            }
+
             VkBufferImageCopy copy           = {};
             copy.bufferOffset                = stagingOffset + yuvInfo.planeOffset[plane];
             copy.bufferRowLength             = 0;
             copy.bufferImageHeight           = 0;
             copy.imageSubresource.mipLevel   = 0;
             copy.imageSubresource.layerCount = 1;
-            gl_vk::GetOffset(offset, &copy.imageOffset);
+            gl_vk::GetOffset(planeOffset, &copy.imageOffset);
             gl_vk::GetExtent(yuvInfo.planeExtent[plane], &copy.imageExtent);
             copy.imageSubresource.baseArrayLayer = 0;
             copy.imageSubresource.aspectMask     = kPlaneAspectFlags[plane];
             appendSubresourceUpdate(
-                gl::LevelIndex(0),
-                SubresourceUpdate(stagingBuffer.get(), currentBuffer, copy, storageFormat.id));
+                gl::OwnerLevel(0),
+                SubresourceUpdate(stagingBuffer.get(), currentBuffer, copy, storageFormatID));
         }
 
         stagingBuffer.release();
@@ -8517,22 +9131,24 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
     copy.bufferRowLength   = bufferRowLength;
     copy.bufferImageHeight = bufferImageHeight;
 
-    gl::LevelIndex updateLevelGL(index.getLevelIndex());
+    gl::OwnerLevel updateLevelGL     = index.getLevelIndex();
     copy.imageSubresource.mipLevel   = updateLevelGL.get();
+    copy.imageSubresource.baseArrayLayer =
+        index.hasLayer() ? index.getLayerIndex().get() : offset.z;
     copy.imageSubresource.layerCount = index.getLayerCount();
 
     gl_vk::GetOffset(offset, &copy.imageOffset);
     gl_vk::GetExtent(glExtents, &copy.imageExtent);
 
-    if (gl::IsArrayTextureType(index.getType()))
+    if (index.getType() == gl::TextureType::_3D)
     {
-        copy.imageSubresource.baseArrayLayer = offset.z;
-        copy.imageOffset.z                   = 0;
-        copy.imageExtent.depth               = 1;
+        copy.imageSubresource.baseArrayLayer = 0;
+        copy.imageSubresource.layerCount     = 1;
     }
     else
     {
-        copy.imageSubresource.baseArrayLayer = index.hasLayer() ? index.getLayerIndex() : 0;
+        copy.imageOffset.z     = 0;
+        copy.imageExtent.depth = 1;
     }
 
     if (stencilAllocationSize > 0)
@@ -8541,7 +9157,7 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
         ASSERT((aspectFlags & VK_IMAGE_ASPECT_STENCIL_BIT) != 0);
 
         // Skip over depth data.
-        stagingPointer += outputDepthPitch * glExtents.depth;
+        ANGLE_UNSAFE_TODO(stagingPointer += outputDepthPitch * glExtents.depth);
         stagingOffset += outputDepthPitch * glExtents.depth;
 
         // recompute pitch for stencil data
@@ -8565,7 +9181,7 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
         stencilCopy.imageExtent                     = copy.imageExtent;
         stencilCopy.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_STENCIL_BIT;
         appendSubresourceUpdate(updateLevelGL, SubresourceUpdate(stagingBuffer.get(), currentBuffer,
-                                                                 stencilCopy, storageFormat.id));
+                                                                 stencilCopy, storageFormatID));
 
         aspectFlags &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
     }
@@ -8591,7 +9207,7 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
         appendSubresourceUpdate(
             updateLevelGL, SubresourceUpdate(stagingBuffer.get(), currentBuffer, copy,
                                              useComputeTransCoding ? vkFormat.getIntendedFormatID()
-                                                                   : storageFormat.id));
+                                                                   : storageFormatID));
         pruneSupersededUpdatesForLevel(contextVk, updateLevelGL, PruneReason::MemoryOptimization);
     }
 
@@ -8601,7 +9217,7 @@ angle::Result ImageHelper::stageSubresourceUpdateImpl(ContextVk *contextVk,
 
 angle::Result ImageHelper::updateSubresourceOnHost(ContextVk *contextVk,
                                                    ApplyImageUpdate applyUpdate,
-                                                   const gl::ImageIndex &index,
+                                                   const gl::OwnerImageIndex &index,
                                                    const gl::Extents &glExtents,
                                                    const gl::Offset &offset,
                                                    const uint8_t *source,
@@ -8632,14 +9248,16 @@ angle::Result ImageHelper::updateSubresourceOnHost(ContextVk *contextVk,
     // If there are staged updates that will be completely overwritten, try to drop them.  In
     // particular, this commonly happens where a clear is automatically staged for robustness or
     // other reasons, which would now be superseded by the data upload.
-    const gl::LevelIndex updateLevelGL(index.getLevelIndex());
-    const uint32_t layerIndex = index.hasLayer() ? index.getLayerIndex() : 0;
-    const uint32_t layerCount = index.getLayerCount();
-    const bool isArray            = gl::IsArrayTextureType(index.getType());
-    const uint32_t baseArrayLayer = isArray ? offset.z : layerIndex;
+    const gl::OwnerLevel updateLevelGL = index.getLevelIndex();
+    const gl::OwnerLayer layerIndex = index.hasLayer() ? index.getLayerIndex() : gl::OwnerLayer(0);
+    const bool isArray                  = gl::IsArrayTextureType(index.getType());
+    const bool is3D                     = mImageType == VK_IMAGE_TYPE_3D;
+    const gl::OwnerLayer baseArrayLayer = isArray || is3D ? gl::OwnerLayer(offset.z) : layerIndex;
+    const uint32_t layerCount           = isArray || is3D ? glExtents.depth : index.getLayerCount();
     const gl::Box updateBoundingBox =
         MakeUpdateBoundingBox(offset, glExtents, baseArrayLayer, layerCount);
-    pruneSupersededUpdatesForLevelImpl(contextVk, updateLevelGL, updateBoundingBox);
+    pruneSupersededUpdatesForLevelImpl(contextVk, updateLevelGL, updateBoundingBox,
+                                       PruneReason::MinimizeWorkBeforeFlush);
 
     // If there are still pending updates to this subresource, cannot overwrite it.
     if (hasStagedUpdatesForSubresource(updateLevelGL, baseArrayLayer, layerCount))
@@ -8658,14 +9276,15 @@ angle::Result ImageHelper::updateSubresourceOnHost(ContextVk *contextVk,
         transition.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         // The GENERAL layout is always guaranteed to be in
         // VkPhysicalDeviceHostImageCopyPropertiesEXT::pCopyDstLayouts
-        transition.newLayout = renderer->getVkImageLayout(ImageAccess::HostCopy);
-        transition.subresourceRange.aspectMask     = aspectMask;
+        transition.newLayout                   = renderer->getVkImageLayout(ImageAccess::HostCopy);
+        transition.subresourceRange.aspectMask = aspectMask;
         transition.subresourceRange.baseMipLevel   = 0;
         transition.subresourceRange.levelCount     = mLevelCount;
         transition.subresourceRange.baseArrayLayer = 0;
         transition.subresourceRange.layerCount     = mLayerCount;
 
-        ANGLE_VK_TRY(contextVk, vkTransitionImageLayoutEXT(renderer->getDevice(), 1, &transition));
+        ANGLE_VK_TRY(contextVk,
+                     VK_CALL(vkTransitionImageLayoutEXT, renderer->getDevice(), 1, &transition));
         mCurrentAccess = ImageAccess::HostCopy;
     }
     else if (mCurrentAccess == ImageAccess::HostCopy)
@@ -8687,7 +9306,8 @@ angle::Result ImageHelper::updateSubresourceOnHost(ContextVk *contextVk,
         }
     }
 
-    onWrite(updateLevelGL, 1, baseArrayLayer, layerCount, aspectMask);
+    const LevelIndex updateLevelVk = toVkLevel(updateLevelGL);
+    onWrite(updateLevelVk, 1, baseArrayLayer, layerCount, aspectMask);
     *copiedOut = true;
 
     // Perform the copy without holding the lock.  This is important for applications that perform
@@ -8697,8 +9317,8 @@ angle::Result ImageHelper::updateSubresourceOnHost(ContextVk *contextVk,
     // in this call (just without holding the lock), the sync function won't be called until the
     // copy is done.
     auto doCopy = [contextVk, image = mImage.getHandle(), source, memoryRowLength,
-                   memoryImageHeight, aspectMask, levelVk = toVkLevel(updateLevelGL), isArray,
-                   baseArrayLayer, layerCount, offset, glExtents,
+                   memoryImageHeight, aspectMask, levelVk = updateLevelVk, is3D, baseArrayLayer,
+                   layerCount, offset, glExtents,
                    layout = getCurrentLayout(renderer)](void *resultOut) {
         ANGLE_TRACE_EVENT0("gpu.angle", "Upload image data on host");
         ANGLE_UNUSED_VARIABLE(resultOut);
@@ -8710,12 +9330,17 @@ angle::Result ImageHelper::updateSubresourceOnHost(ContextVk *contextVk,
         copyRegion.memoryImageHeight               = memoryImageHeight;
         copyRegion.imageSubresource.aspectMask     = aspectMask;
         copyRegion.imageSubresource.mipLevel       = levelVk.get();
-        copyRegion.imageSubresource.baseArrayLayer = baseArrayLayer;
+        copyRegion.imageSubresource.baseArrayLayer = baseArrayLayer.get();
         copyRegion.imageSubresource.layerCount     = layerCount;
         gl_vk::GetOffset(offset, &copyRegion.imageOffset);
         gl_vk::GetExtent(glExtents, &copyRegion.imageExtent);
 
-        if (isArray)
+        if (is3D)
+        {
+            copyRegion.imageSubresource.baseArrayLayer = 0;
+            copyRegion.imageSubresource.layerCount     = 1;
+        }
+        else
         {
             copyRegion.imageOffset.z     = 0;
             copyRegion.imageExtent.depth = 1;
@@ -8728,7 +9353,7 @@ angle::Result ImageHelper::updateSubresourceOnHost(ContextVk *contextVk,
         copyInfo.regionCount                = 1;
         copyInfo.pRegions                   = &copyRegion;
 
-        VkResult result = vkCopyMemoryToImageEXT(contextVk->getDevice(), &copyInfo);
+        VkResult result = VK_CALL(vkCopyMemoryToImageEXT, contextVk->getDevice(), &copyInfo);
         if (result != VK_SUCCESS)
         {
             contextVk->handleError(result, __FILE__, ANGLE_FUNCTION, __LINE__);
@@ -8759,88 +9384,280 @@ angle::Result ImageHelper::updateSubresourceOnHost(ContextVk *contextVk,
     return angle::Result::Continue;
 }
 
-angle::Result ImageHelper::reformatStagedBufferUpdates(ContextVk *contextVk,
-                                                       angle::FormatID srcFormatID,
-                                                       angle::FormatID dstFormatID)
+angle::Result ImageHelper::createReformattedStagedBufferUpdate(
+    ContextVk *contextVk,
+    const angle::Format &srcFormat,
+    const angle::Format &dstFormat,
+    gl::TextureType dstTextureType,
+    const SubresourceUpdate &sourceUpdate,
+    SubresourceUpdate *reformattedUpdateOut)
 {
-    const angle::Format &srcFormat = angle::Format::Get(srcFormatID);
-    const angle::Format &dstFormat = angle::Format::Get(dstFormatID);
+    ASSERT(sourceUpdate.updateSource == UpdateSource::Buffer);
+    ASSERT(sourceUpdate.data.buffer.formatID == srcFormat.id);
+    ASSERT(reformattedUpdateOut != nullptr);
+
     const gl::InternalFormat &dstFormatInfo =
         gl::GetSizedInternalFormatInfo(dstFormat.glInternalFormat);
 
+    ASSERT(srcFormat.pixelReadFunction != nullptr);
+    ASSERT(dstFormat.pixelWriteFunction != nullptr);
+
+    const VkBufferImageCopy &copy    = sourceUpdate.data.buffer.copyRegion;
+    const uint32_t depthOrLayerCount = dstTextureType == gl::TextureType::_3D
+                                           ? copy.imageExtent.depth
+                                           : copy.imageSubresource.layerCount;
+
+    // Source and destination data are tightly packed.
+    const size_t srcDataRowPitch =
+        static_cast<size_t>(copy.imageExtent.width) * srcFormat.pixelBytes;
+    const size_t dstDataRowPitch =
+        static_cast<size_t>(copy.imageExtent.width) * dstFormat.pixelBytes;
+    const size_t srcDataDepthPitch = srcDataRowPitch * copy.imageExtent.height;
+    const size_t dstDataDepthPitch = dstDataRowPitch * copy.imageExtent.height;
+    const size_t dstBufferSize     = dstDataDepthPitch * depthOrLayerCount;
+
+    vk::BufferHelper *srcBuffer = sourceUpdate.data.buffer.bufferHelper;
+    ASSERT(srcBuffer->isMapped());
+    // bufferOffset is relative to the mapped buffer block.
+    uint8_t *srcData = ANGLE_UNSAFE_TODO(srcBuffer->getBlockMemory() + copy.bufferOffset);
+
+    std::unique_ptr<RefCounted<BufferHelper>> stagingBuffer =
+        std::make_unique<RefCounted<BufferHelper>>();
+    BufferHelper *dstBuffer = &stagingBuffer->get();
+
+    uint8_t *dstData;
+    VkDeviceSize dstBufferOffset;
+    ANGLE_TRY(contextVk->initBufferForImageCopy(dstBuffer, dstBufferSize,
+                                                MemoryCoherency::CachedNonCoherent, dstFormat.id,
+                                                &dstBufferOffset, &dstData));
+
+    rx::PixelReadFunction pixelReadFunction   = srcFormat.pixelReadFunction;
+    rx::PixelWriteFunction pixelWriteFunction = dstFormat.pixelWriteFunction;
+
+    CopyImageCHROMIUM(srcData, srcDataRowPitch, srcFormat.pixelBytes, srcDataDepthPitch,
+                      pixelReadFunction, dstData, dstDataRowPitch, dstFormat.pixelBytes,
+                      dstDataDepthPitch, pixelWriteFunction, dstFormatInfo.format,
+                      dstFormatInfo.componentType, copy.imageExtent.width, copy.imageExtent.height,
+                      depthOrLayerCount, false, false, false);
+
+    VkBufferImageCopy reformattedCopy = copy;
+    reformattedCopy.bufferOffset      = dstBufferOffset;
+    SubresourceUpdate reformattedUpdate(stagingBuffer.release(), dstBuffer, reformattedCopy,
+                                        dstFormat.id);
+    *reformattedUpdateOut = std::move(reformattedUpdate);
+
+    return angle::Result::Continue;
+}
+
+angle::Result ImageHelper::reformatStagedBufferUpdates(ContextVk *contextVk,
+                                                       const angle::Format &srcFormat,
+                                                       const angle::Format &dstFormat,
+                                                       gl::TextureType dstTextureType)
+{
     for (SubresourceUpdates &levelUpdates : mSubresourceUpdates)
     {
         for (SubresourceUpdate &update : levelUpdates)
         {
-            // Right now whenever we stage update from a source image, the formats always match.
-            ASSERT(valid() || update.updateSource != UpdateSource::Image ||
-                   update.data.image.formatID == srcFormatID);
-
-            if (update.updateSource == UpdateSource::Buffer &&
-                update.data.buffer.formatID == srcFormatID)
+            if (update.updateSource != UpdateSource::Buffer ||
+                update.data.buffer.formatID != srcFormat.id)
             {
-                const VkBufferImageCopy &copy = update.data.buffer.copyRegion;
-
-                // Source and dst data are tightly packed
-                const size_t srcDataRowPitch = copy.imageExtent.width * srcFormat.pixelBytes;
-                const size_t dstDataRowPitch = copy.imageExtent.width * dstFormat.pixelBytes;
-
-                const size_t srcDataDepthPitch = srcDataRowPitch * copy.imageExtent.height;
-                const size_t dstDataDepthPitch = dstDataRowPitch * copy.imageExtent.height;
-
-                // Retrieve source buffer
-                vk::BufferHelper *srcBuffer = update.data.buffer.bufferHelper;
-                ASSERT(srcBuffer->isMapped());
-                // The bufferOffset is relative to the buffer block. We have to use the buffer
-                // block's memory pointer to get the source data pointer.
-                uint8_t *srcData = srcBuffer->getBlockMemory() + copy.bufferOffset;
-
-                // Allocate memory with dstFormat
-                std::unique_ptr<RefCounted<BufferHelper>> stagingBuffer =
-                    std::make_unique<RefCounted<BufferHelper>>();
-                BufferHelper *dstBuffer = &stagingBuffer->get();
-
-                uint8_t *dstData;
-                VkDeviceSize dstBufferOffset;
-                size_t dstBufferSize = dstDataDepthPitch * copy.imageExtent.depth;
-                ANGLE_TRY(contextVk->initBufferForImageCopy(
-                    dstBuffer, dstBufferSize, MemoryCoherency::CachedNonCoherent, dstFormatID,
-                    &dstBufferOffset, &dstData));
-
-                rx::PixelReadFunction pixelReadFunction   = srcFormat.pixelReadFunction;
-                rx::PixelWriteFunction pixelWriteFunction = dstFormat.pixelWriteFunction;
-
-                CopyImageCHROMIUM(srcData, srcDataRowPitch, srcFormat.pixelBytes, srcDataDepthPitch,
-                                  pixelReadFunction, dstData, dstDataRowPitch, dstFormat.pixelBytes,
-                                  dstDataDepthPitch, pixelWriteFunction, dstFormatInfo.format,
-                                  dstFormatInfo.componentType, copy.imageExtent.width,
-                                  copy.imageExtent.height, copy.imageExtent.depth, false, false,
-                                  false);
-
-                // Replace srcBuffer with dstBuffer
-                update.data.buffer.bufferHelper            = dstBuffer;
-                update.data.buffer.formatID                = dstFormatID;
-                update.data.buffer.copyRegion.bufferOffset = dstBufferOffset;
-
-                // Update total staging buffer size
-                mTotalStagedBufferUpdateSize -= srcBuffer->getSize();
-                mTotalStagedBufferUpdateSize += dstBuffer->getSize();
-
-                // Let update structure owns the staging buffer
-                if (update.refCounted.buffer)
-                {
-                    if (update.refCounted.buffer->getAndReleaseRef() == 1)
-                    {
-                        update.refCounted.buffer->get().release(contextVk);
-                        SafeDelete(update.refCounted.buffer);
-                    }
-                }
-                update.refCounted.buffer = stagingBuffer.release();
-                update.refCounted.buffer->addRef();
+                continue;
             }
+
+            SubresourceUpdate reformattedUpdate;
+            ANGLE_TRY(createReformattedStagedBufferUpdate(
+                contextVk, srcFormat, dstFormat, dstTextureType, update, &reformattedUpdate));
+
+            const VkDeviceSize sourceSize = update.data.buffer.bufferHelper->getSize();
+            const VkDeviceSize reformattedSize =
+                reformattedUpdate.data.buffer.bufferHelper->getSize();
+            update.release(contextVk->getRenderer());
+            update = std::move(reformattedUpdate);
+            mTotalStagedBufferUpdateSize -= sourceSize;
+            mTotalStagedBufferUpdateSize += reformattedSize;
         }
     }
 
+    return angle::Result::Continue;
+}
+
+ImageHelper::ImageUpdateReadback::ImageUpdateReadback(Renderer *rendererIn,
+                                                      SubresourceUpdate *updateIn)
+    : renderer(rendererIn),
+      buffer(std::make_unique<RefCounted<BufferHelper>>()),
+      update(updateIn),
+      srcData(nullptr)
+{}
+
+ImageHelper::ImageUpdateReadback::ImageUpdateReadback(ImageUpdateReadback &&other) noexcept
+    : renderer(other.renderer),
+      buffer(std::move(other.buffer)),
+      update(other.update),
+      srcData(other.srcData)
+{}
+
+ImageHelper::ImageUpdateReadback::~ImageUpdateReadback()
+{
+    if (buffer)
+    {
+        buffer->get().release(renderer);
+    }
+}
+
+angle::Result ImageHelper::reformatStagedImageUpdateBatch(
+    ContextVk *contextVk,
+    const angle::Format &srcFormat,
+    const angle::Format &dstFormat,
+    gl::TextureType dstTextureType,
+    std::vector<ImageUpdateReadback> *readbacks)
+{
+    if (readbacks->empty())
+    {
+        return angle::Result::Continue;
+    }
+
+    Renderer *renderer = contextVk->getRenderer();
+
+    // Updates retain their source images until the batch completes.
+    ANGLE_VK_PERF_WARNING(contextVk, GL_DEBUG_SEVERITY_HIGH,
+                          "GPU stall due to staged texture format conversion");
+    ANGLE_TRY(contextVk->finishImpl(QueueSubmitReason::TextureReformatToRenderable));
+
+    for (ImageUpdateReadback &readback : *readbacks)
+    {
+        BufferHelper *buffer = &readback.buffer->get();
+        ANGLE_TRY(buffer->invalidate(renderer));
+
+        SubresourceUpdate &update    = *readback.update;
+        const VkImageCopy copy       = update.data.image.copyRegion;
+        VkBufferImageCopy bufferCopy = {};
+        const uintptr_t blockAddress = reinterpret_cast<uintptr_t>(buffer->getBlockMemory());
+        const uintptr_t dataAddress  = reinterpret_cast<uintptr_t>(readback.srcData);
+        ASSERT(blockAddress != 0 && dataAddress >= blockAddress);
+        const uintptr_t readbackOffset = dataAddress - blockAddress;
+        ASSERT(readbackOffset <= buffer->getBlockMemorySize());
+        bufferCopy.bufferOffset             = static_cast<VkDeviceSize>(readbackOffset);
+        bufferCopy.imageSubresource         = copy.dstSubresource;
+        bufferCopy.imageOffset              = copy.dstOffset;
+        bufferCopy.imageExtent              = copy.extent;
+        RefCounted<BufferHelper> *bufferRef = readback.buffer.release();
+        SubresourceUpdate sourceUpdate(bufferRef, buffer, bufferCopy, srcFormat.id);
+        SubresourceUpdate reformattedUpdate;
+        angle::Result result = createReformattedStagedBufferUpdate(
+            contextVk, srcFormat, dstFormat, dstTextureType, sourceUpdate, &reformattedUpdate);
+        sourceUpdate.release(renderer);
+        ANGLE_TRY(result);
+
+        const VkDeviceSize reformattedSize = reformattedUpdate.data.buffer.bufferHelper->getSize();
+        update.release(renderer);
+        update = std::move(reformattedUpdate);
+        mTotalStagedBufferUpdateSize += reformattedSize;
+    }
+
+    readbacks->clear();
+    return angle::Result::Continue;
+}
+
+angle::Result ImageHelper::reformatStagedImageUpdates(ContextVk *contextVk,
+                                                      const angle::Format &srcFormat,
+                                                      const angle::Format &dstFormat,
+                                                      gl::TextureType dstTextureType)
+{
+    std::vector<ImageUpdateReadback> readbacks;
+    Renderer *renderer                 = contextVk->getRenderer();
+    VkDeviceSize readbackBatchSize     = 0;
+    VkDeviceSize readbackBatchCapacity = 0;
+
+    // Bound readback batches by staging allocation capacity and mip level.
+    for (SubresourceUpdates &levelUpdates : mSubresourceUpdates)
+    {
+        for (SubresourceUpdate &update : levelUpdates)
+        {
+            if (update.updateSource != UpdateSource::Image ||
+                update.data.image.formatID != srcFormat.id)
+            {
+                continue;
+            }
+
+            const VkImageCopy &copy = update.data.image.copyRegion;
+            ASSERT(copy.srcSubresource.layerCount == copy.dstSubresource.layerCount);
+            const gl::Box sourceBox(copy.srcOffset.x, copy.srcOffset.y, copy.srcOffset.z,
+                                    static_cast<int>(copy.extent.width),
+                                    static_cast<int>(copy.extent.height),
+                                    static_cast<int>(copy.extent.depth));
+            readbacks.emplace_back(renderer, &update);
+            ImageUpdateReadback &readback = readbacks.back();
+            ASSERT(update.refCounted.image != nullptr);
+            ImageHelper *srcImage = &update.refCounted.image->get();
+            ASSERT(srcImage->valid());
+            ASSERT(srcImage->getActualFormatID() == srcFormat.id);
+            ANGLE_TRY(srcImage->copyImageDataToBuffer(
+                contextVk, srcImage->toGLLevel(LevelIndex(copy.srcSubresource.mipLevel)),
+                copy.srcSubresource.layerCount, gl::OwnerLayer(copy.srcSubresource.baseArrayLayer),
+                sourceBox, &readback.buffer->get(), &readback.srcData));
+
+            const BufferHelper &buffer = readback.buffer->get();
+            readbackBatchCapacity = std::max(readbackBatchCapacity, buffer.getBlockMemorySize());
+            if (readbackBatchCapacity == 0 || readbackBatchSize >= readbackBatchCapacity ||
+                buffer.getSize() >= readbackBatchCapacity - readbackBatchSize)
+            {
+                ANGLE_TRY(reformatStagedImageUpdateBatch(contextVk, srcFormat, dstFormat,
+                                                         dstTextureType, &readbacks));
+                readbackBatchSize     = 0;
+                readbackBatchCapacity = 0;
+            }
+            else
+            {
+                readbackBatchSize += buffer.getSize();
+            }
+        }
+
+        ANGLE_TRY(reformatStagedImageUpdateBatch(contextVk, srcFormat, dstFormat, dstTextureType,
+                                                 &readbacks));
+        readbackBatchSize     = 0;
+        readbackBatchCapacity = 0;
+    }
+
+    assertSubresourceUpdateRefCountsConsistent();
+    return angle::Result::Continue;
+}
+
+angle::Result ImageHelper::reformatStagedUpdates(ContextVk *contextVk,
+                                                 angle::FormatID srcFormatID,
+                                                 angle::FormatID dstFormatID,
+                                                 gl::TextureType dstTextureType)
+{
+    const angle::Format &srcFormat = angle::Format::Get(srcFormatID);
+    const angle::Format &dstFormat = angle::Format::Get(dstFormatID);
+
+    bool hasBufferUpdatesToReformat = false;
+    bool hasImageUpdatesToReformat  = false;
+    for (const SubresourceUpdates &levelUpdates : mSubresourceUpdates)
+    {
+        for (const SubresourceUpdate &update : levelUpdates)
+        {
+            hasBufferUpdatesToReformat |= update.updateSource == UpdateSource::Buffer &&
+                                          update.data.buffer.formatID == srcFormatID;
+            hasImageUpdatesToReformat |= update.updateSource == UpdateSource::Image &&
+                                         update.data.image.formatID == srcFormatID;
+        }
+    }
+    if (!hasBufferUpdatesToReformat && !hasImageUpdatesToReformat)
+    {
+        return angle::Result::Continue;
+    }
+
+    ASSERT(srcFormat.pixelReadFunction != nullptr);
+    ASSERT(dstFormat.pixelWriteFunction != nullptr);
+
+    if (hasBufferUpdatesToReformat)
+    {
+        ANGLE_TRY(reformatStagedBufferUpdates(contextVk, srcFormat, dstFormat, dstTextureType));
+    }
+    if (hasImageUpdatesToReformat)
+    {
+        ANGLE_TRY(reformatStagedImageUpdates(contextVk, srcFormat, dstFormat, dstTextureType));
+    }
     return angle::Result::Continue;
 }
 
@@ -8868,17 +9685,9 @@ angle::Result ImageHelper::calculateBufferInfo(ContextVk *contextVk,
         return angle::Result::Continue;
     }
 
-    ANGLE_VK_CHECK_MATH(contextVk,
-                        formatInfo.computeRowPitch(type, glExtents.width, unpack.alignment,
-                                                   unpack.rowLength, inputRowPitch));
-
-    ANGLE_VK_CHECK_MATH(contextVk,
-                        formatInfo.computeDepthPitch(glExtents.height, unpack.imageHeight,
-                                                     *inputRowPitch, inputDepthPitch));
-
-    ANGLE_VK_CHECK_MATH(
-        contextVk, formatInfo.computeSkipBytes(type, *inputRowPitch, *inputDepthPitch, unpack, is3D,
-                                               inputSkipBytes));
+    ANGLE_VK_CHECK_MATH(contextVk, formatInfo.computeRowDepthSkipBytes(
+                                       type, glExtents.width, glExtents.height, unpack, is3D,
+                                       inputRowPitch, inputDepthPitch, inputSkipBytes));
 
     return angle::Result::Continue;
 }
@@ -8892,25 +9701,36 @@ void ImageHelper::onRenderPassAttach(const QueueSerial &queueSerial)
     mPipelineStageAccessHeuristic.onAccess(PipelineStageGroup::FragmentOnly);
 }
 
-void ImageHelper::onWrite(gl::LevelIndex levelStart,
+void ImageHelper::onWrite(LevelIndex levelStart,
                           uint32_t levelCount,
-                          uint32_t layerStart,
+                          gl::OwnerLayer layerStart,
                           uint32_t layerCount,
                           VkImageAspectFlags aspectFlags)
 {
+    ASSERT((levelStart + levelCount).get() <= mLevelCount);
+    // As a special case, the caller might get kMaxContentDefinedLayerCount as layer and a layer
+    // count of 0.
+    const bool isInDepthRange =
+        mImageType == VK_IMAGE_TYPE_3D &&
+        (layerStart + layerCount).get() <= std::max(mExtents.depth >> levelStart.get(), 1u);
+    const bool isInLayerRange =
+        mImageType != VK_IMAGE_TYPE_3D && (layerStart + layerCount).get() <= mLayerCount;
+    ASSERT((layerStart == gl::OwnerLayer(kMaxContentDefinedLayerCount) && layerCount == 0) ||
+           isInDepthRange || isInLayerRange);
+
     mCurrentSingleClearValue.reset();
 
     // Mark contents of the given subresource as defined.
-    setContentDefined(toVkLevel(levelStart), levelCount, layerStart, layerCount, aspectFlags);
+    setContentDefined(levelStart, levelCount, layerStart, layerCount, aspectFlags);
 
     setSubresourcesWrittenSinceBarrier(levelStart, levelCount, layerStart, layerCount);
 }
 
-bool ImageHelper::hasSubresourceDefinedContent(gl::LevelIndex level,
-                                               uint32_t layerIndex,
+bool ImageHelper::hasSubresourceDefinedContent(gl::OwnerLevel level,
+                                               gl::OwnerLayer layerIndex,
                                                uint32_t layerCount) const
 {
-    if (layerIndex >= kMaxContentDefinedLayerCount)
+    if (layerIndex.get() >= kMaxContentDefinedLayerCount)
     {
         return true;
     }
@@ -8921,11 +9741,11 @@ bool ImageHelper::hasSubresourceDefinedContent(gl::LevelIndex level,
         .any();
 }
 
-bool ImageHelper::hasSubresourceDefinedStencilContent(gl::LevelIndex level,
-                                                      uint32_t layerIndex,
+bool ImageHelper::hasSubresourceDefinedStencilContent(gl::OwnerLevel level,
+                                                      gl::OwnerLayer layerIndex,
                                                       uint32_t layerCount) const
 {
-    if (layerIndex >= kMaxContentDefinedLayerCount)
+    if (layerIndex.get() >= kMaxContentDefinedLayerCount)
     {
         return true;
     }
@@ -8937,17 +9757,18 @@ bool ImageHelper::hasSubresourceDefinedStencilContent(gl::LevelIndex level,
         .any();
 }
 
-void ImageHelper::invalidateEntireLevelContent(vk::ErrorContext *context, gl::LevelIndex level)
+void ImageHelper::invalidateEntireLevelContent(vk::ErrorContext *context, gl::OwnerLevel level)
 {
     invalidateSubresourceContentImpl(
-        context, level, 0, mLayerCount,
+        context, level, gl::OwnerLayer(0),
+        mImageType == VK_IMAGE_TYPE_3D ? mExtents.depth : mLayerCount,
         static_cast<VkImageAspectFlagBits>(getIntendedAspectFlags() & ~VK_IMAGE_ASPECT_STENCIL_BIT),
         nullptr, nullptr);
 }
 
 void ImageHelper::invalidateSubresourceContent(ContextVk *contextVk,
-                                               gl::LevelIndex level,
-                                               uint32_t layerIndex,
+                                               gl::OwnerLevel level,
+                                               gl::OwnerLayer layerIndex,
                                                uint32_t layerCount,
                                                bool *preferToKeepContentsDefinedOut)
 {
@@ -8959,32 +9780,34 @@ void ImageHelper::invalidateSubresourceContent(ContextVk *contextVk,
     if (layerLimitReached)
     {
         const char *aspectName = (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? "depth" : "color");
-        ANGLE_VK_PERF_WARNING(
+        ANGLE_UNSAFE_TODO(ANGLE_VK_PERF_WARNING(
             contextVk, GL_DEBUG_SEVERITY_LOW,
-            "glInvalidateFramebuffer (%s) ineffective on attachments with layer >= 8", aspectName);
+            "glInvalidateFramebuffer (%s) ineffective on attachments with layer >= 8", aspectName));
     }
 }
 
 void ImageHelper::invalidateEntireLevelStencilContent(vk::ErrorContext *context,
-                                                      gl::LevelIndex level)
+                                                      gl::OwnerLevel level)
 {
     if (getIntendedFormat().stencilBits > 0)
     {
-        invalidateSubresourceContentImpl(context, level, 0, mLayerCount,
-                                         VK_IMAGE_ASPECT_STENCIL_BIT, nullptr, nullptr);
+        invalidateSubresourceContentImpl(
+            context, level, gl::OwnerLayer(0),
+            mImageType == VK_IMAGE_TYPE_3D ? mExtents.depth : mLayerCount,
+            VK_IMAGE_ASPECT_STENCIL_BIT, nullptr, nullptr);
     }
 }
 
 void ImageHelper::invalidateSubresourceStencilContent(ContextVk *contextVk,
-                                                      gl::LevelIndex level,
-                                                      uint32_t layerIndex,
+                                                      gl::OwnerLevel level,
+                                                      gl::OwnerLayer layerIndex,
                                                       uint32_t layerCount,
                                                       bool *preferToKeepContentsDefinedOut)
 {
     bool layerLimitReached = false;
     invalidateSubresourceContentImpl(contextVk, level, layerIndex, layerCount,
-                                     VK_IMAGE_ASPECT_STENCIL_BIT,
-                                     preferToKeepContentsDefinedOut, &layerLimitReached);
+                                     VK_IMAGE_ASPECT_STENCIL_BIT, preferToKeepContentsDefinedOut,
+                                     &layerLimitReached);
     if (layerLimitReached)
     {
         ANGLE_VK_PERF_WARNING(
@@ -8994,8 +9817,8 @@ void ImageHelper::invalidateSubresourceStencilContent(ContextVk *contextVk,
 }
 
 void ImageHelper::invalidateSubresourceContentImpl(vk::ErrorContext *context,
-                                                   gl::LevelIndex level,
-                                                   uint32_t layerIndex,
+                                                   gl::OwnerLevel level,
+                                                   gl::OwnerLayer layerIndex,
                                                    uint32_t layerCount,
                                                    VkImageAspectFlagBits aspect,
                                                    bool *preferToKeepContentsDefinedOut,
@@ -9046,7 +9869,7 @@ void ImageHelper::invalidateSubresourceContentImpl(vk::ErrorContext *context,
         return;
     }
 
-    if (layerIndex >= kMaxContentDefinedLayerCount)
+    if (layerIndex.get() >= kMaxContentDefinedLayerCount)
     {
         ASSERT(layerLimitReachedOut != nullptr);
         *layerLimitReachedOut = true;
@@ -9066,8 +9889,8 @@ void ImageHelper::invalidateSubresourceContentImpl(vk::ErrorContext *context,
     }
 
     // The VkImage data has been invalidated, the previous storeOp maybe turned into DontCare, which
-    // means there is no grantee that it still contains mCurrentSingleClearValue data. THis is also
-    // consistent with mVkImageContentDefined since we have just cleared the bits.
+    // means there is no guarantee that it still contains mCurrentSingleClearValue data. This is
+    // also consistent with mVkImageContentDefined since we have just cleared the bits.
     mCurrentSingleClearValue.reset();
 
     // If there are emulated channels, stage a clear to make sure those channels continue to contain
@@ -9083,8 +9906,8 @@ void ImageHelper::invalidateSubresourceContentImpl(vk::ErrorContext *context,
     }
 }
 
-void ImageHelper::restoreSubresourceContent(gl::LevelIndex level,
-                                            uint32_t layerIndex,
+void ImageHelper::restoreSubresourceContent(gl::OwnerLevel level,
+                                            gl::OwnerLayer layerIndex,
                                             uint32_t layerCount)
 {
     restoreSubresourceContentImpl(
@@ -9092,19 +9915,19 @@ void ImageHelper::restoreSubresourceContent(gl::LevelIndex level,
         static_cast<VkImageAspectFlagBits>(getAspectFlags() & ~VK_IMAGE_ASPECT_STENCIL_BIT));
 }
 
-void ImageHelper::restoreSubresourceStencilContent(gl::LevelIndex level,
-                                                   uint32_t layerIndex,
+void ImageHelper::restoreSubresourceStencilContent(gl::OwnerLevel level,
+                                                   gl::OwnerLayer layerIndex,
                                                    uint32_t layerCount)
 {
     restoreSubresourceContentImpl(level, layerIndex, layerCount, VK_IMAGE_ASPECT_STENCIL_BIT);
 }
 
-void ImageHelper::restoreSubresourceContentImpl(gl::LevelIndex level,
-                                                uint32_t layerIndex,
+void ImageHelper::restoreSubresourceContentImpl(gl::OwnerLevel level,
+                                                gl::OwnerLayer layerIndex,
                                                 uint32_t layerCount,
                                                 VkImageAspectFlagBits aspect)
 {
-    if (layerIndex >= kMaxContentDefinedLayerCount)
+    if (layerIndex.get() >= kMaxContentDefinedLayerCount)
     {
         return;
     }
@@ -9161,10 +9984,7 @@ bool ImageHelper::isVkImageContentDefined() const
 angle::Result ImageHelper::stagePartialClear(ContextVk *contextVk,
                                              const gl::Box &clearArea,
                                              const ClearTextureMode clearMode,
-                                             gl::TextureType textureType,
-                                             uint32_t levelIndex,
-                                             uint32_t layerIndex,
-                                             uint32_t layerCount,
+                                             const gl::OwnerImageIndex &index,
                                              GLenum type,
                                              const gl::InternalFormat &formatInfo,
                                              const Format &vkFormat,
@@ -9180,7 +10000,7 @@ angle::Result ImageHelper::stagePartialClear(ContextVk *contextVk,
     uint8_t intendedData[16] = {0};
     if (data != nullptr)
     {
-        memcpy(intendedData, data, intendedPixelSize);
+        ANGLE_UNSAFE_TODO(memcpy(intendedData, data, intendedPixelSize));
     }
 
     // The appropriate loading function is used to take the original value as a single pixel and
@@ -9224,57 +10044,34 @@ angle::Result ImageHelper::stagePartialClear(ContextVk *contextVk,
         aspectFlags |= formatInfo.stencilBits > 0 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0;
     }
 
+    const gl::OwnerLevel levelIndexGL = index.getLevelIndex();
+    const bool is3D                   = index.getType() == gl::TextureType::_3D;
+    ASSERT(!is3D || index.getLayerIndex().get() == static_cast<uint32_t>(clearArea.z));
+    ASSERT(!is3D || index.getLayerCount() == static_cast<uint32_t>(clearArea.depth));
+
+    const gl::OwnerLayer layerIndex = index.getLayerIndex();
+    const uint32_t layerCount       = index.getLayerCount();
+
     if (clearMode == ClearTextureMode::FullClear)
     {
-        bool useLayerAsDepth = textureType == gl::TextureType::CubeMap ||
-                               textureType == gl::TextureType::CubeMapArray ||
-                               textureType == gl::TextureType::_2DArray ||
-                               textureType == gl::TextureType::_2DMultisampleArray;
-        const gl::ImageIndex index = gl::ImageIndex::MakeFromType(
-            textureType, levelIndex, 0, useLayerAsDepth ? clearArea.depth : 1);
-
-        appendSubresourceUpdate(gl::LevelIndex(levelIndex),
-                                SubresourceUpdate(aspectFlags, clearValue, index));
+        appendSubresourceUpdate(
+            levelIndexGL,
+            SubresourceUpdate(aspectFlags, clearValue, levelIndexGL, layerIndex, layerCount));
     }
     else
     {
-        appendSubresourceUpdate(gl::LevelIndex(levelIndex),
-                                SubresourceUpdate(aspectFlags, clearValue, textureType, levelIndex,
-                                                  layerIndex, layerCount, clearArea));
+        appendSubresourceUpdate(
+            levelIndexGL,
+            SubresourceUpdate(
+                aspectFlags, clearValue, levelIndexGL, layerIndex, layerCount,
+                gl::Rectangle(clearArea.x, clearArea.y, clearArea.width, clearArea.height)));
     }
-    return angle::Result::Continue;
-}
-
-angle::Result ImageHelper::stageSubresourceUpdate(ContextVk *contextVk,
-                                                  const gl::ImageIndex &index,
-                                                  const gl::Extents &glExtents,
-                                                  const gl::Offset &offset,
-                                                  const gl::InternalFormat &formatInfo,
-                                                  const gl::PixelUnpackState &unpack,
-                                                  GLenum type,
-                                                  const uint8_t *pixels,
-                                                  const Format &vkFormat,
-                                                  ImageFormatSupport formatSupport,
-                                                  ApplyImageUpdate applyUpdate,
-                                                  bool *updateAppliedImmediatelyOut)
-{
-    GLuint inputRowPitch   = 0;
-    GLuint inputDepthPitch = 0;
-    GLuint inputSkipBytes  = 0;
-    ANGLE_TRY(calculateBufferInfo(contextVk, glExtents, formatInfo, unpack, type, index.usesTex3D(),
-                                  &inputRowPitch, &inputDepthPitch, &inputSkipBytes));
-
-    ANGLE_TRY(stageSubresourceUpdateImpl(contextVk, index, glExtents, offset, formatInfo, unpack,
-                                         type, pixels, vkFormat, formatSupport, inputRowPitch,
-                                         inputDepthPitch, inputSkipBytes, applyUpdate,
-                                         updateAppliedImmediatelyOut));
-
     return angle::Result::Continue;
 }
 
 angle::Result ImageHelper::stageSubresourceUpdateAndGetData(ContextVk *contextVk,
                                                             size_t allocationSize,
-                                                            const gl::ImageIndex &imageIndex,
+                                                            const gl::OwnerImageIndex &imageIndex,
                                                             const gl::Extents &glExtents,
                                                             const gl::Offset &offset,
                                                             uint8_t **dstData,
@@ -9289,7 +10086,7 @@ angle::Result ImageHelper::stageSubresourceUpdateAndGetData(ContextVk *contextVk
                                                 MemoryCoherency::CachedNonCoherent, formatID,
                                                 &stagingOffset, dstData));
 
-    gl::LevelIndex updateLevelGL(imageIndex.getLevelIndex());
+    const gl::OwnerLevel updateLevelGL = imageIndex.getLevelIndex();
 
     VkBufferImageCopy copy               = {};
     copy.bufferOffset                    = stagingOffset;
@@ -9297,7 +10094,8 @@ angle::Result ImageHelper::stageSubresourceUpdateAndGetData(ContextVk *contextVk
     copy.bufferImageHeight               = glExtents.height;
     copy.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
     copy.imageSubresource.mipLevel       = updateLevelGL.get();
-    copy.imageSubresource.baseArrayLayer = imageIndex.hasLayer() ? imageIndex.getLayerIndex() : 0;
+    copy.imageSubresource.baseArrayLayer =
+        imageIndex.hasLayer() ? imageIndex.getLayerIndex().get() : 0;
     copy.imageSubresource.layerCount     = imageIndex.getLayerCount();
 
     // Note: Only support color now
@@ -9314,7 +10112,7 @@ angle::Result ImageHelper::stageSubresourceUpdateAndGetData(ContextVk *contextVk
 
 angle::Result ImageHelper::stageSubresourceUpdateFromFramebuffer(
     const gl::Context *context,
-    const gl::ImageIndex &index,
+    const gl::OwnerImageIndex &index,
     const gl::Rectangle &sourceArea,
     const gl::Offset &dstOffset,
     const gl::Extents &dstExtent,
@@ -9376,9 +10174,9 @@ angle::Result ImageHelper::stageSubresourceUpdateFromFramebuffer(
     {
         // When a conversion is required, we need to use the loadFunction to read from a temporary
         // buffer instead so its an even slower path.
-        const size_t bufferSize = static_cast<size_t>(clippedRectangle.width) *
-                                  static_cast<size_t>(clippedRectangle.height) *
-                                  storageFormat.pixelBytes;
+        const size_t bufferSize           = static_cast<size_t>(clippedRectangle.width) *
+                                            static_cast<size_t>(clippedRectangle.height) *
+                                            storageFormat.pixelBytes;
         angle::MemoryBuffer *memoryBuffer = nullptr;
         ANGLE_VK_CHECK_ALLOC(contextVk, context->getScratchBuffer(bufferSize, &memoryBuffer));
 
@@ -9400,7 +10198,18 @@ angle::Result ImageHelper::stageSubresourceUpdateFromFramebuffer(
                                                 stagingPointer));
     }
 
-    gl::LevelIndex updateLevelGL(index.getLevelIndex());
+    const gl::OwnerLevel updateLevelGL = index.getLevelIndex();
+
+    // If the image is not an array type, the base layer index and layer count should be 0 and 1
+    // respectively.
+    uint32_t layerIndex = index.hasLayer() ? index.getLayerIndex().get() : 0;
+    uint32_t layerCount = index.getLayerCount();
+    if (index.getType() == gl::TextureType::_3D)
+    {
+        ASSERT(static_cast<uint32_t>(dstOffset.z) == layerIndex);
+        layerIndex = 0;
+        layerCount = 1;
+    }
 
     // 3- enqueue the destination image subresource update
     VkBufferImageCopy copyToImage               = {};
@@ -9409,8 +10218,8 @@ angle::Result ImageHelper::stageSubresourceUpdateFromFramebuffer(
     copyToImage.bufferImageHeight               = clippedRectangle.height;
     copyToImage.imageSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
     copyToImage.imageSubresource.mipLevel       = updateLevelGL.get();
-    copyToImage.imageSubresource.baseArrayLayer = index.hasLayer() ? index.getLayerIndex() : 0;
-    copyToImage.imageSubresource.layerCount     = index.getLayerCount();
+    copyToImage.imageSubresource.baseArrayLayer = layerIndex;
+    copyToImage.imageSubresource.layerCount     = layerCount;
     gl_vk::GetOffset(dstOffset, &copyToImage.imageOffset);
     gl_vk::GetExtent(dstExtent, &copyToImage.imageExtent);
 
@@ -9422,94 +10231,143 @@ angle::Result ImageHelper::stageSubresourceUpdateFromFramebuffer(
 }
 
 void ImageHelper::stageSubresourceUpdateFromImage(RefCounted<ImageHelper> *image,
-                                                  const gl::ImageIndex &index,
+                                                  const gl::OwnerImageIndex &index,
                                                   LevelIndex srcMipLevel,
+                                                  LayerIndex srcLayerIndex,
                                                   const gl::Offset &destOffset,
                                                   const gl::Extents &glExtents,
-                                                  const VkImageType imageType)
+                                                  const VkImageType srcImageType,
+                                                  const VkImageType dstImageType,
+                                                  ImageUpdateOrder updateOrder)
 {
-    gl::LevelIndex updateLevelGL(index.getLevelIndex());
+    const gl::OwnerLevel updateLevelGL  = index.getLevelIndex();
     VkImageAspectFlags imageAspectFlags = vk::GetFormatAspectFlags(image->get().getActualFormat());
 
     VkImageCopy copyToImage               = {};
     copyToImage.srcSubresource.aspectMask = imageAspectFlags;
     copyToImage.srcSubresource.mipLevel   = srcMipLevel.get();
+    copyToImage.srcSubresource.baseArrayLayer = srcLayerIndex.get();
     copyToImage.srcSubresource.layerCount = index.getLayerCount();
     copyToImage.dstSubresource.aspectMask = imageAspectFlags;
     copyToImage.dstSubresource.mipLevel   = updateLevelGL.get();
+    copyToImage.dstSubresource.layerCount     = index.getLayerCount();
 
-    if (imageType == VK_IMAGE_TYPE_3D)
+    // These values must be set explicitly to follow the Vulkan spec:
+    // https://www.khronos.org/registry/vulkan/specs/1.1-extensions/man/html/VkImageCopy.html
+    // If either of the calling command's srcImage or dstImage parameters are of VkImageType
+    // VK_IMAGE_TYPE_3D, the baseArrayLayer and layerCount members of the corresponding
+    // subresource must be 0 and 1, respectively.
+    if (srcImageType == VK_IMAGE_TYPE_3D)
     {
-        // These values must be set explicitly to follow the Vulkan spec:
-        // https://www.khronos.org/registry/vulkan/specs/1.1-extensions/man/html/VkImageCopy.html
-        // If either of the calling command's srcImage or dstImage parameters are of VkImageType
-        // VK_IMAGE_TYPE_3D, the baseArrayLayer and layerCount members of the corresponding
-        // subresource must be 0 and 1, respectively
-        copyToImage.dstSubresource.baseArrayLayer = 0;
-        copyToImage.dstSubresource.layerCount     = 1;
+        ASSERT(srcLayerIndex == LayerIndex(0));
+        copyToImage.srcSubresource.layerCount = 1;
+    }
+    if (dstImageType == VK_IMAGE_TYPE_3D)
+    {
+        copyToImage.dstSubresource.layerCount = 1;
         // Preserve the assumption that destOffset.z == "dstSubresource.baseArrayLayer"
-        ASSERT(destOffset.z == (index.hasLayer() ? index.getLayerIndex() : 0));
+        ASSERT(static_cast<uint32_t>(destOffset.z) ==
+               (index.hasLayer() ? index.getLayerIndex().get() : 0));
     }
     else
     {
-        copyToImage.dstSubresource.baseArrayLayer = index.hasLayer() ? index.getLayerIndex() : 0;
-        copyToImage.dstSubresource.layerCount     = index.getLayerCount();
+        copyToImage.dstSubresource.baseArrayLayer =
+            index.hasLayer() ? index.getLayerIndex().get() : 0;
     }
 
     gl_vk::GetOffset(destOffset, &copyToImage.dstOffset);
     gl_vk::GetExtent(glExtents, &copyToImage.extent);
 
-    appendSubresourceUpdate(
-        updateLevelGL, SubresourceUpdate(image, copyToImage, image->get().getActualFormatID()));
-}
-
-void ImageHelper::stageSubresourceUpdatesFromAllImageLevels(RefCounted<ImageHelper> *image,
-                                                            gl::LevelIndex baseLevel)
-{
-    for (LevelIndex levelVk(0); levelVk < LevelIndex(image->get().getLevelCount()); ++levelVk)
+    SubresourceUpdate update(image, copyToImage, image->get().getActualFormatID());
+    if (updateOrder == ImageUpdateOrder::Prepend)
     {
-        const gl::LevelIndex levelGL = vk_gl::GetLevelIndex(levelVk, baseLevel);
-        const gl::ImageIndex index =
-            gl::ImageIndex::Make2DArrayRange(levelGL.get(), 0, image->get().getLayerCount());
-
-        stageSubresourceUpdateFromImage(image, index, levelVk, gl::kOffsetZero,
-                                        image->get().getLevelExtents(levelVk),
-                                        image->get().getType());
+        prependSubresourceUpdate(updateLevelGL, std::move(update));
+    }
+    else
+    {
+        appendSubresourceUpdate(updateLevelGL, std::move(update));
     }
 }
 
-void ImageHelper::stageClear(const gl::ImageIndex &index,
+gl::OwnerImageIndex ImageHelper::getImageIndexForLevel(gl::OwnerLevel level)
+{
+    if (mLayerCount > 1)
+    {
+        // We don't need to distinguish 2D array and cube.
+        return gl::OwnerImageIndex::Make2DArrayRange(level, gl::OwnerLayer(0), mLayerCount);
+    }
+    if (mImageType == VK_IMAGE_TYPE_3D)
+    {
+        // The depth slices of the 3D image are treated as layers for this purpose.
+        return gl::OwnerImageIndex::MakeFromType(gl::TextureType::_3D, level, gl::OwnerLayer(0),
+                                                 getLevelExtents(toVkLevel(level)).depth);
+    }
+
+    ASSERT(mExtents.depth == 1);
+    ASSERT(mLayerCount == 1);
+    return gl::OwnerImageIndex::Make2D(level);
+}
+
+void ImageHelper::stageSubresourceUpdatesFromAllImageLevels(RefCounted<ImageHelper> *image,
+                                                            gl::OwnerLevel baseLevel)
+{
+    // The given image must match this image in dimensions, but not necessarily levels
+    ASSERT(image->get().getExtents().width == getExtents().width);
+    ASSERT(image->get().getExtents().height == getExtents().height);
+    ASSERT(image->get().getExtents().depth == getExtents().depth);
+    ASSERT(image->get().getLayerCount() == getLayerCount());
+
+    for (LevelIndex levelVk(0); levelVk < LevelIndex(image->get().getLevelCount()); ++levelVk)
+    {
+        const gl::OwnerLevel levelGL    = vk_gl::GetLevelIndex(levelVk, baseLevel);
+        const gl::OwnerImageIndex index = getImageIndexForLevel(levelGL);
+
+        stageSubresourceUpdateFromImage(image, index, levelVk, LayerIndex(0), gl::kOffsetZero,
+                                        image->get().getLevelExtents(levelVk),
+                                        image->get().getType(), image->get().getType(),
+                                        ImageUpdateOrder::Append);
+    }
+}
+
+void ImageHelper::stageClear(const gl::OwnerImageIndex &index,
                              VkImageAspectFlags aspectFlags,
                              const VkClearValue &clearValue)
 {
-    gl::LevelIndex updateLevelGL(index.getLevelIndex());
+    const gl::OwnerLevel updateLevelGL = index.getLevelIndex();
     appendSubresourceUpdate(updateLevelGL, SubresourceUpdate(aspectFlags, clearValue, index));
 }
 
-void ImageHelper::stageRobustResourceClear(const gl::ImageIndex &index,
+void ImageHelper::stageRobustResourceClear(const gl::OwnerImageIndex &index,
                                            const VkImageAspectFlags aspectFlags)
 {
-    ASSERT(mActualFormatID != angle::FormatID::NONE);
-    VkClearValue clearValue = GetRobustResourceClearValue(getIntendedFormat(), getActualFormat());
+    VkClearValue clearValue = GetRobustResourceClearValue(getIntendedFormat());
 
-    gl::LevelIndex updateLevelGL(index.getLevelIndex());
+    const gl::OwnerLevel updateLevelGL = index.getLevelIndex();
     appendSubresourceUpdate(updateLevelGL, SubresourceUpdate(aspectFlags, clearValue, index));
 }
 
 angle::Result ImageHelper::stageResourceClearWithFormat(ContextVk *contextVk,
-                                                        const gl::ImageIndex &index,
+                                                        const gl::OwnerImageIndex &index,
                                                         const gl::Extents &glExtents,
                                                         const angle::Format &intendedFormat,
                                                         const angle::Format &imageFormat,
                                                         const VkClearValue &clearValue)
 {
-    // Robust clears must only be staged if we do not have any prior data for this subresource.
-    ASSERT(!hasStagedUpdatesForSubresource(gl::LevelIndex(index.getLevelIndex()),
-                                           index.getLayerIndex(), index.getLayerCount()));
+    // A prior clear or update (such as a previous robust clear or a ClearAfterInvalidate on an
+    // emulated format) may already be staged on this subresource if the texture level was
+    // redefined or re-initialized across operations like mipmap generation. Drop any prior
+    // staged updates so that this newly staged clear becomes the sole pending update.
+    removeSingleSubresourceStagedUpdates(contextVk, index.getLevelIndex(), index.getLayerIndex(),
+                                         index.getLayerCount());
+
+    // Otherwise robust clears must only be staged if we do not have any prior data for this
+    // subresource.
+    ASSERT(!hasStagedUpdatesForSubresource(index.getLevelIndex(), index.getLayerIndex(),
+                                           index.getLayerCount()));
 
     const VkImageAspectFlags aspectFlags = GetFormatAspectFlags(imageFormat);
 
-    gl::LevelIndex updateLevelGL(index.getLevelIndex());
+    const gl::OwnerLevel updateLevelGL = index.getLevelIndex();
 
     if (imageFormat.isBlock)
     {
@@ -9543,7 +10401,7 @@ angle::Result ImageHelper::stageResourceClearWithFormat(ContextVk *contextVk,
         ANGLE_TRY(contextVk->initBufferForImageCopy(
             currentBuffer, totalSize, MemoryCoherency::CachedNonCoherent, imageFormat.id,
             &stagingOffset, &stagingPointer));
-        memset(stagingPointer, 0, totalSize);
+        ANGLE_UNSAFE_TODO(memset(stagingPointer, 0, totalSize));
 
         VkBufferImageCopy copyRegion               = {};
         copyRegion.bufferOffset                    = stagingOffset;
@@ -9552,7 +10410,8 @@ angle::Result ImageHelper::stageResourceClearWithFormat(ContextVk *contextVk,
         copyRegion.imageExtent.depth               = glExtents.depth;
         copyRegion.imageSubresource.mipLevel       = updateLevelGL.get();
         copyRegion.imageSubresource.aspectMask     = aspectFlags;
-        copyRegion.imageSubresource.baseArrayLayer = index.hasLayer() ? index.getLayerIndex() : 0;
+        copyRegion.imageSubresource.baseArrayLayer =
+            index.hasLayer() ? index.getLayerIndex().get() : 0;
         copyRegion.imageSubresource.layerCount     = index.getLayerCount();
 
         // The update structure owns the staging buffer.
@@ -9569,20 +10428,21 @@ angle::Result ImageHelper::stageResourceClearWithFormat(ContextVk *contextVk,
 }
 
 angle::Result ImageHelper::stageRobustResourceClearWithFormat(ContextVk *contextVk,
-                                                              const gl::ImageIndex &index,
+                                                              const gl::OwnerImageIndex &index,
                                                               const gl::Extents &glExtents,
                                                               const angle::Format &intendedFormat,
                                                               const angle::Format &imageFormat)
 {
-    VkClearValue clearValue          = GetRobustResourceClearValue(intendedFormat, imageFormat);
-    gl::ImageIndex fullResourceIndex = index;
+    VkClearValue clearValue               = GetRobustResourceClearValue(intendedFormat);
+    gl::OwnerImageIndex fullResourceIndex = index;
     gl::Extents fullResourceExtents  = glExtents;
 
     if (gl::IsArrayTextureType(index.getType()))
     {
         // For 2Darray textures gl::Extents::depth is the layer count.
-        fullResourceIndex = gl::ImageIndex::MakeFromType(
-            index.getType(), index.getLevelIndex(), gl::ImageIndex::kEntireLevel, glExtents.depth);
+        fullResourceIndex =
+            gl::OwnerImageIndex::MakeFromType(index.getType(), index.getLevelIndex(),
+                                              gl::OwnerImageIndex::kEntireLayer, glExtents.depth);
         // Vulkan requires depth of 1 for 2Darray textures.
         fullResourceExtents.depth = 1;
     }
@@ -9632,9 +10492,8 @@ void ImageHelper::stageClearIfEmulatedFormat(bool isRobustResourceInitEnabled, b
 
     for (LevelIndex level(0); level < LevelIndex(mLevelCount); ++level)
     {
-        gl::LevelIndex updateLevelGL = toGLLevel(level);
-        gl::ImageIndex index =
-            gl::ImageIndex::Make2DArrayRange(updateLevelGL.get(), 0, mLayerCount);
+        const gl::OwnerLevel updateLevelGL = toGLLevel(level);
+        const gl::OwnerImageIndex index    = getImageIndexForLevel(updateLevelGL);
 
         if (clearOnlyEmulatedChannels)
         {
@@ -9707,8 +10566,8 @@ void ImageHelper::copyStateAndMoveStorageFrom(ImageHelper *other)
     // Copy over state
     mUse = other->mUse;
 
+    ASSERT(mImageType == other->mImageType);
     mVkImageCreateInfo  = other->mVkImageCreateInfo;
-    mImageType          = other->mImageType;
     mTilingMode         = other->mTilingMode;
     mCreateFlags        = other->mCreateFlags;
     mRequestedUsage     = other->mRequestedUsage;
@@ -9737,11 +10596,12 @@ void ImageHelper::copyStateAndMoveStorageFrom(ImageHelper *other)
     mVkImageContentDefined        = other->mVkImageContentDefined;
     mVkImageStencilContentDefined = other->mVkImageStencilContentDefined;
 
-    mAllocationSize       = other->mAllocationSize;
-    mMemoryAllocationType = other->mMemoryAllocationType;
-    mMemoryTypeIndex      = other->mMemoryTypeIndex;
-    mTileMemoryCompatible = other->mTileMemoryCompatible;
-    mUseTileMemory        = other->mUseTileMemory;
+    mAllocationSize                = other->mAllocationSize;
+    mMemoryAllocationType          = other->mMemoryAllocationType;
+    mMemoryTypeIndex               = other->mMemoryTypeIndex;
+    mTileMemoryCompatible          = other->mTileMemoryCompatible;
+    mUseTileMemory                 = other->mUseTileMemory;
+    mTileMemorySupportsTransferSrc = other->mTileMemorySupportsTransferSrc;
 
     mSubresourcesWrittenSinceBarrier = other->mSubresourcesWrittenSinceBarrier;
 
@@ -9755,20 +10615,20 @@ void ImageHelper::copyStateAndMoveStorageFrom(ImageHelper *other)
     other->mImageSerial                 = kInvalidImageSerial;
     other->mMemoryAllocationType        = MemoryAllocationType::InvalidEnum;
     other->setEntireContentUndefined();
-    other->mTileMemoryCompatible = false;
-    other->mUseTileMemory        = false;
+    other->mTileMemoryCompatible          = false;
+    other->mUseTileMemory                 = false;
+    other->mTileMemorySupportsTransferSrc = false;
 }
 
-void ImageHelper::stageSelfAsSubresourceUpdates(
-    ContextVk *contextVk,
-    uint32_t levelCount,
-    gl::TextureType textureType,
-    const gl::CubeFaceArray<gl::TexLevelMask> &skipLevels)
+void ImageHelper::stageSelfAsSubresourceUpdates(ContextVk *contextVk,
+                                                uint32_t levelCount,
+                                                gl::TextureType textureType,
+                                                const ImageSkipLevels &skipLevels)
 {
     // Nothing to do if every level must be skipped
     const gl::TexLevelMask levelsMask(angle::BitMask<uint32_t>(levelCount)
                                       << mFirstAllocatedLevel.get());
-    const gl::TexLevelMask skipLevelsAllFaces = AggregateSkipLevels(skipLevels);
+    const gl::TexLevelMask skipLevelsAllFaces = AggregateSkipLevelsAllFacesSkipped(skipLevels);
 
     if ((~skipLevelsAllFaces & levelsMask).none())
     {
@@ -9781,7 +10641,7 @@ void ImageHelper::stageSelfAsSubresourceUpdates(
     contextVk->getShareGroup()->finalizeImageLayoutInAllSharedContexts(this);
 
     std::unique_ptr<RefCounted<ImageHelper>> prevImage =
-        std::make_unique<RefCounted<ImageHelper>>();
+        std::make_unique<RefCounted<ImageHelper>>(mImageType);
 
     // Move storage from this object to prevImage
     prevImage->get().copyStateAndMoveStorageFrom(this);
@@ -9789,29 +10649,33 @@ void ImageHelper::stageSelfAsSubresourceUpdates(
     // Stage updates from the previous image.
     for (LevelIndex levelVk(0); levelVk < LevelIndex(levelCount); ++levelVk)
     {
-        gl::LevelIndex levelGL = toGLLevel(levelVk);
-        if (!skipLevelsAllFaces.test(levelGL.get()))
+        gl::OwnerLevel levelGL = toGLLevel(levelVk);
+        if (textureType == gl::TextureType::CubeMap)
         {
-            const gl::ImageIndex index =
-                gl::ImageIndex::Make2DArrayRange(levelGL.get(), 0, mLayerCount);
-
-            stageSubresourceUpdateFromImage(prevImage.get(), index, levelVk, gl::kOffsetZero,
-                                            getLevelExtents(levelVk), mImageType);
-        }
-        else if (textureType == gl::TextureType::CubeMap)
-        {
-            for (uint32_t face = 0; face < gl::kCubeFaceCount; ++face)
+            for (uint32_t faceIndex = 0; faceIndex < gl::kCubeFaceCount; ++faceIndex)
             {
-                if (!skipLevels[face][levelGL.get()])
+                const gl::OwnerLayer face(faceIndex);
+                if (!skipLevels.skip[face.get()][levelGL.get()])
                 {
-                    const gl::ImageIndex index =
-                        gl::ImageIndex::Make2DArrayRange(levelGL.get(), face, 1);
+                    const gl::OwnerImageIndex index =
+                        gl::OwnerImageIndex::Make2DArrayRange(levelGL, face, 1);
 
-                    stageSubresourceUpdateFromImage(prevImage.get(), index, levelVk,
+                    // Prepend the update behind existing unapplied updates.
+                    stageSubresourceUpdateFromImage(prevImage.get(), index, levelVk, face,
                                                     gl::kOffsetZero, getLevelExtents(levelVk),
-                                                    mImageType);
+                                                    mImageType, mImageType,
+                                                    ImageUpdateOrder::Prepend);
                 }
             }
+        }
+        else if (!skipLevelsAllFaces.test(levelGL.get()))
+        {
+            const gl::OwnerImageIndex index = getImageIndexForLevel(levelGL);
+
+            // Prepend the update behind existing unapplied updates.
+            stageSubresourceUpdateFromImage(prevImage.get(), index, levelVk, gl::OwnerLayer(0),
+                                            gl::kOffsetZero, getLevelExtents(levelVk), mImageType,
+                                            mImageType, ImageUpdateOrder::Prepend);
         }
     }
 
@@ -9820,8 +10684,8 @@ void ImageHelper::stageSelfAsSubresourceUpdates(
 }
 
 angle::Result ImageHelper::flushSingleSubresourceStagedUpdates(ContextVk *contextVk,
-                                                               gl::LevelIndex levelGL,
-                                                               uint32_t layer,
+                                                               gl::OwnerLevel levelGL,
+                                                               gl::OwnerLayer layer,
                                                                uint32_t layerCount,
                                                                ClearValuesArray *deferredClears,
                                                                uint32_t deferredClearIndex)
@@ -9836,19 +10700,27 @@ angle::Result ImageHelper::flushSingleSubresourceStagedUpdates(ContextVk *contex
     if (deferredClears)
     {
         Optional<size_t> foundClear;
+        VkImageAspectFlags foundClearAspects = 0;
 
         for (size_t updateIndex = 0; updateIndex < levelUpdates->size(); ++updateIndex)
         {
             SubresourceUpdate &update = (*levelUpdates)[updateIndex];
 
-            if (update.intersectsLayerRange(layer, layerCount))
+            if (intersectsLayerRange(update, levelGL, layer, layerCount))
             {
                 // On any data update or the clear does not match exact layer range, we'll need to
                 // do a full upload.
+                //
+                // If there are multiple clears with mismatching aspect flags (for depth/stencil),
+                // also do a full upload.  If needed, this can be optimized in the future such that
+                // the |foundClear| for depth and stencil are tracked separately.  Currently, only
+                // obscure tests hit this scenario.
                 const bool isClear = IsClearOfAllChannels(update.updateSource);
-                if (isClear && update.matchesLayerRange(layer, layerCount))
+                if (isClear && matchesLayerRange(update, levelGL, layer, layerCount) &&
+                    (!foundClear.valid() || update.data.clear.aspectFlags == foundClearAspects))
                 {
                     foundClear = updateIndex;
+                    foundClearAspects = update.data.clear.aspectFlags;
                 }
                 else
                 {
@@ -9879,12 +10751,12 @@ angle::Result ImageHelper::flushSingleSubresourceStagedUpdates(ContextVk *contex
 }
 
 angle::Result ImageHelper::flushStagedClearEmulatedChannelsUpdates(ContextVk *contextVk,
-                                                                   gl::LevelIndex levelGLStart,
-                                                                   gl::LevelIndex levelGLLimit,
+                                                                   gl::OwnerLevel levelGLStart,
+                                                                   gl::OwnerLevel levelGLLimit,
                                                                    bool *otherUpdatesToFlushOut)
 {
     *otherUpdatesToFlushOut = false;
-    for (gl::LevelIndex updateMipLevelGL = levelGLStart; updateMipLevelGL < levelGLLimit;
+    for (gl::OwnerLevel updateMipLevelGL = levelGLStart; updateMipLevelGL < levelGLLimit;
          ++updateMipLevelGL)
     {
         // It is expected that the checked mip levels in this loop do not surpass the size of
@@ -9913,11 +10785,12 @@ angle::Result ImageHelper::flushStagedClearEmulatedChannelsUpdates(ContextVk *co
         // If found, ClearEmulatedChannelsOnly should be flushed before the others and removed from
         // the update list.
         ASSERT(update->updateSource == UpdateSource::ClearEmulatedChannelsOnly);
-        uint32_t updateBaseLayer, updateLayerCount;
-        update->getDestSubresource(mLayerCount, &updateBaseLayer, &updateLayerCount);
+        gl::OwnerLayer updateBaseLayer;
+        uint32_t updateLayerCount;
+        getDestSubresource(*update, updateMipLevelGL, &updateBaseLayer, &updateLayerCount);
 
         const LevelIndex updateMipLevelVk = toVkLevel(updateMipLevelGL);
-        update->data.clear.levelIndex     = updateMipLevelVk.get();
+        update->data.clear.levelIndex     = updateMipLevelGL.get();
         ANGLE_TRY(clearEmulatedChannels(contextVk, update->data.clear.colorMaskFlags,
                                         update->data.clear.value, updateMipLevelVk, updateBaseLayer,
                                         updateLayerCount));
@@ -9938,11 +10811,11 @@ angle::Result ImageHelper::flushStagedClearEmulatedChannelsUpdates(ContextVk *co
 }
 
 angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
-                                                  gl::LevelIndex levelGLStart,
-                                                  gl::LevelIndex levelGLEnd,
-                                                  uint32_t layerStart,
-                                                  uint32_t layerEnd,
-                                                  const gl::TexLevelMask &skipLevelsAllFaces)
+                                                  gl::OwnerLevel levelGLStart,
+                                                  gl::OwnerLevel levelGLEnd,
+                                                  gl::OwnerLayer layerStart,
+                                                  gl::OwnerLayer layerEnd,
+                                                  const gl::TexLevelMask &skipLevels)
 {
     Renderer *renderer = contextVk->getRenderer();
 
@@ -9963,7 +10836,7 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
     if (transCoding)
     {
         transferAccess.onImageTransferDstAndComputeWrite(
-            levelGLStart, 1, kMaxContentDefinedLayerCount, 0, aspectFlags, this);
+            levelGLStart, 1, gl::OwnerLayer(kMaxContentDefinedLayerCount), 0, aspectFlags, this);
     }
     else if (mUseTileMemory)
     {
@@ -9971,20 +10844,20 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
     }
     else
     {
-        transferAccess.onImageTransferWrite(levelGLStart, 1, kMaxContentDefinedLayerCount, 0,
-                                            aspectFlags, this);
+        transferAccess.onImageTransferWrite(
+            levelGLStart, 1, gl::OwnerLayer(kMaxContentDefinedLayerCount), 0, aspectFlags, this);
     }
     ANGLE_TRY(contextVk->getOutsideRenderPassCommandBufferHelper(transferAccess, &commandBuffer));
 
     // Flush the staged updates in each mip level.
-    for (gl::LevelIndex updateMipLevelGL = levelGLStart; updateMipLevelGL < levelGLEnd;
+    for (gl::OwnerLevel updateMipLevelGL = levelGLStart; updateMipLevelGL < levelGLEnd;
          ++updateMipLevelGL)
     {
         // If updates to this level are specifically asked to be skipped, skip
         // them. This can happen when recreating an image that has been partially incompatibly
         // redefined, in which case only updates to the levels that haven't been redefined
         // should be flushed.
-        if (skipLevelsAllFaces.test(updateMipLevelGL.get()))
+        if (skipLevels.test(updateMipLevelGL.get()))
         {
             continue;
         }
@@ -10000,10 +10873,11 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
         // adjusted layer range. Otherwise you may end up keeping the update even though it is
         // overlapped with the update that gets flushed, and then content gets overwritten when
         // updatesToKeep gets flushed out.
-        uint32_t adjustedLayerStart = layerStart, adjustedLayerEnd = layerEnd;
+        gl::OwnerLayer adjustedLayerStart = layerStart, adjustedLayerEnd = layerEnd;
         if (levelUpdates->size() > 1)
         {
-            adjustLayerRange(*levelUpdates, &adjustedLayerStart, &adjustedLayerEnd);
+            adjustLayerRange(*levelUpdates, updateMipLevelGL, &adjustedLayerStart,
+                             &adjustedLayerEnd);
         }
 
         for (SubresourceUpdate &update : *levelUpdates)
@@ -10019,8 +10893,9 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
                 update.refCounted.image->assertIsReferenced();
             }
 
-            uint32_t updateBaseLayer, updateLayerCount;
-            update.getDestSubresource(mLayerCount, &updateBaseLayer, &updateLayerCount);
+            gl::OwnerLayer updateBaseLayer;
+            uint32_t updateLayerCount;
+            getDestSubresource(update, updateMipLevelGL, &updateBaseLayer, &updateLayerCount);
 
             // If the update layers don't intersect the requested layers, skip the update.
             const bool areUpdateLayersOutsideRange =
@@ -10038,7 +10913,7 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
             // when compressed format emulated by uncompressed format.
             // make assumption that there is no data source come from image.
             ASSERT(!transCoding || (transCoding && update.updateSource == UpdateSource::Buffer));
-            // The updates were holding gl::LevelIndex values so that they would not need
+            // The updates were holding gl::OwnerLevel values so that they would not need
             // modification when the base level of the texture changes.  Now that the update is
             // about to take effect, we need to change miplevel to LevelIndex.
             switch (update.updateSource)
@@ -10097,22 +10972,21 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
                 // If there are more subresources than bits we can track, always insert a barrier.
                 recordWriteBarrier(contextVk, aspectFlags, barrierAccess, updateMipLevelGL, 1,
                                    updateBaseLayer, updateLayerCount, commandBuffer);
-                mSubresourcesWrittenSinceBarrier[updateMipLevelGL.get()].set();
+                mSubresourcesWrittenSinceBarrier[updateMipLevelVk.get()].set();
             }
             else
             {
                 ImageLayerWriteMask subresourceHash =
                     GetImageLayerWriteMask(updateBaseLayer, updateLayerCount);
 
-                if (areLevelSubresourcesWrittenWithinMaskRange(updateMipLevelGL.get(),
-                                                               subresourceHash))
+                if (areLevelSubresourcesWrittenWithinMaskRange(updateMipLevelVk, subresourceHash))
                 {
                     // If there's overlap in subresource upload, issue a barrier.
                     recordWriteBarrier(contextVk, aspectFlags, barrierAccess, updateMipLevelGL, 1,
                                        updateBaseLayer, updateLayerCount, commandBuffer);
-                    mSubresourcesWrittenSinceBarrier[updateMipLevelGL.get()].reset();
+                    mSubresourcesWrittenSinceBarrier[updateMipLevelVk.get()].reset();
                 }
-                mSubresourcesWrittenSinceBarrier[updateMipLevelGL.get()] |= subresourceHash;
+                mSubresourcesWrittenSinceBarrier[updateMipLevelVk.get()] |= subresourceHash;
             }
 
             // Add the necessary commands to the outside command buffer.
@@ -10123,67 +10997,61 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
                 {
                     if (canTransferTo())
                     {
-                        clear(renderer, update.data.clear.aspectFlags, update.data.clear.value,
-                              updateMipLevelVk, updateBaseLayer, updateLayerCount,
-                              &commandBuffer->getCommandBuffer());
+                        // If clearing only a slice of a 3D image, vkCmdClear*Image cannot be used.
+                        const bool isSliceOf3D =
+                            mImageType == VK_IMAGE_TYPE_3D &&
+                            (updateBaseLayer.get() != 0 ||
+                             (updateBaseLayer + updateLayerCount).get() !=
+                                 static_cast<uint32_t>(getLevelExtents(updateMipLevelVk).depth));
+                        if (isSliceOf3D)
+                        {
+                            const gl::Extents clearExtents = getLevelExtents(updateMipLevelVk);
+                            const gl::Rectangle clearArea(0, 0, clearExtents.width,
+                                                          clearExtents.height);
+                            ASSERT(updateBaseLayer < clearExtents.depth);
+                            ASSERT((updateBaseLayer + updateLayerCount).get() <=
+                                   static_cast<uint32_t>(clearExtents.depth));
+
+                            ANGLE_TRY(clearPartial(contextVk, update.data.clear.aspectFlags,
+                                                   update.data.clear.value, updateMipLevelVk,
+                                                   updateBaseLayer, updateLayerCount, clearArea,
+                                                   &commandBuffer));
+                        }
+                        else
+                        {
+                            clear(renderer, update.data.clear.aspectFlags, update.data.clear.value,
+                                  updateMipLevelVk, updateBaseLayer, updateLayerCount,
+                                  &commandBuffer->getCommandBuffer());
+                        }
                     }
                     else
                     {
                         ASSERT(mUseTileMemory);
-                        UtilsVk::ClearTextureParameters params = {};
-                        params.aspectFlags                     = getAspectFlags();
-                        params.level                           = updateMipLevelVk;
-                        params.clearArea  = gl::Box(0, 0, 0, mExtents.width, mExtents.height, 1);
-                        params.clearValue = update.data.clear.value;
-                        params.layer      = updateBaseLayer;
-                        ANGLE_TRY(contextVk->getUtils().clearTexture(contextVk, this, params));
+                        ASSERT(mImageType != VK_IMAGE_TYPE_3D);
+
+                        ANGLE_TRY(clearPartial(contextVk, getAspectFlags(), update.data.clear.value,
+                                               updateMipLevelVk, updateBaseLayer, updateLayerCount,
+                                               gl::Rectangle(0, 0, mExtents.width, mExtents.height),
+                                               &commandBuffer));
                     }
                     contextVk->getPerfCounters().fullImageClears++;
-                    // Remember the latest operation is a clear call.
-                    mCurrentSingleClearValue = update.data.clear;
-
-                    // Do not call onWrite as it removes mCurrentSingleClearValue, but instead call
-                    // setContentDefined directly.
-                    setContentDefined(updateMipLevelVk, 1, updateBaseLayer, updateLayerCount,
-                                      update.data.clear.aspectFlags);
+                    // Remember the latest operation is a clear call.  Note that the tracked level
+                    // is the GL level.
+                    mCurrentSingleClearValue                    = update.data.clear;
+                    mCurrentSingleClearValue.value().levelIndex = updateMipLevelGL.get();
                     break;
                 }
                 case UpdateSource::ClearPartial:
                 {
-                    ClearPartialUpdate &clearPartialUpdate = update.data.clearPartial;
-                    gl::Box clearArea =
-                        gl::Box(clearPartialUpdate.offset, clearPartialUpdate.extent);
+                    const ClearPartialUpdate &clearPartialUpdate = update.data.clearPartial;
+                    const gl::Rectangle clearArea =
+                        gl::Rectangle(clearPartialUpdate.offset, clearPartialUpdate.extent);
 
-                    // clearTexture() uses LOAD_OP_CLEAR in a render pass to clear the texture. If
-                    // the texture has the depth dimension or multiple layers, the clear will be
-                    // performed layer by layer. In case of the former, the z-dimension will be used
-                    // as the layer index.
-                    UtilsVk::ClearTextureParameters params = {};
-                    params.aspectFlags                     = clearPartialUpdate.aspectFlags;
-                    params.level                           = updateMipLevelVk;
-                    params.clearArea                       = clearArea;
-                    params.clearValue                      = clearPartialUpdate.clearValue;
+                    ANGLE_TRY(clearPartial(contextVk, clearPartialUpdate.aspectFlags,
+                                           clearPartialUpdate.clearValue, updateMipLevelVk,
+                                           updateBaseLayer, updateLayerCount, clearArea,
+                                           &commandBuffer));
 
-                    bool shouldUseDepthAsLayer =
-                        clearPartialUpdate.textureType == gl::TextureType::_3D;
-                    uint32_t clearBaseLayer =
-                        shouldUseDepthAsLayer ? clearArea.z : clearPartialUpdate.layerIndex;
-                    uint32_t clearLayerCount =
-                        shouldUseDepthAsLayer ? clearArea.depth : clearPartialUpdate.layerCount;
-
-                    for (uint32_t layerIndex = clearBaseLayer;
-                         layerIndex < clearBaseLayer + clearLayerCount; ++layerIndex)
-                    {
-                        params.layer = layerIndex;
-                        ANGLE_TRY(contextVk->getUtils().clearTexture(contextVk, this, params));
-                    }
-
-                    // Queue serial index becomes invalid after starting render pass for the op
-                    // above. Therefore, the outside command buffer should be re-acquired.
-                    ANGLE_TRY(
-                        contextVk->getOutsideRenderPassCommandBufferHelper({}, &commandBuffer));
-                    setContentDefined(updateMipLevelVk, 1, updateBaseLayer, updateLayerCount,
-                                      clearPartialUpdate.aspectFlags);
                     break;
                 }
                 case UpdateSource::Buffer:
@@ -10217,7 +11085,7 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
                     bool commandBufferWasFlushed = false;
                     ANGLE_TRY(contextVk->onCopyUpdate(currentBuffer->getSize(),
                                                       &commandBufferWasFlushed));
-                    onWrite(updateMipLevelGL, 1, updateBaseLayer, updateLayerCount,
+                    onWrite(updateMipLevelVk, 1, updateBaseLayer, updateLayerCount,
                             copyRegion->imageSubresource.aspectMask);
 
                     // Update total staging buffer size.
@@ -10242,7 +11110,7 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
                         update.refCounted.image->get().getImage(),
                         update.refCounted.image->get().getCurrentLayout(renderer), mImage,
                         getCurrentLayout(renderer), 1, copyRegion);
-                    onWrite(updateMipLevelGL, 1, updateBaseLayer, updateLayerCount,
+                    onWrite(updateMipLevelVk, 1, updateBaseLayer, updateLayerCount,
                             copyRegion->dstSubresource.aspectMask);
                     break;
                 }
@@ -10273,11 +11141,11 @@ angle::Result ImageHelper::flushStagedUpdatesImpl(ContextVk *contextVk,
 }
 
 angle::Result ImageHelper::flushStagedUpdates(ContextVk *contextVk,
-                                              gl::LevelIndex levelGLStart,
-                                              gl::LevelIndex levelGLEnd,
-                                              uint32_t layerStart,
-                                              uint32_t layerEnd,
-                                              const gl::CubeFaceArray<gl::TexLevelMask> &skipLevels)
+                                              gl::OwnerLevel levelGLStart,
+                                              gl::OwnerLevel levelGLEnd,
+                                              gl::OwnerLayer layerStart,
+                                              gl::OwnerLayer layerEnd,
+                                              const ImageSkipLevels &skipLevels)
 {
     Renderer *renderer = contextVk->getRenderer();
 
@@ -10286,27 +11154,28 @@ angle::Result ImageHelper::flushStagedUpdates(ContextVk *contextVk,
         return angle::Result::Continue;
     }
 
-    const gl::TexLevelMask skipLevelsAllFaces = AggregateSkipLevels(skipLevels);
-    removeSupersededUpdates(contextVk, skipLevelsAllFaces);
+    const gl::TexLevelMask skipLevelsAnyFace = AggregateSkipLevelsAnyFaceSkipped(skipLevels);
+    removeSupersededUpdates(contextVk, levelGLStart, levelGLEnd, skipLevelsAnyFace);
 
     // If a clear is requested and we know it was previously cleared with the same value, we drop
     // the clear.
     if (mCurrentSingleClearValue.valid())
     {
-        SubresourceUpdates *levelUpdates =
-            getLevelUpdates(gl::LevelIndex(mCurrentSingleClearValue.value().levelIndex));
-        if (levelUpdates && levelUpdates->size() == 1)
+        const gl::OwnerLevel clearLevel(mCurrentSingleClearValue.value().levelIndex);
+        if (clearLevel >= levelGLStart && clearLevel < levelGLEnd)
         {
-            SubresourceUpdate &update = (*levelUpdates)[0];
-            if (IsClearOfAllChannels(update.updateSource) &&
-                mCurrentSingleClearValue.value() == update.data.clear)
+            SubresourceUpdates *levelUpdates = getLevelUpdates(clearLevel);
+            if (levelUpdates && levelUpdates->size() == 1)
             {
-                ASSERT(levelGLStart + 1 == levelGLEnd);
-                ANGLE_VK_PERF_WARNING(contextVk, GL_DEBUG_SEVERITY_LOW,
-                                      "Repeated Clear on framebuffer attachment dropped");
-                update.release(renderer);
-                levelUpdates->clear();
-                return angle::Result::Continue;
+                SubresourceUpdate &update = (*levelUpdates)[0];
+                if (IsClearOfAllChannels(update.updateSource) &&
+                    mCurrentSingleClearValue.value() == update.data.clear)
+                {
+                    ANGLE_VK_PERF_WARNING(contextVk, GL_DEBUG_SEVERITY_LOW,
+                                          "Repeated Clear on framebuffer attachment dropped");
+                    update.release(renderer);
+                    levelUpdates->clear();
+                }
             }
         }
     }
@@ -10326,7 +11195,7 @@ angle::Result ImageHelper::flushStagedUpdates(ContextVk *contextVk,
     if (otherUpdatesToFlushOut)
     {
         ANGLE_TRY(flushStagedUpdatesImpl(contextVk, levelGLStart, levelGLEnd, layerStart, layerEnd,
-                                         skipLevelsAllFaces));
+                                         skipLevelsAnyFace));
     }
 
     // Compact mSubresourceUpdates, then check if there are any updates left.
@@ -10346,7 +11215,6 @@ angle::Result ImageHelper::flushStagedUpdates(ContextVk *contextVk,
     if (mSubresourceUpdates.empty())
     {
         ASSERT(mTotalStagedBufferUpdateSize == 0);
-        onStateChange(angle::SubjectMessage::InitializationComplete);
     }
 
     return angle::Result::Continue;
@@ -10354,16 +11222,16 @@ angle::Result ImageHelper::flushStagedUpdates(ContextVk *contextVk,
 
 angle::Result ImageHelper::flushAllStagedUpdates(ContextVk *contextVk)
 {
+    const gl::OwnerLayer firstLayer(0);
     return flushStagedUpdates(contextVk, mFirstAllocatedLevel, mFirstAllocatedLevel + mLevelCount,
-                              0, mLayerCount, {});
+                              firstLayer, firstLayer + mLayerCount, {});
 }
 
-bool ImageHelper::hasStagedUpdatesForSubresource(gl::LevelIndex levelGL,
-                                                 uint32_t layer,
+bool ImageHelper::hasStagedUpdatesForSubresource(gl::OwnerLevel levelGL,
+                                                 gl::OwnerLayer layer,
                                                  uint32_t layerCount) const
 {
     // Check to see if any updates are staged for the given level and layer
-
     const SubresourceUpdates *levelUpdates = getLevelUpdates(levelGL);
     if (levelUpdates == nullptr || levelUpdates->empty())
     {
@@ -10372,16 +11240,8 @@ bool ImageHelper::hasStagedUpdatesForSubresource(gl::LevelIndex levelGL,
 
     for (const SubresourceUpdate &update : *levelUpdates)
     {
-        uint32_t updateBaseLayer, updateLayerCount;
-        update.getDestSubresource(mLayerCount, &updateBaseLayer, &updateLayerCount);
-
-        const uint32_t updateLayerEnd = updateBaseLayer + updateLayerCount;
-        const uint32_t layerEnd       = layer + layerCount;
-
-        if ((layer >= updateBaseLayer && layer < updateLayerEnd) ||
-            (layerEnd > updateBaseLayer && layerEnd <= updateLayerEnd))
+        if (intersectsLayerRange(update, levelGL, layer, layerCount))
         {
-            // The layers intersect with the update range
             return true;
         }
     }
@@ -10389,7 +11249,7 @@ bool ImageHelper::hasStagedUpdatesForSubresource(gl::LevelIndex levelGL,
     return false;
 }
 
-bool ImageHelper::removeStagedClearUpdatesAndReturnColor(gl::LevelIndex levelGL,
+bool ImageHelper::removeStagedClearUpdatesAndReturnColor(gl::OwnerLevel levelGL,
                                                          const VkClearColorValue **color)
 {
     SubresourceUpdates *levelUpdates = getLevelUpdates(levelGL);
@@ -10418,14 +11278,16 @@ bool ImageHelper::removeStagedClearUpdatesAndReturnColor(gl::LevelIndex levelGL,
 }
 
 void ImageHelper::adjustLayerRange(const SubresourceUpdates &levelUpdates,
-                                   uint32_t *layerStart,
-                                   uint32_t *layerEnd)
+                                   const gl::OwnerLevel levelIndex,
+                                   gl::OwnerLayer *layerStart,
+                                   gl::OwnerLayer *layerEnd)
 {
     for (const SubresourceUpdate &update : levelUpdates)
     {
-        uint32_t updateBaseLayer, updateLayerCount;
-        update.getDestSubresource(mLayerCount, &updateBaseLayer, &updateLayerCount);
-        uint32_t updateLayerEnd = updateBaseLayer + updateLayerCount;
+        gl::OwnerLayer updateBaseLayer;
+        uint32_t updateLayerCount;
+        getDestSubresource(update, levelIndex, &updateBaseLayer, &updateLayerCount);
+        const gl::OwnerLayer updateLayerEnd = updateBaseLayer + updateLayerCount;
 
         // In some cases, the update has the bigger layer range than the request. If the update
         // layers intersect the requested layers, then expand the layer range to the maximum from
@@ -10440,9 +11302,9 @@ void ImageHelper::adjustLayerRange(const SubresourceUpdates &levelUpdates,
     }
 }
 
-gl::LevelIndex ImageHelper::getLastAllocatedLevel() const
+gl::OwnerLevel ImageHelper::getLastAllocatedLevel() const
 {
-    return mFirstAllocatedLevel + mLevelCount - 1;
+    return mFirstAllocatedLevel + (mLevelCount - 1);
 }
 
 bool ImageHelper::hasStagedUpdatesInAllocatedLevels() const
@@ -10450,9 +11312,9 @@ bool ImageHelper::hasStagedUpdatesInAllocatedLevels() const
     return hasStagedUpdatesInLevels(mFirstAllocatedLevel, getLastAllocatedLevel() + 1);
 }
 
-bool ImageHelper::hasStagedUpdatesInLevels(gl::LevelIndex levelStart, gl::LevelIndex levelEnd) const
+bool ImageHelper::hasStagedUpdatesInLevels(gl::OwnerLevel levelStart, gl::OwnerLevel levelEnd) const
 {
-    for (gl::LevelIndex level = levelStart; level < levelEnd; ++level)
+    for (gl::OwnerLevel level = levelStart; level < levelEnd; ++level)
     {
         const SubresourceUpdates *levelUpdates = getLevelUpdates(level);
         if (levelUpdates == nullptr)
@@ -10469,33 +11331,9 @@ bool ImageHelper::hasStagedUpdatesInLevels(gl::LevelIndex levelStart, gl::LevelI
     return false;
 }
 
-bool ImageHelper::hasStagedImageUpdatesWithMismatchedFormat(gl::LevelIndex levelStart,
-                                                            gl::LevelIndex levelEnd,
-                                                            angle::FormatID formatID) const
-{
-    for (gl::LevelIndex level = levelStart; level < levelEnd; ++level)
-    {
-        const SubresourceUpdates *levelUpdates = getLevelUpdates(level);
-        if (levelUpdates == nullptr)
-        {
-            continue;
-        }
-
-        for (const SubresourceUpdate &update : *levelUpdates)
-        {
-            if (update.updateSource == UpdateSource::Image &&
-                update.data.image.formatID != formatID)
-            {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 bool ImageHelper::hasBufferSourcedStagedUpdatesInAllLevels() const
 {
-    for (gl::LevelIndex level = mFirstAllocatedLevel; level <= getLastAllocatedLevel(); ++level)
+    for (gl::OwnerLevel level = mFirstAllocatedLevel; level <= getLastAllocatedLevel(); ++level)
     {
         const SubresourceUpdates *levelUpdates = getLevelUpdates(level);
         if (levelUpdates == nullptr || levelUpdates->empty())
@@ -10588,15 +11426,16 @@ void ImageHelper::assertSubresourceUpdateRefCountsConsistentImpl() const
 }
 
 void ImageHelper::pruneSupersededUpdatesForLevel(ContextVk *contextVk,
-                                                 const gl::LevelIndex level,
+                                                 const gl::OwnerLevel level,
                                                  const PruneReason reason)
 {
     constexpr VkDeviceSize kSubresourceUpdateSizeBeforePruning = 16 * 1024 * 1024;  // 16 MB
     constexpr int kUpdateCountThreshold                        = 1024;
     SubresourceUpdates *levelUpdates                           = getLevelUpdates(level);
+    ASSERT(levelUpdates != nullptr);
 
     // If we are below pruning threshold, nothing to do.
-    const int updateCount      = static_cast<int>(levelUpdates->size());
+    const size_t updateCount   = levelUpdates->size();
     const bool withinThreshold = updateCount < kUpdateCountThreshold &&
                                  mTotalStagedBufferUpdateSize < kSubresourceUpdateSizeBeforePruning;
     if (updateCount == 1 || (reason == PruneReason::MemoryOptimization && withinThreshold))
@@ -10604,12 +11443,26 @@ void ImageHelper::pruneSupersededUpdatesForLevel(ContextVk *contextVk,
         return;
     }
 
-    pruneSupersededUpdatesForLevelImpl(contextVk, level, {});
+    pruneSupersededUpdatesForLevelImpl(contextVk, level, {}, reason);
+}
+
+void ImageHelper::pruneSupersededUpdatesForLevelWithThreshold(ContextVk *contextVk,
+                                                              const gl::OwnerLevel level,
+                                                              int updateCountThreshold)
+{
+    // If we are below pruning threshold, nothing to do.
+    if (getLevelUpdateCount(level) < static_cast<size_t>(updateCountThreshold))
+    {
+        return;
+    }
+
+    pruneSupersededUpdatesForLevelImpl(contextVk, level, {}, PruneReason::MemoryOptimization);
 }
 
 void ImageHelper::pruneSupersededUpdatesForLevelImpl(ContextVk *contextVk,
-                                                     const gl::LevelIndex level,
-                                                     const gl::Box &upcomingUpdateBoundingBox)
+                                                     const gl::OwnerLevel level,
+                                                     const gl::Box &upcomingUpdateBoundingBox,
+                                                     const PruneReason reason)
 {
     SubresourceUpdates *levelUpdates = getLevelUpdates(level);
     if (levelUpdates == nullptr || levelUpdates->size() == 0)
@@ -10633,8 +11486,17 @@ void ImageHelper::pruneSupersededUpdatesForLevelImpl(ContextVk *contextVk,
     VkDeviceSize supersededUpdateSize  = 0;
     std::array<gl::Box, 2> boundingBox = {upcomingUpdateBoundingBox, upcomingUpdateBoundingBox};
 
-    auto canDropUpdate = [this, contextVk, level, &supersededUpdateSize,
+    auto canDropUpdate = [this, contextVk, level, reason, &supersededUpdateSize,
                           &boundingBox](SubresourceUpdate &update) {
+        if (IsClear(update.updateSource) && reason == PruneReason::MemoryOptimization)
+        {
+            // Staged clears don't consume much memory, so no point in pruning them to reduce
+            // memory.  More importantly, MemoryOptimization pruning may happen while the image has
+            // not been initialized yet (only allocated by TextureVk and updates staged against it),
+            // in which case Clear updates that specify kEntireLevel cannot be resolved because the
+            // image dimensions are unknown.
+            return false;
+        }
         VkDeviceSize updateSize       = 0;
         VkImageAspectFlags aspectMask = update.getDestAspectFlags();
 
@@ -10644,11 +11506,10 @@ void ImageHelper::pruneSupersededUpdatesForLevelImpl(ContextVk *contextVk,
         const bool isDepth   = (aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
         const bool isStencil = (aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
         ASSERT(isColor || isDepth || isStencil);
-        int aspectIndex = (isColor || isDepth) ? 0 : 1;
 
-        uint32_t layerIndex = 0;
+        gl::OwnerLayer layerIndex;
         uint32_t layerCount = 0;
-        update.getDestSubresource(mLayerCount, &layerIndex, &layerCount);
+        getDestSubresource(update, level, &layerIndex, &layerCount);
 
         gl::Box currentUpdateBox(gl::kOffsetZero, gl::Extents());
         if (update.updateSource == UpdateSource::Buffer)
@@ -10666,9 +11527,10 @@ void ImageHelper::pruneSupersededUpdatesForLevelImpl(ContextVk *contextVk,
         }
         else if (update.updateSource == UpdateSource::ClearPartial)
         {
-            currentUpdateBox =
-                MakeUpdateBoundingBox(update.data.clearPartial.offset,
-                                      update.data.clearPartial.extent, layerIndex, layerCount);
+            const ClearPartialUpdate &clearPartial = update.data.clearPartial;
+            const VkOffset3D offset = {clearPartial.offset.x, clearPartial.offset.y, 0};
+            const VkExtent3D extent = {clearPartial.extent.width, clearPartial.extent.height, 1};
+            currentUpdateBox        = MakeUpdateBoundingBox(offset, extent, layerIndex, layerCount);
         }
         else
         {
@@ -10678,7 +11540,10 @@ void ImageHelper::pruneSupersededUpdatesForLevelImpl(ContextVk *contextVk,
         }
 
         // Check if current update region is superseded by the accumulated update region
-        if (boundingBox[aspectIndex].contains(currentUpdateBox))
+        const bool aspect0Superseded =
+            !(isColor || isDepth) || boundingBox[0].contains(currentUpdateBox);
+        const bool aspect1Superseded = !isStencil || boundingBox[1].contains(currentUpdateBox);
+        if (aspect0Superseded && aspect1Superseded)
         {
             // Warn that the app did something useless.  In case of ClearEmulatedChannelsOnly, a
             // clear is staged by ANGLE not the app, so no need to warn in that case.
@@ -10699,13 +11564,18 @@ void ImageHelper::pruneSupersededUpdatesForLevelImpl(ContextVk *contextVk,
         }
         else
         {
-            // Extend boundingBox to best accommodate current update's box.
-            boundingBox[aspectIndex].extend(currentUpdateBox);
-            // If the volume of the current update box is larger than the extended boundingBox
-            // use that as the new boundingBox instead.
-            if (currentUpdateBox.volume() > boundingBox[aspectIndex].volume())
+            const int aspectIndexStart = (isColor || isDepth) ? 0 : 1;
+            const int aspectIndexEnd   = isStencil ? 1 : 0;
+            for (int aspectIndex = aspectIndexStart; aspectIndex <= aspectIndexEnd; ++aspectIndex)
             {
-                boundingBox[aspectIndex] = currentUpdateBox;
+                // Extend boundingBox to best accommodate current update's box.
+                boundingBox[aspectIndex].extend(currentUpdateBox);
+                // If the volume of the current update box is larger than the extended boundingBox
+                // use that as the new boundingBox instead.
+                if (currentUpdateBox.volume() > boundingBox[aspectIndex].volume())
+                {
+                    boundingBox[aspectIndex] = currentUpdateBox;
+                }
             }
             return false;
         }
@@ -10722,16 +11592,16 @@ void ImageHelper::pruneSupersededUpdatesForLevelImpl(ContextVk *contextVk,
 }
 
 void ImageHelper::removeSupersededUpdates(ContextVk *contextVk,
-                                          const gl::TexLevelMask skipLevelsAllFaces)
+                                          gl::OwnerLevel levelGLStart,
+                                          gl::OwnerLevel levelGLEnd,
+                                          const gl::TexLevelMask skipLevels)
 {
     assertSubresourceUpdateRefCountsConsistent();
 
-    for (LevelIndex levelVk(0); levelVk < LevelIndex(mLevelCount); ++levelVk)
+    for (gl::OwnerLevel levelGL = levelGLStart; levelGL < levelGLEnd; ++levelGL)
     {
-        gl::LevelIndex levelGL                       = toGLLevel(levelVk);
         SubresourceUpdates *levelUpdates             = getLevelUpdates(levelGL);
-        if (levelUpdates == nullptr || levelUpdates->size() == 0 ||
-            skipLevelsAllFaces.test(levelGL.get()))
+        if (levelUpdates == nullptr || levelUpdates->size() == 0 || skipLevels.test(levelGL.get()))
         {
             // There are no valid updates to process, continue.
             continue;
@@ -10742,9 +11612,9 @@ void ImageHelper::removeSupersededUpdates(ContextVk *contextVk,
 }
 
 angle::Result ImageHelper::copyImageDataToBuffer(ContextVk *contextVk,
-                                                 gl::LevelIndex sourceLevelGL,
+                                                 gl::OwnerLevel sourceLevelGL,
                                                  uint32_t layerCount,
-                                                 uint32_t baseLayer,
+                                                 gl::OwnerLayer baseLayer,
                                                  const gl::Box &sourceArea,
                                                  BufferHelper *dstBuffer,
                                                  uint8_t **outDataPtr)
@@ -10758,10 +11628,9 @@ angle::Result ImageHelper::copyImageDataToBuffer(ContextVk *contextVk,
     // used in this function to be of some combined depth and stencil format.
     ASSERT(getAspectFlags() == VK_IMAGE_ASPECT_COLOR_BIT);
 
-    size_t pixelBytes = imageFormat.pixelBytes;
-    size_t bufferSize = static_cast<size_t>(sourceArea.width) *
-                        static_cast<size_t>(sourceArea.height) *
-                        static_cast<size_t>(sourceArea.depth) * pixelBytes * layerCount;
+    const size_t pixelBytes = imageFormat.pixelBytes;
+    const size_t bufferSize = static_cast<size_t>(sourceArea.width) * sourceArea.height *
+                              sourceArea.depth * pixelBytes * layerCount;
 
     const VkImageAspectFlags aspectFlags = getAspectFlags();
 
@@ -10790,7 +11659,7 @@ angle::Result ImageHelper::copyImageDataToBuffer(ContextVk *contextVk,
     regions.imageOffset.y                   = sourceArea.y;
     regions.imageOffset.z                   = sourceArea.z;
     regions.imageSubresource.aspectMask     = aspectFlags;
-    regions.imageSubresource.baseArrayLayer = baseLayer;
+    regions.imageSubresource.baseArrayLayer = baseLayer.get();
     regions.imageSubresource.layerCount     = layerCount;
     regions.imageSubresource.mipLevel       = sourceLevelVk.get();
 
@@ -10807,16 +11676,16 @@ angle::Result ImageHelper::copyImageDataToBuffer(ContextVk *contextVk,
     return angle::Result::Continue;
 }
 
-angle::Result ImageHelper::copySurfaceImageToBuffer(DisplayVk *displayVk,
-                                                    gl::LevelIndex sourceLevelGL,
+angle::Result ImageHelper::copySurfaceImageToBuffer(ErrorContext *context,
+                                                    gl::OwnerLevel sourceLevelGL,
                                                     uint32_t layerCount,
-                                                    uint32_t baseLayer,
+                                                    gl::OwnerLayer baseLayer,
                                                     const gl::Box &sourceArea,
                                                     vk::BufferHelper *bufferHelper)
 {
     ANGLE_TRACE_EVENT0("gpu.angle", "ImageHelper::copySurfaceImageToBuffer");
 
-    Renderer *renderer = displayVk->getRenderer();
+    Renderer *renderer = context->getRenderer();
 
     VkBufferImageCopy region               = {};
     region.bufferOffset                    = 0;
@@ -10829,45 +11698,45 @@ angle::Result ImageHelper::copySurfaceImageToBuffer(DisplayVk *displayVk,
     region.imageOffset.y                   = sourceArea.y;
     region.imageOffset.z                   = sourceArea.z;
     region.imageSubresource.aspectMask     = getAspectFlags();
-    region.imageSubresource.baseArrayLayer = baseLayer;
+    region.imageSubresource.baseArrayLayer = baseLayer.get();
     region.imageSubresource.layerCount     = layerCount;
     region.imageSubresource.mipLevel       = toVkLevel(sourceLevelGL).get();
 
     ScopedPrimaryCommandBuffer scopedCommandBuffer(renderer->getDevice());
-    ANGLE_TRY(renderer->getCommandBufferOneOff(displayVk, ProtectionType::Unprotected,
+    ANGLE_TRY(renderer->getCommandBufferOneOff(context, ProtectionType::Unprotected,
                                                &scopedCommandBuffer));
     PrimaryCommandBuffer &primaryCommandBuffer = scopedCommandBuffer.get();
 
     VkSemaphore acquireNextImageSemaphore;
     recordBarrierOneOffImpl(renderer, getAspectFlags(), ImageAccess::TransferSrc,
-                            displayVk->getDeviceQueueIndex(), &primaryCommandBuffer,
+                            context->getDeviceQueueIndex(), &primaryCommandBuffer,
                             &acquireNextImageSemaphore);
     primaryCommandBuffer.copyImageToBuffer(mImage, getCurrentLayout(renderer),
                                            bufferHelper->getBuffer().getHandle(), 1, &region);
 
     renderer->insertSubmitDebugMarkerInCommandBuffer(primaryCommandBuffer,
                                                      QueueSubmitReason::CopySurfaceImageToBuffer);
-    ANGLE_VK_TRY(displayVk, primaryCommandBuffer.end());
+    ANGLE_VK_TRY(context, primaryCommandBuffer.end());
 
     QueueSerial submitQueueSerial;
     ANGLE_TRY(renderer->queueSubmitOneOff(
-        displayVk, std::move(scopedCommandBuffer), ProtectionType::Unprotected,
+        context, std::move(scopedCommandBuffer), ProtectionType::Unprotected,
         egl::ContextPriority::Medium, acquireNextImageSemaphore,
         kSwapchainAcquireImageWaitStageFlags, &submitQueueSerial));
 
-    return renderer->finishQueueSerial(displayVk, submitQueueSerial);
+    return renderer->finishQueueSerial(context, submitQueueSerial);
 }
 
-angle::Result ImageHelper::copyBufferToSurfaceImage(DisplayVk *displayVk,
-                                                    gl::LevelIndex sourceLevelGL,
+angle::Result ImageHelper::copyBufferToSurfaceImage(ErrorContext *context,
+                                                    gl::OwnerLevel sourceLevelGL,
                                                     uint32_t layerCount,
-                                                    uint32_t baseLayer,
+                                                    gl::OwnerLayer baseLayer,
                                                     const gl::Box &sourceArea,
                                                     vk::BufferHelper *bufferHelper)
 {
     ANGLE_TRACE_EVENT0("gpu.angle", "ImageHelper::copyBufferToSurfaceImage");
 
-    Renderer *renderer = displayVk->getRenderer();
+    Renderer *renderer = context->getRenderer();
 
     VkBufferImageCopy region               = {};
     region.bufferOffset                    = 0;
@@ -10880,33 +11749,33 @@ angle::Result ImageHelper::copyBufferToSurfaceImage(DisplayVk *displayVk,
     region.imageOffset.y                   = sourceArea.y;
     region.imageOffset.z                   = sourceArea.z;
     region.imageSubresource.aspectMask     = getAspectFlags();
-    region.imageSubresource.baseArrayLayer = baseLayer;
+    region.imageSubresource.baseArrayLayer = baseLayer.get();
     region.imageSubresource.layerCount     = layerCount;
     region.imageSubresource.mipLevel       = toVkLevel(sourceLevelGL).get();
 
     ScopedPrimaryCommandBuffer scopedCommandBuffer(renderer->getDevice());
-    ANGLE_TRY(renderer->getCommandBufferOneOff(displayVk, ProtectionType::Unprotected,
+    ANGLE_TRY(renderer->getCommandBufferOneOff(context, ProtectionType::Unprotected,
                                                &scopedCommandBuffer));
     PrimaryCommandBuffer &commandBuffer = scopedCommandBuffer.get();
 
     VkSemaphore acquireNextImageSemaphore;
     recordBarrierOneOffImpl(renderer, getAspectFlags(), ImageAccess::TransferDst,
-                            displayVk->getDeviceQueueIndex(), &commandBuffer,
+                            context->getDeviceQueueIndex(), &commandBuffer,
                             &acquireNextImageSemaphore);
     commandBuffer.copyBufferToImage(bufferHelper->getBuffer().getHandle(), mImage,
                                     getCurrentLayout(renderer), 1, &region);
 
     renderer->insertSubmitDebugMarkerInCommandBuffer(commandBuffer,
                                                      QueueSubmitReason::CopyBufferToSurfaceImage);
-    ANGLE_VK_TRY(displayVk, commandBuffer.end());
+    ANGLE_VK_TRY(context, commandBuffer.end());
 
     QueueSerial submitQueueSerial;
     ANGLE_TRY(renderer->queueSubmitOneOff(
-        displayVk, std::move(scopedCommandBuffer), ProtectionType::Unprotected,
+        context, std::move(scopedCommandBuffer), ProtectionType::Unprotected,
         egl::ContextPriority::Medium, acquireNextImageSemaphore,
         kSwapchainAcquireImageWaitStageFlags, &submitQueueSerial));
 
-    return renderer->finishQueueSerial(displayVk, submitQueueSerial);
+    return renderer->finishQueueSerial(context, submitQueueSerial);
 }
 
 // static
@@ -10923,11 +11792,8 @@ angle::Result ImageHelper::GetReadPixelsParams(ContextVk *contextVk,
     const gl::InternalFormat &sizedFormatInfo = gl::GetInternalFormatInfo(format, type);
 
     GLuint outputPitch = 0;
-    ANGLE_VK_CHECK_MATH(contextVk,
-                        sizedFormatInfo.computeRowPitch(type, area.width, packState.alignment,
-                                                        packState.rowLength, &outputPitch));
-    ANGLE_VK_CHECK_MATH(contextVk, sizedFormatInfo.computeSkipBytes(type, outputPitch, 0, packState,
-                                                                    false, skipBytesOut));
+    ANGLE_VK_CHECK_MATH(contextVk, sizedFormatInfo.computeRowSkipBytes(type, area.width, packState,
+                                                                       &outputPitch, skipBytesOut));
 
     ANGLE_TRY(GetPackPixelsParams(sizedFormatInfo, outputPitch, packState, packBuffer, area,
                                   clippedArea, paramsOut, skipBytesOut));
@@ -10937,8 +11803,8 @@ angle::Result ImageHelper::GetReadPixelsParams(ContextVk *contextVk,
 angle::Result ImageHelper::readPixelsForGetImage(ContextVk *contextVk,
                                                  const gl::PixelPackState &packState,
                                                  gl::Buffer *packBuffer,
-                                                 gl::LevelIndex levelGL,
-                                                 uint32_t layer,
+                                                 gl::OwnerLevel levelGL,
+                                                 gl::OwnerLayer layer,
                                                  uint32_t layerCount,
                                                  GLenum format,
                                                  GLenum type,
@@ -10980,16 +11846,13 @@ angle::Result ImageHelper::readPixelsForGetImage(ContextVk *contextVk,
 
     if (mExtents.depth > 1 || layerCount > 1)
     {
-        ASSERT(layer == 0);
-        ASSERT(layerCount == 1 || mipExtents.depth == 1);
+        const gl::OwnerLayer lastLayer = layer + layerCount;
 
-        uint32_t lastLayer = std::max(static_cast<uint32_t>(mipExtents.depth), layerCount);
-
-        // Depth > 1 means this is a 3D texture and we need to copy all layers
-        for (uint32_t mipLayer = 0; mipLayer < lastLayer; mipLayer++)
+        for (gl::OwnerLayer mipLayer = layer; mipLayer < lastLayer; ++mipLayer)
         {
-            ANGLE_TRY(readPixels(contextVk, area, params, aspectFlags, levelGL, mipLayer,
-                                 static_cast<uint8_t *>(pixels) + outputSkipBytes));
+            ANGLE_UNSAFE_TODO(
+                ANGLE_TRY(readPixels(contextVk, area, params, aspectFlags, levelGL, mipLayer,
+                                     static_cast<uint8_t *>(pixels) + outputSkipBytes)));
 
             outputSkipBytes += mipExtents.width * mipExtents.height *
                                gl::GetInternalFormatInfo(format, type).pixelBytes;
@@ -10997,8 +11860,8 @@ angle::Result ImageHelper::readPixelsForGetImage(ContextVk *contextVk,
     }
     else
     {
-        ANGLE_TRY(readPixels(contextVk, area, params, aspectFlags, levelGL, layer,
-                             static_cast<uint8_t *>(pixels) + outputSkipBytes));
+        ANGLE_UNSAFE_TODO(ANGLE_TRY(readPixels(contextVk, area, params, aspectFlags, levelGL, layer,
+                                               static_cast<uint8_t *>(pixels) + outputSkipBytes)));
     }
 
     return angle::Result::Continue;
@@ -11007,8 +11870,8 @@ angle::Result ImageHelper::readPixelsForGetImage(ContextVk *contextVk,
 angle::Result ImageHelper::readPixelsForCompressedGetImage(ContextVk *contextVk,
                                                            const gl::PixelPackState &packState,
                                                            gl::Buffer *packBuffer,
-                                                           gl::LevelIndex levelGL,
-                                                           uint32_t layer,
+                                                           gl::OwnerLevel levelGL,
+                                                           gl::OwnerLayer layer,
                                                            uint32_t layerCount,
                                                            void *pixels)
 {
@@ -11028,10 +11891,7 @@ angle::Result ImageHelper::readPixelsForCompressedGetImage(ContextVk *contextVk,
 
     if (mExtents.depth > 1 || layerCount > 1)
     {
-        ASSERT(layer == 0);
-        ASSERT(layerCount == 1 || mipExtents.depth == 1);
-
-        uint32_t lastLayer = std::max(static_cast<uint32_t>(mipExtents.depth), layerCount);
+        const gl::OwnerLayer lastLayer = layer + layerCount;
 
         const vk::Format &vkFormat = contextVk->getRenderer()->getFormat(readFormat->id);
         const gl::InternalFormat &storageFormatInfo =
@@ -11043,18 +11903,18 @@ angle::Result ImageHelper::readPixelsForCompressedGetImage(ContextVk *contextVk,
         ANGLE_VK_CHECK_MATH(contextVk,
                             storageFormatInfo.computeCompressedImageSize(mipExtents, &layerSize));
 
-        // Depth > 1 means this is a 3D texture and we need to copy all layers
-        for (uint32_t mipLayer = 0; mipLayer < lastLayer; mipLayer++)
+        for (gl::OwnerLayer mipLayer = layer; mipLayer < lastLayer; ++mipLayer)
         {
-            ANGLE_TRY(readPixels(contextVk, area, params, aspectFlags, levelGL, mipLayer,
-                                 static_cast<uint8_t *>(pixels) + outputSkipBytes));
+            ANGLE_UNSAFE_TODO(
+                ANGLE_TRY(readPixels(contextVk, area, params, aspectFlags, levelGL, mipLayer,
+                                     static_cast<uint8_t *>(pixels) + outputSkipBytes)));
             outputSkipBytes += layerSize;
         }
     }
     else
     {
-        ANGLE_TRY(readPixels(contextVk, area, params, aspectFlags, levelGL, layer,
-                             static_cast<uint8_t *>(pixels) + outputSkipBytes));
+        ANGLE_UNSAFE_TODO(ANGLE_TRY(readPixels(contextVk, area, params, aspectFlags, levelGL, layer,
+                                               static_cast<uint8_t *>(pixels) + outputSkipBytes)));
     }
 
     return angle::Result::Continue;
@@ -11073,7 +11933,7 @@ angle::Result ImageHelper::readPixelsWithCompute(ContextVk *contextVk,
     UtilsVk::CopyImageToBufferParameters params = {};
     params.srcOffset[0]                         = srcOffset.x;
     params.srcOffset[1]                         = srcOffset.y;
-    params.srcLayer        = std::max<uint32_t>(srcOffset.z, srcSubresource.baseArrayLayer);
+    params.srcLayer = LayerIndex(std::max<uint32_t>(srcOffset.z, srcSubresource.baseArrayLayer));
     params.srcMip          = LevelIndex(srcSubresource.mipLevel);
     params.size[0]         = srcExtent.width;
     params.size[1]         = srcExtent.height;
@@ -11157,8 +12017,8 @@ angle::Result ImageHelper::readPixels(ContextVk *contextVk,
                                       const gl::Rectangle &area,
                                       const PackPixelsParams &packPixelsParams,
                                       VkImageAspectFlagBits copyAspectFlags,
-                                      gl::LevelIndex levelGL,
-                                      uint32_t layer,
+                                      gl::OwnerLevel levelGL,
+                                      gl::OwnerLayer layer,
                                       void *pixels)
 {
     ANGLE_TRACE_EVENT0("gpu.angle", "ImageHelper::readPixels");
@@ -11237,11 +12097,15 @@ angle::Result ImageHelper::readPixels(ContextVk *contextVk,
         readPixelBuffer.fill(0);
         for (size_t i = 0; i < readPixelArea; i++)
         {
-            uint8_t *readPixel = readPixelBuffer.data() + i * readFormat.pixelBytes;
-            memcpy(readPixel + depthOffset, depthBuffer.data() + i * depthFormat.pixelBytes,
-                   depthFormat.depthBits / 8);
-            memcpy(readPixel + stencilOffset, stencilBuffer.data() + i * stencilFormat.pixelBytes,
-                   stencilFormat.stencilBits / 8);
+            uint8_t *readPixel =
+                ANGLE_UNSAFE_TODO(readPixelBuffer.data() + i * readFormat.pixelBytes);
+            ANGLE_UNSAFE_TODO({
+                memcpy(readPixel + depthOffset, depthBuffer.data() + i * depthFormat.pixelBytes,
+                       depthFormat.depthBits / 8);
+                memcpy(readPixel + stencilOffset,
+                       stencilBuffer.data() + i * stencilFormat.pixelBytes,
+                       stencilFormat.stencilBits / 8);
+            })
         }
 
         // Pack the interleaved depth and stencil into user-provided
@@ -11262,8 +12126,8 @@ angle::Result ImageHelper::readPixelsImpl(ContextVk *contextVk,
                                           const gl::Rectangle &area,
                                           const PackPixelsParams &packPixelsParams,
                                           VkImageAspectFlagBits copyAspectFlags,
-                                          gl::LevelIndex levelGL,
-                                          uint32_t layer,
+                                          gl::OwnerLevel levelGL,
+                                          gl::OwnerLayer layer,
                                           void *pixels)
 {
     ANGLE_TRACE_EVENT0("gpu.angle", "ImageHelper::readPixelsImpl");
@@ -11271,13 +12135,15 @@ angle::Result ImageHelper::readPixelsImpl(ContextVk *contextVk,
     Renderer *renderer = contextVk->getRenderer();
 
     bool isExternalFormat = getExternalFormat() != 0;
-    ASSERT(!isExternalFormat || (mActualFormatID >= angle::FormatID::EXTERNAL0 &&
-                                 mActualFormatID <= angle::FormatID::EXTERNAL7));
+
+    // Vulkan spec says that mYcbcrConversionDesc is always set for samplable external-format
+    // images
+    ASSERT(!isExternalFormat || mYcbcrConversionDesc.valid());
 
     // If the source image is multisampled, we need to resolve it into a temporary image before
     // performing a readback.
     bool isMultisampled = mSamples > 1;
-    RendererScoped<ImageHelper> resolvedImage(contextVk->getRenderer());
+    RendererScoped<ImageHelper> resolvedImage(contextVk->getRenderer(), VK_IMAGE_TYPE_2D);
 
     ImageHelper *src = this;
 
@@ -11319,16 +12185,16 @@ angle::Result ImageHelper::readPixelsImpl(ContextVk *contextVk,
     VkImageSubresourceLayers srcSubresource = {};
     srcSubresource.aspectMask               = copyAspectFlags;
     srcSubresource.mipLevel                 = toVkLevel(levelGL).get();
-    srcSubresource.baseArrayLayer           = layer;
+    srcSubresource.baseArrayLayer           = layer.get();
     srcSubresource.layerCount               = 1;
 
     VkExtent3D srcExtent = {static_cast<uint32_t>(area.width), static_cast<uint32_t>(area.height),
                             1};
 
-    if (mExtents.depth > 1)
+    if (mImageType == VK_IMAGE_TYPE_3D)
     {
-        // Depth > 1 means this is a 3D texture and we need special handling
-        srcOffset.z                   = layer;
+        // For 3D texture we need special handling
+        srcOffset.z                   = layer.get();
         srcSubresource.baseArrayLayer = 0;
     }
 
@@ -11350,14 +12216,17 @@ angle::Result ImageHelper::readPixelsImpl(ContextVk *contextVk,
         // Surely we have a view of this already!
         vk::ImageView srcView;
         ANGLE_TRY(src->initLayerImageView(contextVk, textureType, VK_IMAGE_ASPECT_COLOR_BIT,
-                                          gl::SwizzleState(), &srcView, vk::LevelIndex(0), 1, 0,
-                                          mLayerCount));
+                                          gl::SwizzleState(), &srcView, LevelIndex(0), 1,
+                                          LayerIndex(0), mLayerCount));
         vk::ImageView stagingView;
         ANGLE_TRY(resolvedImage.get().initLayerImageView(
             contextVk, textureType, VK_IMAGE_ASPECT_COLOR_BIT, gl::SwizzleState(), &stagingView,
-            vk::LevelIndex(0), 1, 0, mLayerCount));
+            LevelIndex(0), 1, LayerIndex(0), mLayerCount));
 
         UtilsVk::CopyImageParameters params = {};
+        params.srcLayer                     = vk::LayerIndex(0);
+        params.dstMip                       = gl::OwnerLevel(0);
+        params.dstLayer                     = gl::OwnerLayer(0);
         params.srcOffset[0]                 = srcOffset.x;
         params.srcOffset[1]                 = srcOffset.y;
         params.srcExtents[0]                = srcExtent.width;
@@ -11386,8 +12255,8 @@ angle::Result ImageHelper::readPixelsImpl(ContextVk *contextVk,
     {
         CommandResources resources;
         resources.onImageTransferRead(layoutChangeAspectFlags, this);
-        resources.onImageTransferWrite(gl::LevelIndex(0), 1, 0, 1, layoutChangeAspectFlags,
-                                       &resolvedImage.get());
+        resources.onImageTransferWrite(gl::OwnerLevel(0), 1, gl::OwnerLayer(0), 1,
+                                       layoutChangeAspectFlags, &resolvedImage.get());
 
         OutsideRenderPassCommandBuffer *commandBuffer;
         ANGLE_TRY(contextVk->getOutsideRenderPassCommandBuffer(resources, &commandBuffer));
@@ -11527,7 +12396,7 @@ angle::Result ImageHelper::packReadPixelBuffer(ContextVk *contextVk,
                                                const angle::Format &readFormat,
                                                const angle::Format &aspectFormat,
                                                const uint8_t *readPixelBuffer,
-                                               gl::LevelIndex levelGL,
+                                               gl::OwnerLevel levelGL,
                                                void *pixels)
 {
     const vk::Format &vkFormat = contextVk->getRenderer()->getFormat(readFormat.id);
@@ -11548,7 +12417,7 @@ angle::Result ImageHelper::packReadPixelBuffer(ContextVk *contextVk,
         GLuint layerSize;
         ANGLE_VK_CHECK_MATH(contextVk,
                             storageFormatInfo.computeCompressedImageSize(levelExtents, &layerSize));
-        memcpy(pixels, readPixelBuffer, layerSize);
+        ANGLE_UNSAFE_TODO(memcpy(pixels, readPixelBuffer, layerSize));
     }
     else if (packPixelsParams.packBuffer)
     {
@@ -11560,7 +12429,8 @@ angle::Result ImageHelper::packReadPixelBuffer(ContextVk *contextVk,
         BufferFeedback feedback;
         ANGLE_TRY(packBufferVk->mapImpl(contextVk, GL_MAP_WRITE_BIT, &mapPtr, &feedback));
         ASSERT(!feedback.hasFeedback());
-        uint8_t *dst = static_cast<uint8_t *>(mapPtr) + reinterpret_cast<ptrdiff_t>(pixels);
+        uint8_t *dst =
+            ANGLE_UNSAFE_TODO(static_cast<uint8_t *>(mapPtr) + reinterpret_cast<ptrdiff_t>(pixels));
         PackPixels(packPixelsParams, aspectFormat, area.width * aspectFormat.pixelBytes,
                    readPixelBuffer, dst);
         ANGLE_TRY(packBufferVk->unmapImpl(contextVk, &feedback));
@@ -11584,22 +12454,20 @@ ImageHelper::SubresourceUpdate::SubresourceUpdate() : updateSource(UpdateSource:
 
 ImageHelper::SubresourceUpdate::SubresourceUpdate(const VkImageAspectFlags aspectFlags,
                                                   const VkClearValue &clearValue,
-                                                  const gl::TextureType textureType,
-                                                  const uint32_t levelIndex,
-                                                  const uint32_t layerIndex,
+                                                  const gl::OwnerLevel levelIndex,
+                                                  const gl::OwnerLayer layerIndex,
                                                   const uint32_t layerCount,
-                                                  const gl::Box &clearArea)
+                                                  const gl::Rectangle &clearArea)
     : updateSource(UpdateSource::ClearPartial)
 {
+    refCounted.image              = nullptr;
     data.clearPartial.aspectFlags = aspectFlags;
-    data.clearPartial.levelIndex  = levelIndex;
-    data.clearPartial.textureType = textureType;
-    data.clearPartial.layerIndex  = layerIndex;
+    data.clearPartial.levelIndex  = levelIndex.get();
+    data.clearPartial.layerIndex  = layerIndex.get();
     data.clearPartial.layerCount  = layerCount;
-    data.clearPartial.offset      = {clearArea.x, clearArea.y, clearArea.z};
+    data.clearPartial.offset      = {clearArea.x, clearArea.y};
     data.clearPartial.extent      = {static_cast<uint32_t>(clearArea.width),
-                                     static_cast<uint32_t>(clearArea.height),
-                                     static_cast<uint32_t>(clearArea.depth)};
+                                     static_cast<uint32_t>(clearArea.height)};
     data.clearPartial.clearValue  = clearValue;
 }
 
@@ -11634,19 +12502,19 @@ ImageHelper::SubresourceUpdate::SubresourceUpdate(RefCounted<ImageHelper> *image
 
 ImageHelper::SubresourceUpdate::SubresourceUpdate(VkImageAspectFlags aspectFlags,
                                                   const VkClearValue &clearValue,
-                                                  const gl::ImageIndex &imageIndex)
+                                                  const gl::OwnerImageIndex &imageIndex)
     : SubresourceUpdate(
           aspectFlags,
           clearValue,
-          gl::LevelIndex(imageIndex.getLevelIndex()),
-          imageIndex.hasLayer() ? imageIndex.getLayerIndex() : 0,
+          imageIndex.getLevelIndex(),
+          imageIndex.hasLayer() ? imageIndex.getLayerIndex() : gl::OwnerLayer(0),
           imageIndex.hasLayer() ? imageIndex.getLayerCount() : VK_REMAINING_ARRAY_LAYERS)
 {}
 
 ImageHelper::SubresourceUpdate::SubresourceUpdate(VkImageAspectFlags aspectFlags,
                                                   const VkClearValue &clearValue,
-                                                  gl::LevelIndex level,
-                                                  uint32_t layerIndex,
+                                                  gl::OwnerLevel level,
+                                                  gl::OwnerLayer layerIndex,
                                                   uint32_t layerCount)
     : updateSource(UpdateSource::Clear)
 {
@@ -11654,21 +12522,21 @@ ImageHelper::SubresourceUpdate::SubresourceUpdate(VkImageAspectFlags aspectFlags
     data.clear.aspectFlags    = aspectFlags;
     data.clear.value          = clearValue;
     data.clear.levelIndex     = level.get();
-    data.clear.layerIndex     = layerIndex;
+    data.clear.layerIndex     = layerIndex.get();
     data.clear.layerCount     = layerCount;
     data.clear.colorMaskFlags = 0;
 }
 
 ImageHelper::SubresourceUpdate::SubresourceUpdate(VkColorComponentFlags colorMaskFlags,
                                                   const VkClearColorValue &clearValue,
-                                                  const gl::ImageIndex &imageIndex)
+                                                  const gl::OwnerImageIndex &imageIndex)
     : updateSource(UpdateSource::ClearEmulatedChannelsOnly)
 {
     refCounted.image       = nullptr;
     data.clear.aspectFlags = VK_IMAGE_ASPECT_COLOR_BIT;
     data.clear.value.color = clearValue;
-    data.clear.levelIndex  = imageIndex.getLevelIndex();
-    data.clear.layerIndex  = imageIndex.hasLayer() ? imageIndex.getLayerIndex() : 0;
+    data.clear.levelIndex  = imageIndex.getLevelIndex().get();
+    data.clear.layerIndex  = imageIndex.hasLayer() ? imageIndex.getLayerIndex().get() : 0;
     data.clear.layerCount =
         imageIndex.hasLayer() ? imageIndex.getLayerCount() : VK_REMAINING_ARRAY_LAYERS;
     data.clear.colorMaskFlags = colorMaskFlags;
@@ -11745,9 +12613,11 @@ ImageHelper::SubresourceUpdate &ImageHelper::SubresourceUpdate::operator=(Subres
     // It's much simpler to just swap the memory instead.
 
     SubresourceUpdate oldThis;
-    memcpy(&oldThis, this, sizeof(*this));
-    memcpy(this, &other, sizeof(*this));
-    memcpy(&other, &oldThis, sizeof(*this));
+    ANGLE_UNSAFE_TODO({
+        memcpy(&oldThis, this, sizeof(*this));
+        memcpy(this, &other, sizeof(*this));
+        memcpy(&other, &oldThis, sizeof(*this));
+    })
 
     return *this;
 }
@@ -11778,57 +12648,78 @@ void ImageHelper::SubresourceUpdate::release(Renderer *renderer)
     }
 }
 
-bool ImageHelper::SubresourceUpdate::matchesLayerRange(uint32_t layerIndex,
-                                                       uint32_t layerCount) const
+bool ImageHelper::matchesLayerRange(const SubresourceUpdate &update,
+                                    const gl::OwnerLevel levelIndex,
+                                    gl::OwnerLayer layerIndex,
+                                    uint32_t layerCount) const
 {
-    uint32_t updateBaseLayer, updateLayerCount;
-    getDestSubresource(gl::ImageIndex::kEntireLevel, &updateBaseLayer, &updateLayerCount);
+    ASSERT(layerCount != VK_REMAINING_ARRAY_LAYERS);
+    gl::OwnerLayer updateBaseLayer;
+    uint32_t updateLayerCount;
+    getDestSubresource(update, levelIndex, &updateBaseLayer, &updateLayerCount);
 
-    return updateBaseLayer == layerIndex &&
-           (updateLayerCount == layerCount || updateLayerCount == VK_REMAINING_ARRAY_LAYERS);
+    return updateBaseLayer == layerIndex && updateLayerCount == layerCount;
 }
 
-bool ImageHelper::SubresourceUpdate::intersectsLayerRange(uint32_t layerIndex,
-                                                          uint32_t layerCount) const
+bool ImageHelper::intersectsLayerRange(const SubresourceUpdate &update,
+                                       const gl::OwnerLevel levelIndex,
+                                       gl::OwnerLayer layerIndex,
+                                       uint32_t layerCount) const
 {
-    uint32_t updateBaseLayer, updateLayerCount;
-    getDestSubresource(gl::ImageIndex::kEntireLevel, &updateBaseLayer, &updateLayerCount);
-    uint32_t updateLayerEnd = updateBaseLayer + updateLayerCount;
+    gl::OwnerLayer updateBaseLayer;
+    uint32_t updateLayerCount;
+    getDestSubresource(update, levelIndex, &updateBaseLayer, &updateLayerCount);
+    const gl::OwnerLayer updateLayerEnd = updateBaseLayer + updateLayerCount;
 
     return updateBaseLayer < (layerIndex + layerCount) && updateLayerEnd > layerIndex;
 }
 
-void ImageHelper::SubresourceUpdate::getDestSubresource(uint32_t imageLayerCount,
-                                                        uint32_t *baseLayerOut,
-                                                        uint32_t *layerCountOut) const
+void ImageHelper::getDestSubresource(const SubresourceUpdate &update,
+                                     const gl::OwnerLevel levelIndex,
+                                     gl::OwnerLayer *baseLayerOut,
+                                     uint32_t *layerCountOut) const
 {
-    if (IsClear(updateSource))
+    const bool is3D = mImageType == VK_IMAGE_TYPE_3D;
+
+    if (IsClear(update.updateSource))
     {
-        *baseLayerOut  = data.clear.layerIndex;
-        *layerCountOut = data.clear.layerCount;
+        *baseLayerOut  = gl::OwnerLayer(update.data.clear.layerIndex);
+        *layerCountOut = update.data.clear.layerCount;
 
         if (*layerCountOut == static_cast<uint32_t>(gl::ImageIndex::kEntireLevel))
         {
-            *layerCountOut = imageLayerCount;
+            *layerCountOut = is3D ? getLevelExtents(toVkLevel(levelIndex)).depth : mLayerCount;
         }
     }
-    else if (updateSource == UpdateSource::ClearPartial)
+    else if (update.updateSource == UpdateSource::ClearPartial)
     {
-        *baseLayerOut  = data.clearPartial.layerIndex;
-        *layerCountOut = data.clearPartial.layerCount;
+        *baseLayerOut  = gl::OwnerLayer(update.data.clearPartial.layerIndex);
+        *layerCountOut = update.data.clearPartial.layerCount;
 
         if (*layerCountOut == static_cast<uint32_t>(gl::ImageIndex::kEntireLevel))
         {
-            *layerCountOut = imageLayerCount;
+            *layerCountOut = is3D ? getLevelExtents(toVkLevel(levelIndex)).depth : mLayerCount;
         }
+    }
+    else if (update.updateSource == UpdateSource::Buffer)
+    {
+        const VkImageSubresourceLayers &dstSubresource =
+            update.data.buffer.copyRegion.imageSubresource;
+        const VkOffset3D &dstOffset = update.data.buffer.copyRegion.imageOffset;
+        const VkExtent3D &dstExtent = update.data.buffer.copyRegion.imageExtent;
+        *baseLayerOut  = gl::OwnerLayer(is3D ? dstOffset.z : dstSubresource.baseArrayLayer);
+        *layerCountOut = is3D ? dstExtent.depth : dstSubresource.layerCount;
+
+        ASSERT(*layerCountOut != static_cast<uint32_t>(gl::ImageIndex::kEntireLevel));
     }
     else
     {
         const VkImageSubresourceLayers &dstSubresource =
-            updateSource == UpdateSource::Buffer ? data.buffer.copyRegion.imageSubresource
-                                                 : data.image.copyRegion.dstSubresource;
-        *baseLayerOut  = dstSubresource.baseArrayLayer;
-        *layerCountOut = dstSubresource.layerCount;
+            update.data.image.copyRegion.dstSubresource;
+        const VkOffset3D &dstOffset = update.data.image.copyRegion.dstOffset;
+        const VkExtent3D &dstExtent = update.data.image.copyRegion.extent;
+        *baseLayerOut  = gl::OwnerLayer(is3D ? dstOffset.z : dstSubresource.baseArrayLayer);
+        *layerCountOut = is3D ? dstExtent.depth : dstSubresource.layerCount;
 
         ASSERT(*layerCountOut != static_cast<uint32_t>(gl::ImageIndex::kEntireLevel));
     }
@@ -11855,34 +12746,34 @@ VkImageAspectFlags ImageHelper::SubresourceUpdate::getDestAspectFlags() const
     }
 }
 
-size_t ImageHelper::getLevelUpdateCount(gl::LevelIndex level) const
+size_t ImageHelper::getLevelUpdateCount(gl::OwnerLevel level) const
 {
     return static_cast<size_t>(level.get()) < mSubresourceUpdates.size()
                ? mSubresourceUpdates[level.get()].size()
                : 0;
 }
 
-void ImageHelper::clipLevelToUpdateListUpperLimit(gl::LevelIndex *level) const
+void ImageHelper::clipLevelToUpdateListUpperLimit(gl::OwnerLevel *level) const
 {
-    gl::LevelIndex levelLimit(static_cast<int>(mSubresourceUpdates.size()));
+    const gl::OwnerLevel levelLimit(static_cast<uint32_t>(mSubresourceUpdates.size()));
     *level = std::min(*level, levelLimit);
 }
 
-ImageHelper::SubresourceUpdates *ImageHelper::getLevelUpdates(gl::LevelIndex level)
+ImageHelper::SubresourceUpdates *ImageHelper::getLevelUpdates(gl::OwnerLevel level)
 {
     return static_cast<size_t>(level.get()) < mSubresourceUpdates.size()
                ? &mSubresourceUpdates[level.get()]
                : nullptr;
 }
 
-const ImageHelper::SubresourceUpdates *ImageHelper::getLevelUpdates(gl::LevelIndex level) const
+const ImageHelper::SubresourceUpdates *ImageHelper::getLevelUpdates(gl::OwnerLevel level) const
 {
     return static_cast<size_t>(level.get()) < mSubresourceUpdates.size()
                ? &mSubresourceUpdates[level.get()]
                : nullptr;
 }
 
-void ImageHelper::appendSubresourceUpdate(gl::LevelIndex level, SubresourceUpdate &&update)
+void ImageHelper::appendSubresourceUpdate(gl::OwnerLevel level, SubresourceUpdate &&update)
 {
     if (mSubresourceUpdates.size() <= static_cast<size_t>(level.get()))
     {
@@ -11896,7 +12787,7 @@ void ImageHelper::appendSubresourceUpdate(gl::LevelIndex level, SubresourceUpdat
     onStateChange(angle::SubjectMessage::SubjectChanged);
 }
 
-void ImageHelper::prependSubresourceUpdate(gl::LevelIndex level, SubresourceUpdate &&update)
+void ImageHelper::prependSubresourceUpdate(gl::OwnerLevel level, SubresourceUpdate &&update)
 {
     if (mSubresourceUpdates.size() <= static_cast<size_t>(level.get()))
     {
@@ -12044,16 +12935,23 @@ ImageViewHelper::ImageViewHelper(ImageViewHelper &&other)
     std::swap(mLevelStorageImageViews, other.mLevelStorageImageViews);
     std::swap(mLayerLevelStorageImageViews, other.mLayerLevelStorageImageViews);
     std::swap(mFragmentShadingRateImageView, other.mFragmentShadingRateImageView);
-    std::swap(mImageViewSerial, other.mImageViewSerial);
+    std::swap(mWriteImageViewSerial, other.mWriteImageViewSerial);
+    std::swap(mReadImageViewSerial, other.mReadImageViewSerial);
 }
 
 ImageViewHelper::~ImageViewHelper() {}
 
 void ImageViewHelper::init(Renderer *renderer)
 {
-    if (!mImageViewSerial.valid())
+    if (!mWriteImageViewSerial.valid())
     {
-        mImageViewSerial = renderer->getResourceSerialFactory().generateImageOrBufferViewSerial();
+        mWriteImageViewSerial =
+            renderer->getResourceSerialFactory().generateImageOrBufferViewSerial();
+    }
+    if (!mReadImageViewSerial.valid())
+    {
+        mReadImageViewSerial =
+            renderer->getResourceSerialFactory().generateImageOrBufferViewSerial();
     }
 }
 
@@ -12076,14 +12974,8 @@ void ImageViewHelper::release(Renderer *renderer, const ResourceUse &use)
     ReleaseImageViews(&mPerLevelRangeSamplerExternal2DY2YEXTImageViews, &garbage);
 
     // Release the copy views
-    if (mLinearCopyImageView.valid())
-    {
-        garbage.emplace_back(GetGarbage(&mLinearCopyImageView));
-    }
-    if (mSRGBCopyImageView.valid())
-    {
-        garbage.emplace_back(GetGarbage(&mSRGBCopyImageView));
-    }
+    ReleaseImageView(&mLinearCopyImageView, &garbage);
+    ReleaseImageView(&mSRGBCopyImageView, &garbage);
 
     // Release the draw views
     ReleaseLayerLevelImageViews(&mLayerLevelDrawImageViews, &garbage);
@@ -12113,10 +13005,7 @@ void ImageViewHelper::release(Renderer *renderer, const ResourceUse &use)
     mLayerLevelStorageImageViews.clear();
 
     // Release fragment shading rate view
-    if (mFragmentShadingRateImageView.valid())
-    {
-        garbage.emplace_back(GetGarbage(&mFragmentShadingRateImageView));
-    }
+    ReleaseImageView(&mFragmentShadingRateImageView, &garbage);
 
     if (!garbage.empty())
     {
@@ -12124,7 +13013,34 @@ void ImageViewHelper::release(Renderer *renderer, const ResourceUse &use)
     }
 
     // Update image view serial.
-    mImageViewSerial = renderer->getResourceSerialFactory().generateImageOrBufferViewSerial();
+    mWriteImageViewSerial = renderer->getResourceSerialFactory().generateImageOrBufferViewSerial();
+    mReadImageViewSerial  = renderer->getResourceSerialFactory().generateImageOrBufferViewSerial();
+}
+
+void ImageViewHelper::releaseReadImageViews(Renderer *renderer, const ResourceUse &use)
+{
+    mCurrentBaseMaxLevelHash = 0;
+    mReadColorspace          = ImageViewColorspace::Invalid;
+
+    GarbageObjects garbage;
+    garbage.reserve(6);
+
+    // Release the read views
+    ReleaseImageViews(&mPerLevelRangeLinearReadImageViews, &garbage);
+    ReleaseImageViews(&mPerLevelRangeSRGBReadImageViews, &garbage);
+    ReleaseImageViews(&mPerLevelRangeStencilReadImageViews, &garbage);
+    ReleaseImageViews(&mPerLevelRangeSamplerExternal2DY2YEXTImageViews, &garbage);
+
+    // Release the copy views
+    ReleaseImageView(&mLinearCopyImageView, &garbage);
+    ReleaseImageView(&mSRGBCopyImageView, &garbage);
+
+    if (!garbage.empty())
+    {
+        renderer->collectGarbage(use, std::move(garbage));
+    }
+
+    mReadImageViewSerial = renderer->getResourceSerialFactory().generateImageOrBufferViewSerial();
 }
 
 bool ImageViewHelper::isImageViewGarbageEmpty() const
@@ -12187,7 +13103,8 @@ void ImageViewHelper::destroy(VkDevice device)
     // Destroy fragment shading rate view
     mFragmentShadingRateImageView.destroy(device);
 
-    mImageViewSerial = kInvalidImageOrBufferViewSerial;
+    mWriteImageViewSerial = kInvalidImageOrBufferViewSerial;
+    mReadImageViewSerial  = kInvalidImageOrBufferViewSerial;
 }
 
 angle::Result ImageViewHelper::initReadViews(ContextVk *contextVk,
@@ -12197,7 +13114,7 @@ angle::Result ImageViewHelper::initReadViews(ContextVk *contextVk,
                                              const gl::SwizzleState &readSwizzle,
                                              LevelIndex baseLevel,
                                              uint32_t levelCount,
-                                             uint32_t baseLayer,
+                                             LayerIndex baseLayer,
                                              uint32_t layerCount,
                                              bool requiresSRGBViews,
                                              VkImageUsageFlags imageUsageFlags,
@@ -12209,7 +13126,7 @@ angle::Result ImageViewHelper::initReadViews(ContextVk *contextVk,
     ASSERT(maxLevel < 16);
     ASSERT(baseLevel.get() < 16);
     mCurrentBaseMaxLevelHash = static_cast<uint8_t>(baseLevel.get() << 4 | maxLevel);
-    updateColorspace(image);
+    updateColorspace(image.getActualFormat());
 
     if (mCurrentBaseMaxLevelHash >= mPerLevelRangeLinearReadImageViews.size())
     {
@@ -12253,12 +13170,12 @@ angle::Result ImageViewHelper::initReadViewsImpl(ContextVk *contextVk,
                                                  const gl::SwizzleState &readSwizzle,
                                                  LevelIndex baseLevel,
                                                  uint32_t levelCount,
-                                                 uint32_t baseLayer,
+                                                 LayerIndex baseLayer,
                                                  uint32_t layerCount,
                                                  VkImageUsageFlags imageUsageFlags,
                                                  GLenum astcDecodePrecision)
 {
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mReadImageViewSerial.valid());
     ASSERT(mReadColorspace != ImageViewColorspace::Invalid);
 
     const VkImageAspectFlags aspectFlags = GetFormatAspectFlags(image.getIntendedFormat());
@@ -12288,18 +13205,17 @@ angle::Result ImageViewHelper::initReadViewsImpl(ContextVk *contextVk,
         }
     }
 
-    gl::TextureType fetchType = viewType;
-    if (viewType == gl::TextureType::CubeMap || viewType == gl::TextureType::_2DArray ||
-        viewType == gl::TextureType::_2DMultisampleArray)
-    {
-        fetchType = Get2DTextureType(layerCount, image.getSamples());
-    }
+    const gl::TextureType fetchType =
+        image.getType() == VK_IMAGE_TYPE_3D
+            ? gl::TextureType::_3D
+            : Get2DTextureType(image.getLayerCount(), image.getSamples());
 
     if (!image.getActualFormat().isBlock && !getCopyImageView().valid())
     {
         ANGLE_TRY(image.initLayerImageViewWithUsage(
             contextVk, fetchType, aspectFlags, formatSwizzle, &getCopyImageView(), LevelIndex(0),
-            image.getLevelCount(), baseLayer, layerCount, imageUsageFlags, astcDecodePrecision));
+            image.getLevelCount(), LayerIndex(0), image.getLayerCount(), imageUsageFlags,
+            astcDecodePrecision));
     }
     return angle::Result::Continue;
 }
@@ -12311,7 +13227,7 @@ angle::Result ImageViewHelper::initLinearAndSrgbReadViewsImpl(ContextVk *context
                                                               const gl::SwizzleState &readSwizzle,
                                                               LevelIndex baseLevel,
                                                               uint32_t levelCount,
-                                                              uint32_t baseLayer,
+                                                              LayerIndex baseLayer,
                                                               uint32_t layerCount,
                                                               VkImageUsageFlags imageUsageFlags,
                                                               GLenum astcDecodePrecision)
@@ -12376,13 +13292,10 @@ angle::Result ImageViewHelper::initLinearAndSrgbReadViewsImpl(ContextVk *context
         }
     }
 
-    gl::TextureType fetchType = viewType;
-
-    if (viewType == gl::TextureType::CubeMap || viewType == gl::TextureType::_2DArray ||
-        viewType == gl::TextureType::_2DMultisampleArray)
-    {
-        fetchType = Get2DTextureType(layerCount, image.getSamples());
-    }
+    const gl::TextureType fetchType =
+        image.getType() == VK_IMAGE_TYPE_3D
+            ? gl::TextureType::_3D
+            : Get2DTextureType(image.getLayerCount(), image.getSamples());
 
     if (!image.getActualFormat().isBlock)
     {
@@ -12390,15 +13303,15 @@ angle::Result ImageViewHelper::initLinearAndSrgbReadViewsImpl(ContextVk *context
         {
             ANGLE_TRY(image.initReinterpretedLayerImageView(
                 contextVk, fetchType, aspectFlags, formatSwizzle, &mLinearCopyImageView,
-                LevelIndex(0), image.getLevelCount(), baseLayer, layerCount, imageUsageFlags,
-                linearFormat, astcDecodePrecision));
+                LevelIndex(0), image.getLevelCount(), LayerIndex(0), image.getLayerCount(),
+                imageUsageFlags, linearFormat, astcDecodePrecision));
         }
         if (srgbFormat != angle::FormatID::NONE && !mSRGBCopyImageView.valid())
         {
             ANGLE_TRY(image.initReinterpretedLayerImageView(
                 contextVk, fetchType, aspectFlags, formatSwizzle, &mSRGBCopyImageView,
-                LevelIndex(0), image.getLevelCount(), baseLayer, layerCount, imageUsageFlags,
-                srgbFormat, astcDecodePrecision));
+                LevelIndex(0), image.getLevelCount(), LayerIndex(0), image.getLayerCount(),
+                imageUsageFlags, srgbFormat, astcDecodePrecision));
         }
     }
 
@@ -12409,12 +13322,12 @@ angle::Result ImageViewHelper::getLevelStorageImageView(ContextVk *contextVk,
                                                         gl::TextureType viewType,
                                                         const ImageHelper &image,
                                                         LevelIndex levelVk,
-                                                        uint32_t layer,
+                                                        LayerIndex layer,
                                                         VkImageUsageFlags imageUsageFlags,
                                                         angle::FormatID formatID,
                                                         const ImageView **imageViewOut)
 {
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mWriteImageViewSerial.valid());
 
     if (!mLevelStorageImageViews.contains(formatID))
     {
@@ -12443,13 +13356,13 @@ angle::Result ImageViewHelper::getLevelStorageImageView(ContextVk *contextVk,
 angle::Result ImageViewHelper::getLevelLayerStorageImageView(ContextVk *contextVk,
                                                              const ImageHelper &image,
                                                              LevelIndex levelVk,
-                                                             uint32_t layer,
+                                                             LayerIndex layer,
                                                              VkImageUsageFlags imageUsageFlags,
                                                              angle::FormatID formatID,
                                                              const ImageView **imageViewOut)
 {
     ASSERT(image.valid());
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mWriteImageViewSerial.valid());
     ASSERT(!image.getActualFormat().isBlock);
 
     if (!mLayerLevelStorageImageViews.contains(formatID))
@@ -12482,7 +13395,7 @@ angle::Result ImageViewHelper::getLevelLayerStorageImageView(ContextVk *contextV
 angle::Result ImageViewHelper::getLevelLayerDrawImageViewImpl(ContextVk *contextVk,
                                                               const ImageHelper &image,
                                                               LevelIndex levelVk,
-                                                              uint32_t layer,
+                                                              LayerIndex layer,
                                                               uint32_t layerCount,
                                                               ImageView *imageViewOut)
 {
@@ -12514,17 +13427,17 @@ angle::Result ImageViewHelper::getLevelLayerDrawImageViewImpl(ContextVk *context
 angle::Result ImageViewHelper::getLevelDrawImageView(ContextVk *contextVk,
                                                      const ImageHelper &image,
                                                      LevelIndex levelVk,
-                                                     uint32_t layer,
+                                                     LayerIndex layer,
                                                      uint32_t layerCount,
                                                      const ImageView **imageViewOut)
 {
     ASSERT(image.valid());
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mWriteImageViewSerial.valid());
     ASSERT(!image.getActualFormat().isBlock);
 
     if (mWriteColorspace == ImageViewColorspace::Invalid)
     {
-        updateColorspace(image);
+        updateColorspace(image.getActualFormat());
     }
     ASSERT(mWriteColorspace != ImageViewColorspace::Invalid);
 
@@ -12548,16 +13461,16 @@ angle::Result ImageViewHelper::getLevelDrawImageView(ContextVk *contextVk,
 angle::Result ImageViewHelper::getLevelLayerDrawImageView(ContextVk *contextVk,
                                                           const ImageHelper &image,
                                                           LevelIndex levelVk,
-                                                          uint32_t layer,
+                                                          LayerIndex layer,
                                                           const ImageView **imageViewOut)
 {
     ASSERT(image.valid());
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mWriteImageViewSerial.valid());
     ASSERT(!image.getActualFormat().isBlock);
 
     if (mWriteColorspace == ImageViewColorspace::Invalid)
     {
-        updateColorspace(image);
+        updateColorspace(image.getActualFormat());
     }
     ASSERT(mWriteColorspace != ImageViewColorspace::Invalid);
 
@@ -12581,13 +13494,13 @@ angle::Result ImageViewHelper::getLevelLayerDrawImageView(ContextVk *contextVk,
 angle::Result ImageViewHelper::getLevelDepthOrStencilImageView(ContextVk *contextVk,
                                                                const ImageHelper &image,
                                                                LevelIndex levelVk,
-                                                               uint32_t layer,
+                                                               LayerIndex layer,
                                                                uint32_t layerCount,
                                                                VkImageAspectFlagBits aspect,
                                                                const ImageView **imageViewOut)
 {
     ASSERT(image.valid());
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mWriteImageViewSerial.valid());
     ASSERT((image.getAspectFlags() & aspect) != 0);
 
     ImageSubresourceRange range = MakeImageSubresourceDrawRange(
@@ -12615,12 +13528,12 @@ angle::Result ImageViewHelper::getLevelDepthOrStencilImageView(ContextVk *contex
 angle::Result ImageViewHelper::getLevelLayerDepthOrStencilImageView(ContextVk *contextVk,
                                                                     const ImageHelper &image,
                                                                     LevelIndex levelVk,
-                                                                    uint32_t layer,
+                                                                    LayerIndex layer,
                                                                     VkImageAspectFlagBits aspect,
                                                                     const ImageView **imageViewOut)
 {
     ASSERT(image.valid());
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mWriteImageViewSerial.valid());
     ASSERT((image.getAspectFlags() & aspect) != 0);
 
     LayerLevelImageViewVector &imageViews = aspect == VK_IMAGE_ASPECT_DEPTH_BIT
@@ -12645,7 +13558,7 @@ angle::Result ImageViewHelper::getLevelLayerDepthOrStencilImageViewImpl(
     ContextVk *contextVk,
     const ImageHelper &image,
     LevelIndex levelVk,
-    uint32_t layer,
+    LayerIndex layer,
     uint32_t layerCount,
     VkImageAspectFlagBits aspect,
     ImageView *imageViewOut)
@@ -12661,7 +13574,7 @@ angle::Result ImageViewHelper::getLevelLayerDepthOrStencilImageViewImpl(
 angle::Result ImageViewHelper::initFragmentShadingRateView(ContextVk *contextVk, ImageHelper *image)
 {
     ASSERT(image->valid());
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mWriteImageViewSerial.valid());
 
     // Determine if we already have ImageView
     if (mFragmentShadingRateImageView.valid())
@@ -12673,13 +13586,14 @@ angle::Result ImageViewHelper::initFragmentShadingRateView(ContextVk *contextVk,
     // - gl::TextureType    == gl::TextureType::_2D
     // - VkImageAspectFlags == VK_IMAGE_ASPECT_COLOR_BIT
     // - gl::SwizzleState   == gl::SwizzleState()
-    // - baseMipLevelVk     == vk::LevelIndex(0)
+    // - baseMipLevelVk     == LevelIndex(0)
     // - levelCount         == 1
-    // - baseArrayLayer     == 0
+    // - baseArrayLayer     == LayerIndex(0)
     // - layerCount         == 1
-    return image->initLayerImageViewWithUsage(
-        contextVk, gl::TextureType::_2D, VK_IMAGE_ASPECT_COLOR_BIT, gl::SwizzleState(),
-        &mFragmentShadingRateImageView, vk::LevelIndex(0), 1, 0, 1, image->getUsage(), GL_NONE);
+    return image->initLayerImageViewWithUsage(contextVk, gl::TextureType::_2D,
+                                              VK_IMAGE_ASPECT_COLOR_BIT, gl::SwizzleState(),
+                                              &mFragmentShadingRateImageView, LevelIndex(0), 1,
+                                              LayerIndex(0), 1, image->getUsage(), GL_NONE);
 }
 
 angle::FormatID ImageViewHelper::getColorspaceOverrideFormatImpl(ImageViewColorspace colorspace,
@@ -12702,9 +13616,8 @@ angle::FormatID ImageViewHelper::getColorspaceOverrideFormatImpl(ImageViewColors
     return colorspaceOverrideFormat;
 }
 
-void ImageViewHelper::updateColorspace(const ImageHelper &image) const
+void ImageViewHelper::updateColorspace(const angle::Format &imageFormat) const
 {
-    const angle::Format &imageFormat        = image.getActualFormat();
     ImageViewColorspace imageViewColorspace = ImageViewColorspace::Invalid;
     mReadColorspace                         = ImageViewColorspace::Invalid;
     mWriteColorspace                        = ImageViewColorspace::Invalid;
@@ -12760,33 +13673,39 @@ void ImageViewHelper::updateColorspace(const ImageHelper &image) const
     ASSERT(mWriteColorspace != ImageViewColorspace::Invalid);
 }
 
-ImageOrBufferViewSubresourceSerial ImageViewHelper::getSubresourceSerial(gl::LevelIndex levelGL,
-                                                                         uint32_t levelCount,
-                                                                         uint32_t layer,
-                                                                         LayerMode layerMode) const
+ImageOrBufferViewSubresourceSerial ImageViewHelper::getSubresourceWriteSerial(
+    gl::OwnerLevel levelGL,
+    uint32_t levelCount,
+    gl::OwnerLayer layer,
+    LayerMode layerMode) const
 {
-    return getSubresourceSerialForColorspace(levelGL, levelCount, layer, layerMode,
-                                             mReadColorspace);
+    ASSERT(mWriteImageViewSerial.valid());
+
+    ImageOrBufferViewSubresourceSerial serial = {};
+    serial.viewSerial                         = mWriteImageViewSerial;
+    serial.subresource = MakeImageSubresourceReadRange(levelGL, levelCount, layer, layerMode,
+                                                       mWriteColorspace, mWriteColorspace);
+    return serial;
 }
 
-ImageOrBufferViewSubresourceSerial ImageViewHelper::getSubresourceSerialForColorspace(
-    gl::LevelIndex levelGL,
+ImageOrBufferViewSubresourceSerial ImageViewHelper::getSubresourceReadSerialForColorspace(
+    gl::OwnerLevel levelGL,
     uint32_t levelCount,
-    uint32_t layer,
+    gl::OwnerLayer layer,
     LayerMode layerMode,
     ImageViewColorspace readColorspace) const
 {
-    ASSERT(mImageViewSerial.valid());
+    ASSERT(mReadImageViewSerial.valid());
 
-    ImageOrBufferViewSubresourceSerial serial;
-    serial.viewSerial  = mImageViewSerial;
+    ImageOrBufferViewSubresourceSerial serial = {};
+    serial.viewSerial                         = mReadImageViewSerial;
     serial.subresource = MakeImageSubresourceReadRange(levelGL, levelCount, layer, layerMode,
                                                        readColorspace, mWriteColorspace);
     return serial;
 }
 
-ImageSubresourceRange ImageViewHelper::getSubresourceDrawRange(gl::LevelIndex level,
-                                                               uint32_t layer,
+ImageSubresourceRange ImageViewHelper::getSubresourceDrawRange(gl::OwnerLevel level,
+                                                               gl::OwnerLayer layer,
                                                                LayerMode layerMode) const
 {
     return MakeImageSubresourceDrawRange(level, layer, layerMode, mReadColorspace,
@@ -12995,17 +13914,15 @@ void ShaderProgramHelper::setShader(gl::ShaderType shaderType, const ShaderModul
     mShaders[shaderType] = shader;
 }
 
-void ShaderProgramHelper::createMonolithicPipelineCreationTask(
-    vk::ErrorContext *context,
-    PipelineCacheAccess *pipelineCache,
-    const GraphicsPipelineDesc &desc,
-    const PipelineLayout &pipelineLayout,
-    const SpecializationConstants &specConsts,
-    PipelineHelper *pipeline) const
+void ShaderProgramHelper::createMonolithicPipelineCreationTask(vk::ErrorContext *context,
+                                                               PipelineCacheAccess *pipelineCache,
+                                                               const GraphicsPipelineDesc &desc,
+                                                               const PipelineLayout &pipelineLayout,
+                                                               PipelineHelper *pipeline) const
 {
     std::shared_ptr<CreateMonolithicPipelineTask> monolithicPipelineCreationTask =
         std::make_shared<CreateMonolithicPipelineTask>(context->getRenderer(), *pipelineCache,
-                                                       pipelineLayout, mShaders, specConsts, desc);
+                                                       pipelineLayout, mShaders, desc);
 
     pipeline->setMonolithicPipelineCreationTask(std::move(monolithicPipelineCreationTask));
 }
@@ -13060,9 +13977,9 @@ void CommandResources::onImageRead(VkImageAspectFlags aspectFlags,
     mReadImages.emplace_back(image, aspectFlags, imageAccess);
 }
 
-void CommandResources::onImageWrite(gl::LevelIndex levelStart,
+void CommandResources::onImageWrite(gl::OwnerLevel levelStart,
                                     uint32_t levelCount,
-                                    uint32_t layerStart,
+                                    gl::OwnerLayer layerStart,
                                     uint32_t layerCount,
                                     VkImageAspectFlags aspectFlags,
                                     ImageAccess imageAccess,
@@ -13074,9 +13991,9 @@ void CommandResources::onImageWrite(gl::LevelIndex levelStart,
                               levelCount, layerStart, layerCount);
 }
 
-void CommandResources::onImageReadSubresources(gl::LevelIndex levelStart,
+void CommandResources::onImageReadSubresources(gl::OwnerLevel levelStart,
                                                uint32_t levelCount,
-                                               uint32_t layerStart,
+                                               gl::OwnerLayer layerStart,
                                                uint32_t layerCount,
                                                VkImageAspectFlags aspectFlags,
                                                ImageAccess imageAccess,

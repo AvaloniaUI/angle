@@ -15,6 +15,7 @@
 #include "common/platform.h"
 
 #include "libANGLE/Display.h"
+#include "libANGLE/LoggingAnnotator.h"
 #include "libANGLE/renderer/wgpu/ContextWgpu.h"
 #include "libANGLE/renderer/wgpu/DeviceWgpu.h"
 #include "libANGLE/renderer/wgpu/DisplayWgpu_api.h"
@@ -22,20 +23,17 @@
 #include "libANGLE/renderer/wgpu/SurfaceWgpu.h"
 #include "libANGLE/renderer/wgpu/wgpu_proc_utils.h"
 
-#if defined(ANGLE_PLATFORM_LINUX)
-#    if defined(ANGLE_USE_X11)
-#        define ANGLE_WEBGPU_HAS_WINDOW_SURFACE_TYPE 1
-#        define ANGLE_WEBGPU_WINDOW_SYSTEM angle::NativeWindowSystem::X11
-#    elif defined(ANGLE_USE_WAYLAND)
-#        define ANGLE_WEBGPU_HAS_WINDOW_SURFACE_TYPE 1
-#        define ANGLE_WEBGPU_WINDOW_SYSTEM angle::NativeWindowSystem::Wayland
-#    else
-#        define ANGLE_WEBGPU_HAS_WINDOW_SURFACE_TYPE 0
-#        define ANGLE_WEBGPU_WINDOW_SYSTEM angle::NativeWindowSystem::Other
-#    endif
+#include "EGL/eglext.h"
+
+// The wgpu backend only provides a window surface when a window system is available. On Linux
+// that requires X11 or Wayland; every other supported platform always has one. When it is
+// unavailable (e.g. the ChromeOS wgpu build) CreateWgpuWindowSurface is stubbed out below and no
+// EGL_WINDOW_BIT config is advertised. Unlike the rest of the backend, X11 vs Wayland is chosen at
+// runtime (see DisplayWgpu::initialize) because a single Linux build commonly enables both.
+#if defined(ANGLE_PLATFORM_LINUX) && !defined(ANGLE_USE_X11) && !defined(ANGLE_USE_WAYLAND)
+#    define ANGLE_WEBGPU_HAS_WINDOW_SURFACE_TYPE 0
 #else
 #    define ANGLE_WEBGPU_HAS_WINDOW_SURFACE_TYPE 1
-#    define ANGLE_WEBGPU_WINDOW_SYSTEM angle::NativeWindowSystem::Other
 #endif
 
 namespace rx
@@ -87,7 +85,12 @@ egl::Error DisplayWgpu::initialize(egl::Display *display)
     }
     else
     {
-        ANGLE_TRY(createWgpuDevice());
+        egl::Error err = createWgpuDevice();
+        if (err.isError())
+        {
+            terminate();
+            return err;
+        }
     }
 
     mQueue = webgpu::QueueHandle::Acquire(&mProcTable, mProcTable.deviceGetQueue(mDevice.get()));
@@ -96,6 +99,29 @@ egl::Error DisplayWgpu::initialize(egl::Display *display)
 
     mLimitsWgpu = WGPU_LIMITS_INIT;
     mProcTable.deviceGetLimits(mDevice.get(), &mLimitsWgpu);
+
+    mWindowSystem = angle::NativeWindowSystem::Other;
+#if defined(ANGLE_USE_X11) || defined(ANGLE_USE_WAYLAND)
+    {
+        // The front-end fills in EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE from the
+        // environment when the app leaves it unset (Display::UpdateAttribsFromEnvironment), so it
+        // already reflects the same default the front-end picks. Anything other than X11/Wayland
+        // (no window system) leaves mWindowSystem as Other.
+        EGLAttrib platformType = attribs.get(EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, 0);
+#    if defined(ANGLE_USE_X11)
+        if (platformType == EGL_PLATFORM_X11_EXT)
+        {
+            mWindowSystem = angle::NativeWindowSystem::X11;
+        }
+#    endif
+#    if defined(ANGLE_USE_WAYLAND)
+        if (platformType == EGL_PLATFORM_WAYLAND_EXT)
+        {
+            mWindowSystem = angle::NativeWindowSystem::Wayland;
+        }
+#    endif
+    }
+#endif
 
     initializeFeatures();
 
@@ -107,20 +133,19 @@ egl::Error DisplayWgpu::initialize(egl::Display *display)
 
 void DisplayWgpu::terminate()
 {
+    mQueue    = nullptr;
+    mDevice   = nullptr;
     mAdapter  = nullptr;
     mInstance = nullptr;
-    mDevice   = nullptr;
-    mQueue    = nullptr;
 }
 
-egl::Error DisplayWgpu::makeCurrent(egl::Display *display,
-                                    egl::Surface *drawSurface,
-                                    egl::Surface *readSurface,
-                                    gl::Context *context)
+egl::Error ThreadSafeDisplayWgpu::makeCurrent(egl::Surface *drawSurface,
+                                              egl::Surface *readSurface,
+                                              gl::Context *context)
 {
     // Ensure that the correct global DebugAnnotator is installed when the end2end tests change
     // the ANGLE back-end (done frequently).
-    display->setGlobalDebugAnnotator();
+    angle::SetGlobalDebugAnnotator();
 
     return egl::NoError();
 }
@@ -171,12 +196,12 @@ egl::ConfigSet DisplayWgpu::generateConfigs()
     return configSet;
 }
 
-bool DisplayWgpu::testDeviceLost()
+bool ThreadSafeDisplayWgpu::testDeviceLost()
 {
     return false;
 }
 
-egl::Error DisplayWgpu::restoreLostDevice(const egl::Display *display)
+egl::Error ThreadSafeDisplayWgpu::restoreLostDevice(const egl::ThreadSafeDisplay *display)
 {
     return egl::NoError();
 }
@@ -205,7 +230,8 @@ egl::Error DisplayWgpu::validateImageClientBuffer(const gl::Context *context,
         case EGL_WEBGPU_TEXTURE_ANGLE:
             return validateExternalWebGPUTexture(clientBuffer, attribs);
         default:
-            return DisplayImpl::validateImageClientBuffer(context, target, clientBuffer, attribs);
+            return ThreadSafeDisplayImpl::validateImageClientBuffer(context, target, clientBuffer,
+                                                                    attribs);
     }
 }
 
@@ -278,7 +304,24 @@ SurfaceImpl *DisplayWgpu::createWindowSurface(const egl::SurfaceState &state,
                                               EGLNativeWindowType window,
                                               const egl::AttributeMap &attribs)
 {
+#if defined(ANGLE_USE_X11)
+    if (mWindowSystem == angle::NativeWindowSystem::X11)
+    {
+        return CreateWgpuX11WindowSurface(state, window);
+    }
+#endif
+#if defined(ANGLE_USE_WAYLAND)
+    if (mWindowSystem == angle::NativeWindowSystem::Wayland)
+    {
+        return CreateWgpuWaylandWindowSurface(state, window);
+    }
+#endif
+#if !defined(ANGLE_USE_X11) && !defined(ANGLE_USE_WAYLAND)
     return CreateWgpuWindowSurface(state, window);
+#else
+    UNIMPLEMENTED();
+    return nullptr;
+#endif
 }
 
 SurfaceImpl *DisplayWgpu::createPbufferSurface(const egl::SurfaceState &state,
@@ -334,14 +377,6 @@ rx::ContextImpl *DisplayWgpu::createContext(const gl::State &state,
     return new ContextWgpu(state, errorSet, this);
 }
 
-StreamProducerImpl *DisplayWgpu::createStreamProducerD3DTexture(
-    egl::Stream::ConsumerType consumerType,
-    const egl::AttributeMap &attribs)
-{
-    UNIMPLEMENTED();
-    return nullptr;
-}
-
 ShareGroupImpl *DisplayWgpu::createShareGroup(const egl::ShareGroupState &state)
 {
     return new ShareGroupWgpu(state);
@@ -354,7 +389,7 @@ void DisplayWgpu::populateFeatureList(angle::FeatureList *features)
 
 angle::NativeWindowSystem DisplayWgpu::getWindowSystem() const
 {
-    return ANGLE_WEBGPU_WINDOW_SYSTEM;
+    return mWindowSystem;
 }
 
 const webgpu::Format *DisplayWgpu::getFormatForImportedTexture(const egl::AttributeMap &attribs,
@@ -420,9 +455,14 @@ egl::Error DisplayWgpu::createWgpuDevice()
                                                                                     mProcTable.createInstance(&instanceDescriptor));
     }
 
+    if (!mInstance)
+    {
+        return egl::Error(EGL_BAD_ALLOC, "Failed to create WebGPU instance");
+    }
+
     struct RequestAdapterResult
     {
-        WGPURequestAdapterStatus status;
+        WGPURequestAdapterStatus status = WGPURequestAdapterStatus_Error;
         webgpu::AdapterHandle adapter;
         std::string message;
     };
@@ -450,14 +490,15 @@ egl::Error DisplayWgpu::createWgpuDevice()
         mInstance.get(), &requestAdapterOptions, requestAdapterCallback);
 
     WGPUWaitStatus status = mProcTable.instanceWaitAny(mInstance.get(), 1, &futureWaitInfo, -1);
-    if (webgpu::IsWgpuError(status))
+    if (webgpu::IsWgpuError(status) || webgpu::IsWgpuError(adapterResult.status) ||
+        !adapterResult.adapter)
     {
         std::ostringstream err;
         err << "Failed to get WebGPU adapter: " << adapterResult.message;
         return egl::Error(EGL_BAD_ALLOC, err.str());
     }
 
-    mAdapter = adapterResult.adapter;
+    mAdapter = std::move(adapterResult.adapter);
 
     std::vector<WGPUFeatureName> requiredFeatures;  // empty for now
 
@@ -475,7 +516,7 @@ egl::Error DisplayWgpu::createWgpuDevice()
 
     struct RequestDeviceResult
     {
-        WGPURequestDeviceStatus status;
+        WGPURequestDeviceStatus status = WGPURequestDeviceStatus_Error;
         webgpu::DeviceHandle device;
         std::string message;
     };
@@ -500,14 +541,15 @@ egl::Error DisplayWgpu::createWgpuDevice()
         mProcTable.adapterRequestDevice(mAdapter.get(), &deviceDesc, requestDeviceCallback);
 
     status = mProcTable.instanceWaitAny(mInstance.get(), 1, &futureWaitInfo, -1);
-    if (webgpu::IsWgpuError(status))
+    if (webgpu::IsWgpuError(status) || webgpu::IsWgpuError(deviceResult.status) ||
+        !deviceResult.device)
     {
         std::ostringstream err;
         err << "Failed to get WebGPU device: " << deviceResult.message;
         return egl::Error(EGL_BAD_ALLOC, err.str());
     }
 
-    mDevice = deviceResult.device;
+    mDevice = std::move(deviceResult.device);
 
     return egl::NoError();
 }

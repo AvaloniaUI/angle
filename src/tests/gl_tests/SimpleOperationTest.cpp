@@ -7,10 +7,7 @@
 //   Basic GL commands such as linking a program, initializing a buffer, etc.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
+#include "common/span.h"
 #include "test_utils/ANGLETest.h"
 
 #include <vector>
@@ -67,15 +64,13 @@ void SimpleOperationTest::verifyBuffer(const std::vector<uint8_t> &data, GLenum 
         return;
     }
 
-    uint8_t *mapPointer =
-        static_cast<uint8_t *>(glMapBufferRangeEXT(GL_ARRAY_BUFFER, 0, 1024, GL_MAP_READ_BIT));
+    auto mappedData =
+        MapBufferRangeEXT<const uint8_t>(GL_ARRAY_BUFFER, 0, data.size(), GL_MAP_READ_BIT);
     ASSERT_GL_NO_ERROR();
+    ASSERT_FALSE(mappedData.empty());
 
-    std::vector<uint8_t> readbackData(data.size());
-    memcpy(readbackData.data(), mapPointer, data.size());
+    EXPECT_EQ(Span(data), mappedData);
     glUnmapBufferOES(GL_ARRAY_BUFFER);
-
-    EXPECT_EQ(data, readbackData);
 }
 
 // Validates if culling rasterization states work. Simply draws a quad with
@@ -1068,8 +1063,7 @@ TEST_P(SimpleOperationTest, DrawWithCubeTexture)
     // tiles horizontally and three tiles vertically (hence the w4 and h3 variable naming).
     for (Vector2 &pos : positions)
     {
-        pos.data()[0] = pos.data()[0] * w4 * 2.0f - 1.0f;
-        pos.data()[1] = pos.data()[1] * h3 * 2.0f - 1.0f;
+        pos = Vector2(pos.x() * w4 * 2.0f - 1.0f, pos.y() * h3 * 2.0f - 1.0f);
     }
 
     const Vector3 posX(1, 0, 0);
@@ -1196,7 +1190,7 @@ TEST_P(SimpleOperationTest, RenderToTexture)
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
     ASSERT_GL_NO_ERROR();
-    ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
 
     glViewport(0, 0, kSize, kSize);
 
@@ -1228,7 +1222,7 @@ TEST_P(SimpleOperationTest, RenderbufferAttachment)
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer);
     ASSERT_GL_NO_ERROR();
-    ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
 
     glViewport(0, 0, kSize, kSize);
 
@@ -1684,6 +1678,19 @@ TEST_P(SimpleOperationTest, NullParameterInGetShaderPrecisionFormat)
 
     glGetShaderPrecisionFormat(GL_VERTEX_SHADER, GL_LOW_FLOAT, NULL, &precision);
     EXPECT_GL_ERROR(GL_INVALID_VALUE);
+}
+
+// Test that glGetShaderPrecisionFormat only accepts GL_VERTEX_SHADER and GL_FRAGMENT_SHADER, and
+// generates GL_INVALID_ENUM for other shader types, including GL_COMPUTE_SHADER.
+TEST_P(SimpleOperationTest, InvalidShaderTypeInGetShaderPrecisionFormat)
+{
+    GLint range[2], precision;
+
+    glGetShaderPrecisionFormat(GL_COMPUTE_SHADER, GL_LOW_FLOAT, range, &precision);
+    EXPECT_GL_ERROR(GL_INVALID_ENUM);
+
+    glGetShaderPrecisionFormat(GL_GEOMETRY_SHADER, GL_LOW_FLOAT, range, &precision);
+    EXPECT_GL_ERROR(GL_INVALID_ENUM);
 }
 
 // Use this to select which configurations (e.g. which renderer, which GLES major version) these

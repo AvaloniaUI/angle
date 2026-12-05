@@ -250,10 +250,6 @@ egl::Error DisplayCGL::initialize(egl::Display *display)
         return egl::Error(EGL_NOT_INITIALIZED, "OpenGL ES 2.0 is not supportable.");
     }
 
-    auto &attributes = display->getAttributeMap();
-    mDeviceContextIsVolatile =
-        attributes.get(EGL_PLATFORM_ANGLE_DEVICE_CONTEXT_VOLATILE_CGL_ANGLE, GL_FALSE);
-
     return DisplayGL::initialize(display);
 }
 
@@ -262,6 +258,7 @@ void DisplayCGL::terminate()
     DisplayGL::terminate();
 
     mRenderer.reset();
+    mFeatureSnapshot.clear();
     if (mPixelFormat != nullptr)
     {
         CGLDestroyPixelFormat(mPixelFormat);
@@ -282,25 +279,6 @@ void DisplayCGL::terminate()
     }
 }
 
-egl::Error DisplayCGL::prepareForCall()
-{
-    if (!mContext)
-    {
-        return egl::Error(EGL_NOT_INITIALIZED, "Context not allocated.");
-    }
-    auto threadId = angle::GetCurrentThreadUniqueId();
-    if (mDeviceContextIsVolatile ||
-        mThreadsWithCurrentContext.find(threadId) == mThreadsWithCurrentContext.end())
-    {
-        if (CGLSetCurrentContext(mContext) != kCGLNoError)
-        {
-            return egl::Error(EGL_BAD_ALLOC, "Could not make device CGL context current.");
-        }
-        mThreadsWithCurrentContext.insert(threadId);
-    }
-    return egl::NoError();
-}
-
 egl::Error DisplayCGL::releaseThread()
 {
     ASSERT(mContext);
@@ -316,13 +294,12 @@ egl::Error DisplayCGL::releaseThread()
     return egl::NoError();
 }
 
-egl::Error DisplayCGL::makeCurrent(egl::Display *display,
-                                   egl::Surface *drawSurface,
+egl::Error DisplayCGL::makeCurrent(egl::Surface *drawSurface,
                                    egl::Surface *readSurface,
                                    gl::Context *context)
 {
     checkDiscreteGPUStatus();
-    return DisplayGL::makeCurrent(display, drawSurface, readSurface, context);
+    return ThreadSafeDisplayGL::makeCurrent(drawSurface, readSurface, context);
 }
 
 SurfaceImpl *DisplayCGL::createWindowSurface(const egl::SurfaceState &state,
@@ -449,18 +426,6 @@ egl::ConfigSet DisplayCGL::generateConfigs()
     return configs;
 }
 
-bool DisplayCGL::testDeviceLost()
-{
-    // TODO(cwallez) investigate implementing this
-    return false;
-}
-
-egl::Error DisplayCGL::restoreLostDevice(const egl::Display *display)
-{
-    UNIMPLEMENTED();
-    return egl::Error(EGL_BAD_DISPLAY);
-}
-
 bool DisplayCGL::isValidNativeWindow(EGLNativeWindowType window) const
 {
     NSObject *layer = reinterpret_cast<NSObject *>(window);
@@ -529,10 +494,7 @@ egl::Error DisplayCGL::waitNative(const gl::Context *context, EGLint engine)
 
 egl::Error DisplayCGL::waitUntilWorkScheduled()
 {
-    for (auto context : mState.contextMap)
-    {
-        context.second->flush();
-    }
+    mState.contextMap.forEach([](gl::Context *context) { context->flush(); });
     return egl::NoError();
 }
 
@@ -555,7 +517,23 @@ void DisplayCGL::initializeFrontendFeatures(angle::FrontendFeatures *features) c
 
 void DisplayCGL::populateFeatureList(angle::FeatureList *features)
 {
-    mRenderer->getFeatures().populateFeatureList(features);
+    // Snapshot the renderer's features instead of exposing pointers into mRenderer->mFeatures.
+    // RendererGL::handleGPUSwitch() updates shiftInstancedArrayDataWithOffset in place on a GPU
+    // switch, which would otherwise data-race with lockless eglQueryStringiANGLE() reads.  Minor
+    // behavior change on CGL only: after a GPU switch,
+    // eglQueryStringiANGLE(EGL_FEATURE_STATUS_ANGLE) for shiftInstancedArrayDataWithOffset reports
+    // its init-time status instead of the post-switch status (while the workaround itself still
+    // updates on mRenderer->mFeatures).
+    angle::FeatureList rendererFeatures;
+    mRenderer->getFeatures().populateFeatureList(&rendererFeatures);
+
+    mFeatureSnapshot.clear();
+    mFeatureSnapshot.reserve(rendererFeatures.size());
+    for (const angle::FeatureInfo *feature : rendererFeatures)
+    {
+        mFeatureSnapshot.push_back(*feature);
+        features->push_back(&mFeatureSnapshot.back());
+    }
 }
 
 RendererGL *DisplayCGL::getRenderer() const

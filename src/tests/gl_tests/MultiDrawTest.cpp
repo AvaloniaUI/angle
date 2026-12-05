@@ -729,9 +729,6 @@ TEST_P(MultiDrawTest, MultiDrawArrays)
 {
     ANGLE_SKIP_TEST_IF(!requestExtensions());
 
-    // http://anglebug.com/40644769
-    ANGLE_SKIP_TEST_IF(isInstancedTest() && IsMac() && IsIntelUHD630Mobile() && IsDesktopOpenGL());
-
     setupBuffers();
     setupProgram();
     doDrawArrays();
@@ -743,9 +740,6 @@ TEST_P(MultiDrawTest, MultiDrawArrays)
 TEST_P(MultiDrawTestES3, MultiDrawArraysAfterFailedRelink)
 {
     ANGLE_SKIP_TEST_IF(!requestExtensions());
-
-    // http://anglebug.com/40644769
-    ANGLE_SKIP_TEST_IF(isInstancedTest() && IsMac() && IsIntelUHD630Mobile() && IsDesktopOpenGL());
 
     setupBuffers();
     setupProgram();
@@ -776,19 +770,19 @@ TEST_P(MultiDrawTest, MultiDrawElements)
 }
 
 // Bool uniform does not have a precision. If the "uniform sort by precision" places bool uniform
-// in front of uniforms added by ANGLE (e.g. ANGLE_angle_DrawID), it can cause uniforms not
+// in front of uniforms added by ANGLE (e.g. ANGLE_AngleInternal_DrawID), it can cause uniforms not
 // interpreted correctly on Mac. e.g. http://crbug.com/437678149 For example, following uniform
 // order can cause _umodelViewMatrix not being read correctly
 // struct ANGLE_UserUniforms {
 //  bool _uapplyOffset;
-//  int ANGLE_angle_DrawID;
+//  int ANGLE_AngleInternal_DrawID;
 //  metal::float4x4 _umodelViewMatrix;
 //  metal::float4x4 _uprojectionMatrix;
 //}
 
 // Changing above to the following fix the bug on Mac
 // struct ANGLE_UserUniforms {
-//  int ANGLE_angle_DrawID;
+//  int ANGLE_AngleInternal_DrawID;
 //  metal::float4x4 _umodelViewMatrix;
 //  metal::float4x4 _uprojectionMatrix;
 //  int _uapplyOffset;
@@ -827,9 +821,6 @@ TEST_P(MultiDrawTest, MultiDrawArraysThenDrawArrays)
 {
     ANGLE_SKIP_TEST_IF(!requestExtensions());
 
-    // http://anglebug.com/40644769
-    ANGLE_SKIP_TEST_IF(isInstancedTest() && IsMac() && IsIntelUHD630Mobile() && IsDesktopOpenGL());
-
     setupBuffers();
     setupProgram();
     doDrawArrays();
@@ -856,6 +847,203 @@ TEST_P(MultiDrawTest, MultiDrawArraysThenDrawArrays)
         ASSERT_GL_NO_ERROR();
     }
     checkDrawResult(DrawIDOptionOverride::NoDrawID);
+}
+
+// Tests that disabling a vertex attribute after drawing, issuing a zero-count multi-draw, and then
+// switching to another similar program with similar attribute locations and drawing does not crash.
+TEST_P(MultiDrawTest, StaleSlotAfterDisableZeroCountMultiDrawProgramSwitchWithSameLocations)
+{
+    ANGLE_SKIP_TEST_IF(!requestMultiDrawExtension());
+
+    constexpr char kVS1[] = R"(
+attribute vec2 a;
+varying vec2 v;
+void main()
+{
+    v = a;
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+    gl_PointSize = 1.0;
+})";
+    constexpr char kVS2[] = R"(
+attribute vec2 b;
+varying vec2 v;
+void main()
+{
+    v = b;
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+    gl_PointSize = 1.0;
+})";
+    constexpr char kFS[]  = R"(
+precision mediump float;
+uniform vec4 u_color;
+varying vec4 v;
+void main()
+{
+    gl_FragColor = u_color;
+})";
+
+    // Use CompileProgram with callbacks to bind attribute locations before linking. If bound after
+    // linking, it might mask the bug by assigning locations intended to be inactive, such as Slot 0
+    // in Program 2, to active attributes and not trigger the bug.
+    GLuint program1 = CompileProgram(kVS1, kFS, [](GLuint p) {
+        glBindAttribLocation(p, 0, "a");
+        glBindAttribLocation(p, 1, "b");
+    });
+    ASSERT_NE(program1, 0u);
+
+    GLuint program2 = CompileProgram(kVS2, kFS, [](GLuint p) {
+        glBindAttribLocation(p, 0, "a");
+        glBindAttribLocation(p, 1, "b");
+    });
+    ASSERT_NE(program2, 0u);
+
+    // Set up the vertex attribute buffer for attribute 0.
+    std::vector<GLfloat> unusedData(1024, 0.0f);
+    GLBuffer buf;
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    glBufferData(GL_ARRAY_BUFFER, unusedData.size() * sizeof(GLfloat), unusedData.data(),
+                 GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(0);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    // Use the first program to draw red.
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(0, 0, 1, 1);
+
+    glUseProgram(program1);
+    GLint colorLoc = glGetUniformLocation(program1, "u_color");
+    ASSERT_NE(colorLoc, -1);
+    glUniform4f(colorLoc, 1.0f, 0.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_POINTS, 0, 1);
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::red);
+    ASSERT_GL_NO_ERROR();
+
+    // Disable attribute 0 while it is still active in Program 1, and multi-draw with a zero count.
+    const GLint first   = 0;
+    const GLsizei count = 0;
+    glDisableVertexAttribArray(0);
+    glMultiDrawArraysANGLE(GL_TRIANGLES, &first, &count, 1);
+    ASSERT_GL_NO_ERROR();
+
+    // Switch to the second program in which location 0 is inactive, and delete the buffer.
+    glUseProgram(program2);
+    buf.reset();
+    ASSERT_GL_NO_ERROR();
+
+    // Use the second program to draw green.
+    colorLoc = glGetUniformLocation(program2, "u_color");
+    ASSERT_NE(colorLoc, -1);
+    glUniform4f(colorLoc, 0.0f, 1.0f, 0.0f, 1.0f);
+
+    glDrawArrays(GL_POINTS, 0, 1);
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
+    ASSERT_GL_NO_ERROR();
+
+    glDeleteProgram(program1);
+    glDeleteProgram(program2);
+}
+
+// Tests that disabling a vertex attribute after drawing, issuing a zero-count multi-draw, and then
+// switching to another similar program with different attribute locations and drawing does not
+// crash.
+TEST_P(MultiDrawTest, StaleSlotAfterDisableZeroCountMultiDrawProgramSwitchWithDifferentLocations)
+{
+    ANGLE_SKIP_TEST_IF(!requestMultiDrawExtension());
+
+    constexpr char kVS1[] = R"(
+attribute vec2 a;
+attribute vec2 b;
+void main()
+{
+    gl_Position = vec4(a + b, 0.0, 1.0);
+})";
+    constexpr char kVS2[] = R"(
+attribute vec2 a;
+attribute vec2 c;
+void main()
+{
+    gl_Position = vec4(a + c, 0.0, 1.0);
+})";
+    constexpr char kFS[]  = R"(
+precision mediump float;
+uniform vec4 u_color;
+void main()
+{
+    gl_FragColor = u_color;
+})";
+
+    // Use CompileProgram with callbacks to bind attribute locations before linking. If bound after
+    // linking, it might mask the bug by assigning locations intended to be inactive, such as Slot 1
+    // in Program 2, to active attributes and not trigger the bug.
+    GLuint program1 = CompileProgram(kVS1, kFS, [](GLuint p) {
+        glBindAttribLocation(p, 0, "a");
+        glBindAttribLocation(p, 1, "b");
+    });
+    ASSERT_NE(program1, 0u);
+
+    GLuint program2 = CompileProgram(kVS2, kFS, [](GLuint p) {
+        glBindAttribLocation(p, 0, "a");
+        glBindAttribLocation(p, 2, "c");
+    });
+    ASSERT_NE(program2, 0u);
+
+    // Set up vertex attribute buffers with the same data.
+    std::vector<GLfloat> posData = {-0.5f, -0.5f, 0.5f, -0.5f, -0.5f, 0.5f,
+                                    -0.5f, 0.5f,  0.5f, -0.5f, 0.5f,  0.5f};
+    GLBuffer buf1;
+    glBindBuffer(GL_ARRAY_BUFFER, buf1);
+    glBufferData(GL_ARRAY_BUFFER, posData.size() * sizeof(GLfloat), posData.data(), GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(0);
+
+    GLBuffer buf2;
+    glBindBuffer(GL_ARRAY_BUFFER, buf2);
+    glBufferData(GL_ARRAY_BUFFER, posData.size() * sizeof(GLfloat), posData.data(), GL_STATIC_DRAW);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(1);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    // Use the first program to draw red to the screen.
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(program1);
+    GLint colorLoc = glGetUniformLocation(program1, "u_color");
+    ASSERT_NE(colorLoc, -1);
+    glUniform4f(colorLoc, 1.0f, 0.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight, GLColor::red);
+    ASSERT_GL_NO_ERROR();
+
+    // Disable attribute 1 while it is still active in Program 1, and multi-draw with a zero count.
+    const GLint first   = 0;
+    const GLsizei count = 0;
+    glDisableVertexAttribArray(1);
+    glMultiDrawArraysANGLE(GL_TRIANGLES, &first, &count, 1);
+    ASSERT_GL_NO_ERROR();
+
+    // Switch to the second program in which location 1 is inactive, and delete the buffer for the
+    // disabled attribute.
+    glUseProgram(program2);
+    buf2.reset();
+    ASSERT_GL_NO_ERROR();
+
+    // Use the second program to draw green to the center of the screen. The disabled vec2 attribute
+    // should be interpreted as 0 in the shader.
+    colorLoc = glGetUniformLocation(program2, "u_color");
+    ASSERT_NE(colorLoc, -1);
+    glUniform4f(colorLoc, 0.0f, 1.0f, 0.0f, 1.0f);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    EXPECT_PIXEL_RECT_EQ(kWidth / 4, kHeight / 4, kWidth / 2, kHeight / 2, GLColor::green);
+    ASSERT_GL_NO_ERROR();
+
+    glDeleteProgram(program1);
+    glDeleteProgram(program2);
 }
 
 // Tests basic functionality of glMultiDrawArraysIndirectEXT
@@ -1472,23 +1660,57 @@ class MultiDrawEmulationTest : public ANGLETest<>
         setConfigBlueBits(8);
         setConfigAlphaBits(8);
     }
+
+  protected:
+    static constexpr uintptr_t kByteIndicesOffset            = 6;
+    static constexpr std::array<GLsizei, 2> kMultiDrawCounts = {3, 6};
+
+    // Sets up a 65536-vertex quad buffer and a static index buffer containing {0, 0, 0xFFFF} as
+    // GL_UNSIGNED_SHORT at offset 0 (requiring 32-bit index translation when primitive restart is
+    // disabled) followed by {0, 1, 2, 1, 2, 3} as GL_UNSIGNED_BYTE at kByteIndicesOffset (two
+    // triangles covering the bottom-left and top-right halves of the viewport).
+    void setupMismatchedStaticIndexBuffers(GLuint program,
+                                           GLBuffer *vertexBufferOut,
+                                           GLBuffer *indexBufferOut)
+    {
+        constexpr size_t kNumVertices = 65536;
+        std::vector<Vector2> vertices(kNumVertices, Vector2(0.0f, 0.0f));
+        vertices[0] = Vector2(-1.0f, -1.0f);
+        vertices[1] = Vector2(-1.0f, 1.0f);
+        vertices[2] = Vector2(1.0f, -1.0f);
+        vertices[3] = Vector2(1.0f, 1.0f);
+
+        glBindBuffer(GL_ARRAY_BUFFER, *vertexBufferOut);
+        glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(Vector2), vertices.data(),
+                     GL_STATIC_DRAW);
+
+        const GLint positionLoc = glGetAttribLocation(program, essl1_shaders::PositionAttrib());
+        ASSERT_NE(positionLoc, -1);
+        glEnableVertexAttribArray(positionLoc);
+        glVertexAttribPointer(positionLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+
+        constexpr std::array<GLubyte, 12> kIndexData = {0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+                                                        0,    1,    2,    1,    2,    3};
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, *indexBufferOut);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, kIndexData.size(), kIndexData.data(), GL_STATIC_DRAW);
+    }
 };
 
-// gl_DrawID is translated to angle_DrawID internally.  Check that a user-defined angle_DrawID is
-// permitted.
+// gl_DrawID is translated to AngleInternal_DrawID internally.  Check that a user-defined
+// AngleInternal_DrawID is permitted.
 TEST_P(MultiDrawEmulationTest, AllowsUserDefinedANGLEDrawID)
 {
     ANGLE_SKIP_TEST_IF(!EnsureGLExtensionEnabled("GL_ANGLE_multi_draw"));
 
     constexpr char kVS[] = R"(#extension GL_ANGLE_multi_draw : require
 attribute vec2 position;
-uniform int angle_DrawID;
+uniform int AngleInternal_DrawID;
 varying vec4 verified;
 
 void main()
 {
-    // Expect gl_DrawID to be untouched when angle_DrawID is not.
-    verified = vec4(gl_DrawID == 0, 0, angle_DrawID == 3, 1);
+    // Expect gl_DrawID to be untouched when AngleInternal_DrawID is not.
+    verified = vec4(gl_DrawID == 0, 0, AngleInternal_DrawID == 3, 1);
     gl_Position = vec4(position, 0, 1);
 })";
 
@@ -1502,7 +1724,7 @@ void main()
 
     ANGLE_GL_PROGRAM(program, kVS, kFS);
     glUseProgram(program);
-    glUniform1i(glGetUniformLocation(program, "angle_DrawID"), 3);
+    glUniform1i(glGetUniformLocation(program, "AngleInternal_DrawID"), 3);
 
     constexpr std::array<GLfloat, 3 * 2> kVertexData = {
         -1, -1, 3, -1, -1, 3,
@@ -1519,6 +1741,163 @@ void main()
     const GLint count = 3;
     glMultiDrawArraysANGLE(GL_TRIANGLES, &first, &count, 1);
     EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::magenta);
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test that multi-draw does not reuse a count-dependent streamed index binding across sub-draws
+// when an element array buffer's cached static translated copy was populated under a different
+// index type (e.g., GL_UNSIGNED_SHORT containing 0xFFFF followed by GL_UNSIGNED_BYTE).
+TEST_P(MultiDrawEmulationTest, MultiDrawElementsMismatchedStaticIndexBuffer)
+{
+    ANGLE_SKIP_TEST_IF(!EnsureGLExtensionEnabled("GL_ANGLE_multi_draw"));
+
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    glUseProgram(program);
+
+    GLBuffer vertexBuffer;
+    GLBuffer indexBuffer;
+    setupMismatchedStaticIndexBuffers(program, &vertexBuffer, &indexBuffer);
+
+    const std::array<const void *, 2> kOffsets = {
+        reinterpret_cast<const void *>(kByteIndicesOffset),
+        reinterpret_cast<const void *>(kByteIndicesOffset),
+    };
+
+    // Populate the static buffer's translated index copy under GL_UNSIGNED_SHORT (0xFFFF).
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr);
+
+    // Clear and draw with GL_UNSIGNED_BYTE at the same offset with increasing counts. The first
+    // sub-draw discards the mismatched static copy and streams 3 indices; the second sub-draw must
+    // re-apply the index buffer so all 6 indices (including the top-right triangle) are drawn.
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMultiDrawElementsANGLE(GL_TRIANGLES, kMultiDrawCounts.data(), GL_UNSIGNED_BYTE,
+                             kOffsets.data(), static_cast<GLsizei>(kMultiDrawCounts.size()));
+
+    EXPECT_PIXEL_COLOR_EQ(1, 1, GLColor::green);
+    EXPECT_PIXEL_COLOR_EQ(getWindowWidth() - 2, getWindowHeight() - 2, GLColor::green);
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test the same mismatched static index buffer scenario across two shared contexts where the
+// second context replaces the buffer's static translated copy without invalidating the first
+// context's cached VAO index storage classification.
+TEST_P(MultiDrawEmulationTest, MultiDrawElementsMismatchedStaticIndexBufferSharedContext)
+{
+    ANGLE_SKIP_TEST_IF(!EnsureGLExtensionEnabled("GL_ANGLE_multi_draw"));
+
+    ANGLE_GL_PROGRAM(program1, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    glUseProgram(program1);
+
+    GLBuffer vertexBuffer;
+    GLBuffer indexBuffer;
+    setupMismatchedStaticIndexBuffers(program1, &vertexBuffer, &indexBuffer);
+
+    const std::array<const void *, 2> kOffsets = {
+        reinterpret_cast<const void *>(kByteIndicesOffset),
+        reinterpret_cast<const void *>(kByteIndicesOffset),
+    };
+
+    // Populate the static translated copy for GL_UNSIGNED_BYTE and cache it on context1's VAO.
+    glDrawElements(GL_TRIANGLES, kMultiDrawCounts[0], GL_UNSIGNED_BYTE, kOffsets[0]);
+    ASSERT_GL_NO_ERROR();
+
+    EGLWindow *window   = getEGLWindow();
+    EGLDisplay display  = window->getDisplay();
+    EGLContext context1 = eglGetCurrentContext();
+    EGLContext context2 = window->createContext(context1, nullptr);
+    ASSERT_NE(context2, EGL_NO_CONTEXT);
+    if (window->makeCurrent(context2))
+    {
+        // Draw twice with GL_UNSIGNED_SHORT (0xFFFF) on context2: the first draw invalidates the
+        // GL_UNSIGNED_BYTE static copy and the second repopulates it under GL_UNSIGNED_SHORT.
+        GLProgram program2;
+        program2.makeRaster(essl1_shaders::vs::Simple(), essl1_shaders::fs::Blue());
+        EXPECT_TRUE(program2.valid());
+        glUseProgram(program2);
+        glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer);
+        const GLint positionLoc2 = glGetAttribLocation(program2, essl1_shaders::PositionAttrib());
+        EXPECT_NE(positionLoc2, -1);
+        glEnableVertexAttribArray(positionLoc2);
+        glVertexAttribPointer(positionLoc2, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBuffer);
+        glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr);
+        glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr);
+        EXPECT_GL_NO_ERROR();
+        program2.reset();
+
+        EXPECT_TRUE(window->makeCurrent(context1));
+    }
+    else
+    {
+        ADD_FAILURE() << "Failed to make context2 current";
+    }
+    ASSERT_EGL_TRUE(eglDestroyContext(display, context2));
+
+    // Back on context1, its VAO still caches the GL_UNSIGNED_BYTE key from before context2 ran.
+    // The first multi-draw sub-draw falls back to streaming 3 indices; the second sub-draw must
+    // not reuse that streamed binding for 6 indices.
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMultiDrawElementsANGLE(GL_TRIANGLES, kMultiDrawCounts.data(), GL_UNSIGNED_BYTE,
+                             kOffsets.data(), static_cast<GLsizei>(kMultiDrawCounts.size()));
+
+    EXPECT_PIXEL_COLOR_EQ(1, 1, GLColor::green);
+    EXPECT_PIXEL_COLOR_EQ(getWindowWidth() - 2, getWindowHeight() - 2, GLColor::green);
+    ASSERT_GL_NO_ERROR();
+}
+
+class MultiDrawEmulationTestES3 : public MultiDrawEmulationTest
+{};
+
+// Test that toggling GL_PRIMITIVE_RESTART_FIXED_INDEX before glMultiDrawElementsANGLE does not
+// cause a second sub-draw with a larger count to reuse a streamed index binding from the first
+// sub-draw's static copy mismatch fallback.
+TEST_P(MultiDrawEmulationTestES3, MultiDrawElementsStaticIndexBufferPrimitiveRestartToggle)
+{
+    ANGLE_SKIP_TEST_IF(!EnsureGLExtensionEnabled("GL_ANGLE_multi_draw"));
+
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    glUseProgram(program);
+
+    const std::array<Vector2, 4> kVertices = {
+        Vector2(-1.0f, -1.0f),
+        Vector2(-1.0f, 1.0f),
+        Vector2(1.0f, -1.0f),
+        Vector2(1.0f, 1.0f),
+    };
+
+    GLBuffer vertexBuffer;
+    glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer);
+    glBufferData(GL_ARRAY_BUFFER, kVertices.size() * sizeof(Vector2), kVertices.data(),
+                 GL_STATIC_DRAW);
+
+    const GLint positionLoc = glGetAttribLocation(program, essl1_shaders::PositionAttrib());
+    ASSERT_NE(positionLoc, -1);
+    glEnableVertexAttribArray(positionLoc);
+    glVertexAttribPointer(positionLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+
+    constexpr std::array<GLubyte, 6> kIndexData = {0, 1, 2, 1, 2, 3};
+    constexpr std::array<GLsizei, 2> kCounts    = {3, 6};
+    const std::array<const void *, 2> kOffsets  = {nullptr, nullptr};
+
+    GLBuffer indexBuffer;
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBuffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, kIndexData.size(), kIndexData.data(), GL_STATIC_DRAW);
+
+    // Populate the static translated index buffer with primitive restart enabled.
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    glDrawElements(GL_TRIANGLES, kCounts[0], GL_UNSIGNED_BYTE, kOffsets[0]);
+
+    // Disable primitive restart so the static copy key mismatches during multi-draw.
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMultiDrawElementsANGLE(GL_TRIANGLES, kCounts.data(), GL_UNSIGNED_BYTE, kOffsets.data(),
+                             static_cast<GLsizei>(kCounts.size()));
+
+    EXPECT_PIXEL_COLOR_EQ(1, 1, GLColor::green);
+    EXPECT_PIXEL_COLOR_EQ(getWindowWidth() - 2, getWindowHeight() - 2, GLColor::green);
     ASSERT_GL_NO_ERROR();
 }
 
@@ -1578,4 +1957,6 @@ GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(MultiDrawIndirectTest);
 ANGLE_INSTANTIATE_TEST(MultiDrawIndirectTest, ANGLE_ALL_MULTIDRAW_TEST_PLATFORMS_ES3_1);
 
 ANGLE_INSTANTIATE_TEST(MultiDrawEmulationTest, ANGLE_ALL_MULTIDRAW_TEST_PLATFORMS_ES2);
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(MultiDrawEmulationTestES3);
+ANGLE_INSTANTIATE_TEST(MultiDrawEmulationTestES3, ANGLE_ALL_MULTIDRAW_TEST_PLATFORMS_ES3);
 }  // namespace

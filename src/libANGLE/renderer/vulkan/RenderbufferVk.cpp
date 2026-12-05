@@ -27,6 +27,7 @@ RenderbufferVk::RenderbufferVk(const gl::RenderbufferState &state)
     : RenderbufferImpl(state),
       mOwnsImage(false),
       mImage(nullptr),
+      mMultisampledImage(VK_IMAGE_TYPE_2D),
       mImageObserverBinding(this, kRenderbufferImageSubjectIndex),
       mRenderer(nullptr)
 {}
@@ -74,7 +75,7 @@ angle::Result RenderbufferVk::setStorageImpl(const gl::Context *context,
 
     if (mImage == nullptr)
     {
-        mImage              = new vk::ImageHelper();
+        mImage              = new vk::ImageHelper(VK_IMAGE_TYPE_2D);
         mOwnsImage          = true;
         mImageObserverBinding.bind(mImage);
         mImageViews.init(mRenderer);
@@ -131,7 +132,7 @@ angle::Result RenderbufferVk::setStorageImpl(const gl::Context *context,
     VkExtent3D extents = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u};
     ANGLE_TRY(mImage->initExternal(
         contextVk, gl::TextureType::_2D, extents, format.getIntendedFormatID(), textureFormatID,
-        imageSamples, usage, createFlags, vk::ImageAccess::Undefined, nullptr, gl::LevelIndex(0), 1,
+        imageSamples, usage, createFlags, vk::ImageAccess::Undefined, nullptr, gl::OwnerLevel(0), 1,
         1, robustInit, false, tileMemoryPreference, vk::YcbcrConversionDesc{}, nullptr,
         vk::ImageFormatReinterpretability::ColorspaceOverrides));
 
@@ -147,16 +148,16 @@ angle::Result RenderbufferVk::setStorageImpl(const gl::Context *context,
         mMultisampledImageViews.init(mRenderer);
 
         ANGLE_TRY(mMultisampledImage.initImplicitMultisampledRenderToTexture(
-            contextVk, false, gl::TextureType::_2D, samples, *mImage, mImage->getExtents(),
-            robustInit));
+            contextVk, false, samples, *mImage, mImage->getExtents(), robustInit));
 
         mRenderTarget.init(&mMultisampledImage, &mMultisampledImageViews, mImage, &mImageViews,
-                           gl::LevelIndex(0), 0, 1, RenderTargetTransience::MultisampledTransient);
+                           gl::OwnerLevel(0), gl::OwnerLayer(0), 1,
+                           RenderTargetTransience::MultisampledTransient);
     }
     else
     {
-        mRenderTarget.init(mImage, &mImageViews, nullptr, nullptr, gl::LevelIndex(0), 0, 1,
-                           RenderTargetTransience::Default);
+        mRenderTarget.init(mImage, &mImageViews, nullptr, nullptr, gl::OwnerLevel(0),
+                           gl::OwnerLayer(0), 1, RenderTargetTransience::Default);
     }
 
     return angle::Result::Continue;
@@ -207,28 +208,24 @@ angle::Result RenderbufferVk::setStorageEGLImageTarget(const gl::Context *contex
             (imageColorspaceAttribute == EGL_GL_COLORSPACE_SRGB_KHR) ? egl::ImageColorspace::SRGB
                                                                      : egl::ImageColorspace::Linear;
         ASSERT(mImage != nullptr);
-        mImageViews.updateEglImageColorspace(*mImage, imageColorspace);
+        mImageViews.updateEglImageColorspace(mImage->getActualFormat(), imageColorspace);
     }
 
-    mRenderTarget.init(mImage, &mImageViews, nullptr, nullptr, imageVk->getImageLevel(),
-                       imageVk->getImageLayer(), 1, RenderTargetTransience::Default);
+    const gl::OwnerImageIndex &sourceIndex = image->getSourceImageIndex();
+    mRenderTarget.init(mImage, &mImageViews, nullptr, nullptr, sourceIndex.getLevelIndex(),
+                       sourceIndex.getLayerIndex(), 1, RenderTargetTransience::Default);
 
     return angle::Result::Continue;
 }
 
 angle::Result RenderbufferVk::copyRenderbufferSubData(const gl::Context *context,
                                                       const gl::Renderbuffer *srcBuffer,
-                                                      GLint srcLevel,
                                                       GLint srcX,
                                                       GLint srcY,
-                                                      GLint srcZ,
-                                                      GLint dstLevel,
                                                       GLint dstX,
                                                       GLint dstY,
-                                                      GLint dstZ,
                                                       GLsizei srcWidth,
-                                                      GLsizei srcHeight,
-                                                      GLsizei srcDepth)
+                                                      GLsizei srcHeight)
 {
     RenderbufferVk *sourceVk = vk::GetImpl(srcBuffer);
 
@@ -236,35 +233,45 @@ angle::Result RenderbufferVk::copyRenderbufferSubData(const gl::Context *context
     ANGLE_TRY(sourceVk->ensureImageInitialized(context));
     ANGLE_TRY(ensureImageInitialized(context));
 
+    const gl::OwnerLevel srcLevel = srcBuffer->getState().toOwnerLevel(gl::LevelIndex(0));
+    const gl::OwnerLayer srcZ     = srcBuffer->getState().toOwnerLayer(gl::LayerIndex(0));
+
+    const gl::OwnerLevel dstLevel = mState.toOwnerLevel(gl::LevelIndex(0));
+    const gl::OwnerLayer dstZ     = mState.toOwnerLayer(gl::LayerIndex(0));
+
     return vk::ImageHelper::CopyImageSubData(context, sourceVk->getImage(), srcLevel, srcX, srcY,
                                              srcZ, mImage, dstLevel, dstX, dstY, dstZ, srcWidth,
-                                             srcHeight, srcDepth);
+                                             srcHeight, 1);
 }
 
 angle::Result RenderbufferVk::copyTextureSubData(const gl::Context *context,
                                                  const gl::Texture *srcTexture,
-                                                 GLint srcLevel,
+                                                 gl::LevelIndex ownSrcLevel,
                                                  GLint srcX,
                                                  GLint srcY,
-                                                 GLint srcZ,
-                                                 GLint dstLevel,
+                                                 gl::LayerIndex ownSrcZ,
                                                  GLint dstX,
                                                  GLint dstY,
-                                                 GLint dstZ,
                                                  GLsizei srcWidth,
-                                                 GLsizei srcHeight,
-                                                 GLsizei srcDepth)
+                                                 GLsizei srcHeight)
 {
     ContextVk *contextVk = vk::GetImpl(context);
     TextureVk *sourceVk  = vk::GetImpl(srcTexture);
 
     // Make sure the source/destination targets are initialized and all staged updates are flushed.
-    ANGLE_TRY(sourceVk->ensureImageInitialized(contextVk, ImageMipLevels::EnabledLevels));
+    ANGLE_TRY(
+        sourceVk->ensureImageAndReadViewsInitialized(contextVk, ImageMipLevels::EnabledLevels));
     ANGLE_TRY(ensureImageInitialized(context));
+
+    const gl::OwnerLevel srcLevel = srcTexture->getState().toOwnerLevel(ownSrcLevel);
+    const gl::OwnerLayer srcZ     = srcTexture->getState().toOwnerLayer(ownSrcZ);
+
+    const gl::OwnerLevel dstLevel = mState.toOwnerLevel(gl::LevelIndex(0));
+    const gl::OwnerLayer dstZ     = mState.toOwnerLayer(gl::LayerIndex(0));
 
     return vk::ImageHelper::CopyImageSubData(context, &sourceVk->getImage(), srcLevel, srcX, srcY,
                                              srcZ, mImage, dstLevel, dstX, dstY, dstZ, srcWidth,
-                                             srcHeight, srcDepth);
+                                             srcHeight, 1);
 }
 
 angle::Result RenderbufferVk::getAttachmentRenderTarget(const gl::Context *context,
@@ -283,7 +290,7 @@ angle::Result RenderbufferVk::initializeContents(const gl::Context *context,
                                                  const gl::ImageIndex &imageIndex)
 {
     // Note: stageSubresourceRobustClear only uses the intended format to count channels.
-    mImage->stageRobustResourceClear(imageIndex, mImage->getAspectFlags());
+    mImage->stageRobustResourceClear(mState.toOwnerIndex(imageIndex), mImage->getAspectFlags());
     return mImage->flushAllStagedUpdates(vk::GetImpl(context));
 }
 
@@ -378,15 +385,14 @@ angle::Result RenderbufferVk::getRenderbufferImage(const gl::Context *context,
     gl::MaybeOverrideLuminance(format, type, getColorReadFormat(context),
                                getColorReadType(context));
 
-    return mImage->readPixelsForGetImage(contextVk, packState, packBuffer, gl::LevelIndex(0), 0, 0,
-                                         format, type, pixels);
+    return mImage->readPixelsForGetImage(contextVk, packState, packBuffer, gl::OwnerLevel(0),
+                                         gl::OwnerLayer(0), 0, format, type, pixels);
 }
 
 angle::Result RenderbufferVk::ensureImageInitialized(const gl::Context *context)
 {
-    ANGLE_TRY(setStorageImpl(context, mState.getSamples(), mState.getFormat().info->internalFormat,
-                             mState.getWidth(), mState.getHeight(), mState.getMultisamplingMode()));
-
+    // The image must have been already created
+    ASSERT(mImage != nullptr && mImage->valid());
     return mImage->flushAllStagedUpdates(vk::GetImpl(context));
 }
 
@@ -394,7 +400,6 @@ void RenderbufferVk::onSubjectStateChange(angle::SubjectIndex index, angle::Subj
 {
     ASSERT(index == kRenderbufferImageSubjectIndex &&
            (message == angle::SubjectMessage::SubjectChanged ||
-            message == angle::SubjectMessage::InitializationComplete ||
             message == angle::SubjectMessage::VkImageChanged));
 
     if (message == angle::SubjectMessage::VkImageChanged)

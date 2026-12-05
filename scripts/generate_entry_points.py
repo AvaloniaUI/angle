@@ -8,7 +8,7 @@
 #   Generates the OpenGL bindings and entry point layers for ANGLE.
 #   NOTE: don't run this script directly. Run scripts/run_code_generation.py.
 
-import sys, os, pprint, json
+import sys, os, pprint, json, re
 import fnmatch
 import registry_xml
 from registry_xml import apis, script_relative, strip_api_prefix, api_enums
@@ -32,6 +32,96 @@ NO_EVENT_MARKER_EXCEPTIONS_LIST = sorted([
     "glInsertEventMarkerEXT",
 ])
 
+# These commands do not need validation
+ALWAYS_VALID = [
+    # ES 1.0
+    "glClearColorx",
+    "glClearDepthx",
+    "glColor4f",
+    "glColor4ub",
+    "glColor4x",
+    "glDepthRangex",
+    "glLoadIdentity",
+    "glLoadMatrixf",
+    "glLoadMatrixx",
+    "glMultMatrixf",
+    "glMultMatrixx",
+    "glNormal3f",
+    "glNormal3x",
+    "glPolygonOffsetx",
+    "glRotatef",
+    "glRotatex",
+    "glSampleCoveragex",
+    "glScalef",
+    "glScalex",
+    "glTranslatef",
+    "glTranslatex",
+
+    # ES 2.0
+    "glBlendColor",
+    "glClearColor",
+    "glClearDepthf",
+    "glClearStencil",
+    "glColorMask",
+    "glCreateProgram",
+    "glDepthMask",
+    "glFinish",
+    "glFlush",
+    "glGetError",
+    "glIsBuffer",
+    "glIsFramebuffer",
+    "glIsProgram",
+    "glIsRenderbuffer",
+    "glIsShader",
+    "glIsTexture",
+    "glPolygonOffset",
+    "glReleaseShaderCompiler",
+    "glSampleCoverage",
+    "glStencilMask",
+
+    # ES 3.0
+    "glIsQuery",
+    "glIsSampler",
+    "glIsSync",
+    "glIsTransformFeedback",
+    "glIsVertexArray",
+
+    # ES 3.1
+    "glIsProgramPipeline",
+
+    # ES 3.2
+    "glBlendBarrier",
+    "glDebugMessageCallback",
+    "glGetGraphicsResetStatus",
+    "glMinSampleShading",
+    "glPrimitiveBoundingBox",
+
+    # Extensions
+    "glBlendBarrierKHR",  # GL_KHR_blend_equation_advanced
+    "glDebugMessageCallbackKHR",  # GL_KHR_debug
+    "glEndPixelLocalStorageImplicitANGLE",  # GL_ANGLE_shader_pixel_local_storage
+    "glFramebufferFetchBarrierEXT",  # GL_EXT_shader_framebuffer_fetch_non_coherent
+    "glGetGraphicsResetStatusEXT",  # GL_EXT_robustness
+    "glGetGraphicsResetStatusKHR",  # GL_KHR_robustness
+    "glInsertEventMarkerEXT",  # GL_EXT_debug_marker
+    "glIsFenceNV",  # GL_NV_fence
+    "glIsFramebufferOES",  # GL_OES_framebuffer_object
+    "glIsMemoryObjectEXT",  # GL_EXT_memory_object
+    "glIsProgramPipelineEXT",  # GL_EXT_separate_shader_objects
+    "glIsQueryEXT",  # GL_EXT_disjoint_timer_query / GL_EXT_occlusion_query_boolean
+    "glIsRenderbufferOES",  # GL_OES_framebuffer_object
+    "glIsSemaphoreEXT",  # GL_EXT_semaphore
+    "glIsVertexArrayOES",  # GL_OES_vertex_array_object
+    "glLoadPaletteFromModelViewMatrixOES",  # GL_OES_matrix_palette
+    "glMaxShaderCompilerThreadsKHR",  # GL_KHR_parallel_shader_compile
+    "glMinSampleShadingOES",  # GL_OES_sample_shading
+    "glPolygonOffsetClampEXT",  # GL_EXT_polygon_offset_clamp
+    "glPopGroupMarkerEXT",  # GL_EXT_debug_marker
+    "glPrimitiveBoundingBoxEXT",  # GL_EXT_primitive_bounding_box
+    "glPrimitiveBoundingBoxOES",  # GL_OES_primitive_bounding_box
+    "glQueryMatrixxOES",  # GL_OES_query_matrix
+]
+
 ALIASING_EXCEPTIONS = [
     # glRenderbufferStorageMultisampleEXT aliases
     # glRenderbufferStorageMultisample on desktop GL, and is marked as such in
@@ -41,11 +131,17 @@ ALIASING_EXCEPTIONS = [
     'renderbufferStorageMultisampleEXT',
     # Other entry points where the extension behavior is not identical to core
     # behavior.
-    'drawArraysInstancedBaseInstanceANGLE',
-    'drawElementsInstancedBaseVertexBaseInstanceANGLE',
     'logicOpANGLE',
     'shadingRateEXT',
     'shadingRateQCOM',
+    # Fence objects do not exist in any core spec version.
+    'deleteFencesNV',
+    'finishFenceNV',
+    'genFencesNV',
+    'getFenceivNV',
+    'isFenceNV',
+    'setFenceNV',
+    'testFenceNV',
 ]
 
 # These are the entry points which potentially are used first by an application
@@ -64,12 +160,14 @@ INIT_DICT = {
 PLS_DISABLE_LIST = {
     "glBeginTransformFeedback",
     "glBindFramebuffer",
+    "glBindImageTexture",
     "glBlitFramebuffer",
     "glCopyTexImage2D",
     "glDiscardFramebufferEXT",
     "glDrawBuffers",
     "glFramebufferMemorylessPixelLocalStorageANGLE",
     "glFramebufferRenderbuffer",
+    "glGenerateMipmap",
     "glInvalidateFramebuffer",
     "glInvalidateSubFramebuffer",
     "glStartTilingQCOM",
@@ -88,14 +186,13 @@ PLS_DISABLE_WILDCARDS = [
 CONTEXT_PRIVATE_LIST = [
     'glActiveTexture',
     'glBlendColor',
-    'glBlobCacheCallbacksANGLE',
+    'glBlobCacheCallbacks',
     'glClearColor',
     'glClearDepthf',
     'glClearStencil',
     'glClipControl',
     'glColorMask',
     'glColorMaski',
-    'glCoverageModulation',
     'glCullFace',
     'glDepthFunc',
     'glDepthMask',
@@ -318,7 +415,7 @@ void GL_APIENTRY GL_{name}({params})
 {{
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
     Context *context = {context_getter};
-    {event_comment}ANGLE_UNSAFE_TODO(EVENT(context, GL{name}, "context = %d{comma_if_needed}{format_params}", CID(context){comma_if_needed}{pass_params}));
+    {event_comment}EVENT(context, GL{name_enum}, "context = %d{comma_if_needed}{format_params}", CID(context){comma_if_needed}{pass_params});
 
     if ({valid_context_check})
     {{{packed_gl_enum_conversions}
@@ -328,7 +425,7 @@ void GL_APIENTRY GL_{name}({params})
         {{
             context->{name_lower_no_suffix}({internal_params});
         }}
-        ANGLE_CAPTURE_GL({name}, isCallValid, {gl_capture_params});
+        ANGLE_CAPTURE_GL({name_enum}, isCallValid, {gl_capture_params});
     }}
     else
     {{
@@ -343,7 +440,7 @@ void GL_APIENTRY GL_{name}({params})
 {{
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
     Context *context = {context_getter};
-    {event_comment}ANGLE_UNSAFE_TODO(EVENT(context, GL{name}, "context = %d{comma_if_needed}{format_params}", CID(context){comma_if_needed}{pass_params}));
+    {event_comment}EVENT(context, GL{name_enum}, "context = %d{comma_if_needed}{format_params}", CID(context){comma_if_needed}{pass_params});
 
     if ({valid_context_check})
     {{{packed_gl_enum_conversions}
@@ -352,7 +449,7 @@ void GL_APIENTRY GL_{name}({params})
         {{
             ContextPrivate{name_no_suffix}({context_private_internal_params});
         }}
-        ANGLE_CAPTURE_GL({name}, isCallValid, {gl_capture_params});
+        ANGLE_CAPTURE_GL({name_enum}, isCallValid, {gl_capture_params});
     }}
     else
     {{
@@ -367,7 +464,7 @@ TEMPLATE_GLES_ENTRY_POINT_WITH_RETURN = """\
 {{
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
     Context *context = {context_getter};
-    {event_comment}ANGLE_UNSAFE_TODO(EVENT(context, GL{name}, "context = %d{comma_if_needed}{format_params}", CID(context){comma_if_needed}{pass_params}));
+    {event_comment}EVENT(context, GL{name_enum}, "context = %d{comma_if_needed}{format_params}", CID(context){comma_if_needed}{pass_params});
 
     {return_type} returnValue;
     if ({valid_context_check})
@@ -381,14 +478,14 @@ TEMPLATE_GLES_ENTRY_POINT_WITH_RETURN = """\
         }}
         else
         {{
-            returnValue = GetDefaultReturnValue<angle::EntryPoint::GL{name}, {return_type}>();
+            returnValue = GetDefaultReturnValue<angle::EntryPoint::GL{name_enum}, {return_type}>();
         }}
-        ANGLE_CAPTURE_GL({name}, isCallValid, {gl_capture_params}, returnValue);
+        ANGLE_CAPTURE_GL({name_enum}, isCallValid, {gl_capture_params}, returnValue);
     }}
     else
     {{
         {constext_lost_error_generator}
-        returnValue = GetDefaultReturnValue<angle::EntryPoint::GL{name}, {return_type}>();
+        returnValue = GetDefaultReturnValue<angle::EntryPoint::GL{name_enum}, {return_type}>();
     }}
     {epilog}
     return returnValue;
@@ -400,7 +497,7 @@ TEMPLATE_GLES_CONTEXT_PRIVATE_ENTRY_POINT_WITH_RETURN = """\
 {{
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
     Context *context = {context_getter};
-    {event_comment}ANGLE_UNSAFE_TODO(EVENT(context, GL{name}, "context = %d{comma_if_needed}{format_params}", CID(context){comma_if_needed}{pass_params}));
+    {event_comment}EVENT(context, GL{name_enum}, "context = %d{comma_if_needed}{format_params}", CID(context){comma_if_needed}{pass_params});
 
     {return_type} returnValue;
     if ({valid_context_check})
@@ -412,14 +509,14 @@ TEMPLATE_GLES_CONTEXT_PRIVATE_ENTRY_POINT_WITH_RETURN = """\
         }}
         else
         {{
-            returnValue = GetDefaultReturnValue<angle::EntryPoint::GL{name}, {return_type}>();
+            returnValue = GetDefaultReturnValue<angle::EntryPoint::GL{name_enum}, {return_type}>();
         }}
-        ANGLE_CAPTURE_GL({name}, isCallValid, {gl_capture_params}, returnValue);
+        ANGLE_CAPTURE_GL({name_enum}, isCallValid, {gl_capture_params}, returnValue);
     }}
     else
     {{
         {constext_lost_error_generator}
-        returnValue = GetDefaultReturnValue<angle::EntryPoint::GL{name}, {return_type}>();
+        returnValue = GetDefaultReturnValue<angle::EntryPoint::GL{name_enum}, {return_type}>();
     }}
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
     return returnValue;
@@ -433,16 +530,15 @@ void EGLAPIENTRY EGL_{name}({params})
     Thread *thread = egl::GetCurrentThread();
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
     {{
-        ANGLE_SCOPED_GLOBAL_LOCK();
-        ANGLE_UNSAFE_TODO(EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params}));
+        {egl_lock}{packed_display_conversions}EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
 
         {packed_gl_enum_conversions}
 
         {{
-            ANGLE_EGL_SCOPED_CONTEXT_LOCK({name}, thread{comma_if_needed_context_lock}{internal_context_lock_params});
+            {context_lock_statement}
             if (IsEGLValidationEnabled())
             {{
-                ANGLE_EGL_VALIDATE_VOID(thread, {name}, {labeled_object}, {internal_params});
+                {validation_statement}
             }}
             else
             {{
@@ -465,14 +561,14 @@ void EGLAPIENTRY EGL_{name}({params})
     Thread *thread = egl::GetCurrentThread();
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
 
-    ANGLE_UNSAFE_TODO(EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params}));
+    {packed_display_conversions}EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
 
     {packed_gl_enum_conversions}
 
     {{
         if (IsEGLValidationEnabled())
         {{
-            ANGLE_EGL_VALIDATE_VOID(thread, {name}, {labeled_object}, {internal_params});
+            {validation_statement}
         }}
         else
         {{
@@ -495,16 +591,15 @@ TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN = """\
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
     {return_type} returnValue;
     {{
-        {egl_lock}
-        ANGLE_UNSAFE_TODO(EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params}));
+        {egl_lock}{packed_display_conversions}EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
 
         {packed_gl_enum_conversions}
 
         {{
-            ANGLE_EGL_SCOPED_CONTEXT_LOCK({name}, thread{comma_if_needed_context_lock}{internal_context_lock_params});
+            {context_lock_statement}
             if (IsEGLValidationEnabled())
             {{
-                ANGLE_EGL_VALIDATE(thread, {name}, {labeled_object}, {return_type}{comma_if_needed}{internal_params});
+                {validation_statement}
             }}
             else
             {{
@@ -521,6 +616,45 @@ TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN = """\
 }}
 """
 
+# Used by the entry points whose unlocked tail calls need the display (see
+# egl_tail_call_holds_display()).  The tail calls ({epilog}) run while the entry point still holds
+# its reference to the display, but after the inner scope that holds the object references and the
+# context lock is closed.  That way, the display cannot be terminated while a tail call runs.
+TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN_TAIL_CALL_HOLDS_DISPLAY = """\
+{return_type} EGLAPIENTRY EGL_{name}({params})
+{{
+    {preamble}
+    Thread *thread = egl::GetCurrentThread();
+    ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+    {return_type} returnValue;
+    {{
+        {packed_display_conversions}{{
+            EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
+
+            {packed_gl_enum_conversions}
+
+            {{
+                {context_lock_statement}
+                if (IsEGLValidationEnabled())
+                {{
+                    {validation_statement}
+                }}
+                else
+                {{
+                    {attrib_map_init}
+                }}
+
+                returnValue = {name}(thread{comma_if_needed}{internal_params});
+            }}
+
+            ANGLE_CAPTURE_EGL({name}, true, {egl_capture_params}, returnValue);
+        }}
+        {epilog}
+    }}
+    return returnValue;
+}}
+"""
+
 TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN_NO_LOCKS = """\
 {return_type} EGLAPIENTRY EGL_{name}({params})
 {{
@@ -529,13 +663,13 @@ TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN_NO_LOCKS = """\
     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
     {return_type} returnValue;
 
-    ANGLE_UNSAFE_TODO(EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params}));
+    {packed_display_conversions}EGL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
 
     {packed_gl_enum_conversions}
 
     if (IsEGLValidationEnabled())
     {{
-        ANGLE_EGL_VALIDATE(thread, {name}, {labeled_object}, {return_type}{comma_if_needed}{internal_params});
+        {validation_statement}
     }}
     else
     {{
@@ -554,7 +688,7 @@ TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN_NO_LOCKS = """\
 TEMPLATE_CL_ENTRY_POINT_NO_RETURN = """\
 void CL_API_CALL cl{name}({params})
 {{
-    ANGLE_UNSAFE_TODO(CL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params}));
+    CL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
 
     {packed_gl_enum_conversions}
 
@@ -569,7 +703,7 @@ void CL_API_CALL cl{name}({params})
 TEMPLATE_CL_ENTRY_POINT_WITH_RETURN_ERROR = """\
 cl_int CL_API_CALL cl{name}({params})
 {{{initialization}
-    ANGLE_UNSAFE_TODO(CL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params}));
+    CL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
 
     {packed_gl_enum_conversions}
 
@@ -585,7 +719,7 @@ cl_int CL_API_CALL cl{name}({params})
 TEMPLATE_CL_ENTRY_POINT_WITH_ERRCODE_RET = """\
 {return_type} CL_API_CALL cl{name}({params})
 {{{initialization}
-    ANGLE_UNSAFE_TODO(CL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params}));
+    CL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
 
     {packed_gl_enum_conversions}
 
@@ -607,7 +741,7 @@ TEMPLATE_CL_ENTRY_POINT_WITH_ERRCODE_RET = """\
 TEMPLATE_CL_ENTRY_POINT_WITH_RETURN_POINTER = """\
 {return_type} CL_API_CALL cl{name}({params})
 {{{initialization}
-    ANGLE_UNSAFE_TODO(CL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params}));
+    CL_EVENT({name}, "{format_params}"{comma_if_needed}{pass_params});
 
     {packed_gl_enum_conversions}
 
@@ -671,7 +805,9 @@ namespace egl
 class AttributeMap;
 class Device;
 class Display;
+class ThreadSafeDisplay;
 class Image;
+class LabeledObject;
 class Stream;
 class Surface;
 class Sync;
@@ -746,7 +882,7 @@ TEMPLATE_GL_VALIDATION_HEADER = """\
 #include "common/entry_points_enum_autogen.h"
 #include "common/PackedEnums.h"
 
-namespace gl
+{egl_forward_declarations}namespace gl
 {{
 class Context;
 class PrivateState;
@@ -757,6 +893,16 @@ class ErrorSet;
 }}  // namespace gl
 
 #endif  // LIBANGLE_VALIDATION_{annotation}_AUTOGEN_H_
+"""
+
+# Fills {egl_forward_declarations} in TEMPLATE_GL_VALIDATION_HEADER if the header's prototypes
+# take an egl::Image.
+GL_VALIDATION_HEADER_EGL_IMAGE_DECLARATION = """\
+namespace egl
+{
+class Image;
+}  // namespace egl
+
 """
 
 TEMPLATE_CL_VALIDATION_HEADER = """\
@@ -1187,6 +1333,7 @@ EGL_SOURCE_INCLUDES = """\
 #include "libGLESv2/entry_points_egl_autogen.h"
 #include "libGLESv2/entry_points_egl_ext_autogen.h"
 
+#include "libANGLE/EGLSync.h"
 #include "libANGLE/capture/capture_egl_autogen.h"
 #include "libANGLE/entry_points_utils.h"
 #include "libANGLE/validationEGL_autogen.h"
@@ -1207,6 +1354,7 @@ EGL_EXT_HEADER_INCLUDES = """\
 EGL_EXT_SOURCE_INCLUDES = """\
 #include "libGLESv2/entry_points_egl_ext_autogen.h"
 
+#include "libANGLE/EGLSync.h"
 #include "libANGLE/capture/capture_egl_autogen.h"
 #include "libANGLE/entry_points_utils.h"
 #include "libANGLE/validationEGL_autogen.h"
@@ -1319,7 +1467,7 @@ TEMPLATE_VALIDATION_PROTO = "%s Validate%s(%s);"
 
 TEMPLATE_CONTEXT_PRIVATE_CALL_PROTO = "%s ContextPrivate%s(%s);"
 
-TEMPLATE_CONTEXT_LOCK_PROTO = "ScopedContextMutexLock GetContextLock_%s(%s);"
+TEMPLATE_CONTEXT_LOCK_PROTO = "%s GetContextLock_%s(%s);"
 
 TEMPLATE_WINDOWS_DEF_FILE = """\
 ; GENERATED FILE - DO NOT EDIT.
@@ -1632,8 +1780,13 @@ EGL_PACKED_TYPES = {
     "EGLSyncKHR": "egl::SyncID",
 }
 
-EGL_CONTEXT_LOCK_PARAM_TYPES_FILTER = ["Thread *", "egl::Display *", "gl::ContextID"]
+EGL_CONTEXT_LOCK_PARAM_TYPES_FILTER = ["Thread *", "gl::ContextID"]
 EGL_CONTEXT_LOCK_PARAM_NAMES_FILTER = ["attribute", "flags"]
+
+# EGL entry points take the contexts that they reference (see ScopedContextRef) instead of their
+# handles.  The validation of these entry points tells EGL_NO_CONTEXT apart from an invalid context
+# handle, so it takes the handle as well.
+EGL_VALIDATION_WITH_CONTEXT_HANDLE = ["eglCreateContext", "eglMakeCurrent"]
 
 CAPTURE_BLOCKLIST = ['eglGetProcAddress']
 
@@ -1667,29 +1820,114 @@ def is_lockless_egl_entry_point(cmd_name):
     return False
 
 
-def is_egl_sync_entry_point(cmd_name):
+def is_egl_threadsafe_display_entry_point(cmd_name):
     if cmd_name in [
-            "eglClientWaitSync", "eglCreateSync", "eglDestroySync", "eglGetSyncAttrib",
-            "eglWaitSync", "eglCreateSyncKHR", "eglClientWaitSyncKHR",
-            "eglDupNativeFenceFDANDROID", "eglCopyMetalSharedEventANGLE", "eglDestroySyncKHR",
-            "eglGetSyncAttribKHR", "eglSignalSyncKHR", "eglWaitSyncKHR"
+            # EGLSync entry points
+            "eglClientWaitSync",
+            "eglCreateSync",
+            "eglDestroySync",
+            "eglGetSyncAttrib",
+            "eglWaitSync",
+            "eglCreateSyncKHR",
+            "eglClientWaitSyncKHR",
+            "eglDupNativeFenceFDANDROID",
+            "eglCopyMetalSharedEventANGLE",
+            "eglDestroySyncKHR",
+            "eglGetSyncAttribKHR",
+            "eglSignalSyncKHR",
+            "eglWaitSyncKHR",
+            # EGLSurface entry points
+            "eglBindTexImage",
+            "eglCopyBuffers",
+            "eglDestroySurface",
+            "eglQuerySurface",
+            "eglReleaseTexImage",
+            "eglSurfaceAttrib",
+            "eglSwapBuffers",
+            "eglSwapInterval",
+            "eglAcquireExternalContextANGLE",
+            "eglGetCompositorTimingANDROID",
+            "eglGetCompositorTimingSupportedANDROID",
+            "eglGetFrameTimestampsANDROID",
+            "eglGetFrameTimestampSupportedANDROID",
+            "eglGetMscRateANGLE",
+            "eglGetNextFrameIdANDROID",
+            "eglGetSyncValuesCHROMIUM",
+            "eglLockSurfaceKHR",
+            "eglPostSubBufferNV",
+            "eglPrepareSwapBuffersANGLE",
+            "eglPresentationTimeANDROID",
+            "eglQuerySurface64KHR",
+            "eglQuerySurfacePointerANGLE",
+            "eglSetDamageRegionKHR",
+            "eglSwapBuffersWithDamageKHR",
+            "eglUnlockSurfaceKHR",
+            # EGLConfig entry points
+            "eglChooseConfig",
+            "eglGetConfigAttrib",
+            "eglGetConfigs",
+            # EGLContext entry points
+            "eglMakeCurrent",
+            "eglQueryContext",
+            # EGLDisplay entry points
+            "eglQueryString",
+            # EGLImage entry points
+            "eglCreateImage",
+            "eglDestroyImage",
+            "eglCreateImageKHR",
+            "eglDestroyImageKHR",
+            # EGLStream entry points
+            "eglCreateStreamKHR",
+            "eglCreateStreamProducerD3DTextureANGLE",
+            "eglDestroyStreamKHR",
+            "eglQueryStreamKHR",
+            "eglQueryStreamu64KHR",
+            "eglStreamAttribKHR",
+            "eglStreamConsumerAcquireKHR",
+            "eglStreamConsumerGLTextureExternalAttribsNV",
+            "eglStreamConsumerGLTextureExternalKHR",
+            "eglStreamConsumerReleaseKHR",
+            "eglStreamPostD3DTextureANGLE",
+            # EGL_ANGLE_feature_control entry points
+            "eglQueryStringiANGLE",
+            "eglQueryDisplayAttribANGLE",
+            # EGL_ANGLE_program_cache_control entry points
+            "eglProgramCacheGetAttribANGLE",
+            "eglProgramCacheQueryANGLE",
+            "eglProgramCachePopulateANGLE",
+            "eglProgramCacheResizeANGLE",
+            # EGL_EXT_device_query entry points
+            "eglQueryDisplayAttribEXT",
+            # EGL_KHR_debug entry points
+            "eglLabelObjectKHR",
+            # EGL_EXT_surface_compression entry points
+            "eglQuerySupportedCompressionRatesEXT",
+            # EGL_EXT_image_dma_buf_import_modifiers entry points
+            "eglQueryDmaBufFormatsEXT",
+            "eglQueryDmaBufModifiersEXT",
     ]:
         return True
     return False
 
 
-# egl entry points whose code path writes to resources that can be accessed
-# by both EGL Sync APIs and EGL Non-Sync APIs
-def is_egl_entry_point_accessing_both_sync_and_non_sync_API_resources(cmd_name):
-    if cmd_name in ["eglTerminate", "eglLabelObjectKHR", "eglReleaseThread", "eglInitialize"]:
-        return True
-    return False
+def egl_tail_call_holds_display(cmd_name):
+    # The unlocked tail calls of these entry points wait on the sync through the renderer and
+    # release a ScopedSyncRef, which does not hold a reference to the display, so they must run
+    # before the entry point releases the display.  Other entry points run their tail calls after
+    # releasing the display, so that EGL calls made from a tail call (Android may call back into
+    # EGL, for example from ANativeWindow) don't take a second reference to the display on this
+    # thread, which ThreadSafeDisplay::addRef() forbids.
+    return cmd_name in [
+        "eglClientWaitSync",
+        "eglClientWaitSyncKHR",
+    ]
 
 
 def is_cmd_map_buffer_range(cmd_name):
     if cmd_name == "glMapBufferRange" or cmd_name == "glMapBufferRangeEXT":
         return True
     return False
+
 
 def validation_needs_private_state_cache(name):
     return name in VALIDATION_NEEDS_PRIVATE_STATE_CACHE_LIST
@@ -1707,8 +1945,11 @@ def get_validation_expression(api, cmd_name, entry_point_name, internal_params, 
     private_params += ["context->getMutableErrorSetForValidation()"]
     is_private = is_context_private_state_command(api, cmd_name)
     extra_params = private_params if is_private else ["context"]
-    expr = "Validate{name}({params})".format(
-        name=name, params=", ".join(extra_params + [entry_point_name] + internal_params))
+    if cmd_name in ALWAYS_VALID:
+        expr = "true"
+    else:
+        expr = "Validate{name}({params})".format(
+            name=name, params=", ".join(extra_params + [entry_point_name] + internal_params))
 
     def get_camel_case(name_with_underscores):
         words = name_with_underscores.split('_')
@@ -1827,15 +2068,20 @@ def get_stubs_header_template(api):
         return ""
 
 
-def format_entry_point_decl(api, cmd_name, proto, params):
+def format_entry_point_decl(api, cmd_name, proto, params, explicit_context):
     comma_if_needed = ", " if len(params) > 0 else ""
     stripped = strip_api_prefix(cmd_name)
+    decl_params = params[:]
+    if explicit_context:
+        stripped = generate_explicit_context_function_name(stripped)
+        add_explicit_context_parameters(decl_params)
+
     return TEMPLATE_ENTRY_POINT_DECL.format(
         angle_export=entry_point_export(api),
         export_def=get_api_entry_def(api),
         name="%s%s" % (entry_point_prefix(api), stripped),
         return_type=proto[:-len(cmd_name)].strip(),
-        params=", ".join(params),
+        params=", ".join(decl_params),
         comma_if_needed=comma_if_needed)
 
 
@@ -1972,11 +2218,17 @@ def is_context_lost_acceptable_cmd(cmd_name):
     return False
 
 
-def get_context_getter_function(cmd_name):
-    if is_context_lost_acceptable_cmd(cmd_name):
-        return "GetGlobalContext()"
-
-    return "GetValidGlobalContext()"
+def get_context_getter_function(cmd_name, explicit_context):
+    if explicit_context:
+        if is_context_lost_acceptable_cmd(cmd_name):
+            return "GetContext(dpy, ctx)"
+        else:
+            return "GetValidContext(dpy, ctx)"
+    else:
+        if is_context_lost_acceptable_cmd(cmd_name):
+            return "GetGlobalContext()"
+        else:
+            return "GetValidGlobalContext()"
 
 
 def get_valid_context_check(cmd_name):
@@ -2048,6 +2300,8 @@ def get_def_template(api, cmd_name, return_type, has_errcode_ret):
         if api == apis.EGL:
             if is_lockless_egl_entry_point(cmd_name):
                 return TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN_NO_LOCKS
+            elif egl_tail_call_holds_display(cmd_name):
+                return TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN_TAIL_CALL_HOLDS_DISPLAY
             else:
                 return TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN
         elif api == apis.CL:
@@ -2062,8 +2316,8 @@ def get_def_template(api, cmd_name, return_type, has_errcode_ret):
 
 
 def format_entry_point_def(api, command_node, cmd_name, proto, params, cmd_packed_enums,
-                           packed_param_types, ep_to_object, sources,
-                           sources_by_command_no_suffix):
+                           packed_param_types, ep_to_object, sources, sources_by_command_no_suffix,
+                           explicit_context):
     packed_enums = get_packed_enums(api, cmd_packed_enums, cmd_name, packed_param_types, params)
     internal_params = [just_the_name_packed(param, packed_enums) for param in params]
     if internal_params and internal_params[-1] == "errcode_ret":
@@ -2072,6 +2326,7 @@ def format_entry_point_def(api, command_node, cmd_name, proto, params, cmd_packe
     else:
         has_errcode_ret = False
 
+    name = strip_api_prefix(cmd_name)
     internal_context_lock_params = [
         just_the_name_packed(param, packed_enums)
         for param in params
@@ -2088,19 +2343,208 @@ def format_entry_point_def(api, command_node, cmd_name, proto, params, cmd_packe
     # initializeWithoutValidation.
     attrib_map_init = []
 
-    for param in params:
-        name = just_the_name(param)
+    dpy_param = None
+    dpy_raw_param_name = None
+    sync_param = None
+    sync_raw_param_name = None
+    image_param = None
+    image_raw_param_name = None
+    stream_param = None
+    stream_raw_param_name = None
+    surface_params = []
+    surface_raw_param_names = []
+    context_params = []
+    context_raw_param_names = []
+    if api == apis.EGL:
+        for param in params:
+            param_type = just_the_type_packed(param, packed_enums)
+            if param_type.split(' ')[0] == "egl::Display":
+                dpy_param = just_the_name_packed(param, packed_enums)
+                dpy_raw_param_name = just_the_name(param)
+            elif param_type == "egl::SyncID":
+                sync_param = just_the_name_packed(param, packed_enums)
+                sync_raw_param_name = just_the_name(param)
+            elif param_type == "ImageID":
+                image_param = just_the_name_packed(param, packed_enums)
+                image_raw_param_name = just_the_name(param)
+            elif param_type == "egl::Stream *":
+                stream_param = just_the_name_packed(param, packed_enums)
+                stream_raw_param_name = just_the_name(param)
+            elif param_type == "SurfaceID":
+                surface_params.append(just_the_name_packed(param, packed_enums))
+                surface_raw_param_names.append(just_the_name(param))
+            elif param_type == "gl::ContextID":
+                context_params.append(just_the_name_packed(param, packed_enums))
+                context_raw_param_names.append(just_the_name(param))
+    elif api == apis.GLES:
+        for param in params:
+            param_type = just_the_type_packed(param, packed_enums)
+            if param_type == "egl::ImageID":
+                assert image_param is None, f"Unexpected multiple egl::ImageID params in {cmd_name}"
+                image_param = just_the_name_packed(param, packed_enums)
+                image_raw_param_name = just_the_name(param)
 
-        if name in packed_enums:
-            internal_name = name + "Packed"
-            internal_type = packed_enums[name]
-            packed_gl_enum_conversions += [
-                "\n        " + internal_type + " " + internal_name + " = PackParam<" +
-                internal_type + ">(" + name + ");"
-            ]
+    # The display that ScopedContextRefs are created with.  It must not be const, as dropping the
+    # last reference to a destroyed context frees it.
+    egl_context_ref_display = None
+    if api == apis.EGL and dpy_param:
+        if is_egl_threadsafe_display_entry_point(cmd_name):
+            egl_context_ref_display = "validDisplay"
+        elif is_lockless_egl_entry_point(cmd_name):
+            egl_context_ref_display = f"{dpy_param}Ref.get()"
+        else:
+            egl_context_ref_display = f"{dpy_param}Lock.get()"
+
+    for param in params:
+        param_name = just_the_name(param)
+
+        if param_name in packed_enums:
+            if api == apis.EGL and param_name == dpy_raw_param_name:
+                continue
+            internal_name = param_name + "Packed"
+            internal_type = packed_enums[param_name]
+            if api == apis.EGL and param_name == sync_raw_param_name:
+                if cmd_name in ["eglDestroySync", "eglDestroySyncKHR"]:
+                    packed_gl_enum_conversions += [
+                        f"\n        egl::SyncID {internal_name} = PackParam<egl::SyncID>({param_name});\n"
+                        f"        egl::ScopedSyncDestroy {internal_name}Ref = RemoveSyncIfValid(validDisplay, {internal_name});\n"
+                        f"        egl::Sync *{internal_name}Object = {internal_name}Ref.get();"
+                    ]
+                else:
+                    packed_gl_enum_conversions += [
+                        f"\n        egl::SyncID {internal_name} = PackParam<egl::SyncID>({param_name});\n"
+                        f"        egl::ScopedSyncRef {internal_name}Ref = GetSyncIfValid(validDisplay, {internal_name});\n"
+                        f"        egl::Sync *{internal_name}Object = {internal_name}Ref.get();"
+                    ]
+            elif api == apis.EGL and param_name == image_raw_param_name:
+                if cmd_name in ["eglDestroyImage", "eglDestroyImageKHR"]:
+                    packed_gl_enum_conversions += [
+                        f"\n        ImageID {internal_name} = PackParam<ImageID>({param_name});\n"
+                        f"        egl::ScopedImageDestroy {internal_name}Ref = RemoveImageIfValid(validDisplay, {internal_name});\n"
+                        f"        egl::Image *{internal_name}Object = {internal_name}Ref.get();"
+                    ]
+                else:
+                    packed_gl_enum_conversions += [
+                        f"\n        ImageID {internal_name} = PackParam<ImageID>({param_name});\n"
+                        f"        egl::ScopedImageRef {internal_name}Ref = GetImageIfValid(validDisplay, {internal_name});\n"
+                        f"        egl::Image *{internal_name}Object = {internal_name}Ref.get();"
+                    ]
+            elif api == apis.EGL and param_name == stream_raw_param_name:
+                if cmd_name == "eglDestroyStreamKHR":
+                    packed_gl_enum_conversions += [
+                        f"\n        egl::Stream *{internal_name} = PackParam<egl::Stream *>({param_name});\n"
+                        f"        egl::ScopedStreamDestroy {internal_name}Ref = RemoveStreamIfValid(validDisplay, {internal_name});\n"
+                        f"        egl::Stream *{internal_name}Object = {internal_name}Ref.get();"
+                    ]
+                else:
+                    packed_gl_enum_conversions += [
+                        f"\n        egl::Stream *{internal_name} = PackParam<egl::Stream *>({param_name});\n"
+                        f"        egl::ScopedStreamRef {internal_name}Ref = GetStreamIfValid(validDisplay, {internal_name});\n"
+                        f"        egl::Stream *{internal_name}Object = {internal_name}Ref.get();"
+                    ]
+            elif api == apis.GLES and param_name == image_raw_param_name:
+                packed_gl_enum_conversions += [
+                    f"\n        egl::ImageID {internal_name} = PackParam<egl::ImageID>({param_name});\n"
+                    f"        egl::ScopedImageRef {internal_name}Ref = context->getDisplay()->getImageRef({internal_name});\n"
+                    f"        egl::Image *{internal_name}Object = {internal_name}Ref.get();"
+                ]
+            elif api == apis.EGL and param_name in surface_raw_param_names:
+                if cmd_name in ["eglDestroySurface", "eglAcquireExternalContextANGLE"]:
+                    packed_gl_enum_conversions += [
+                        f"\n        SurfaceID {internal_name} = PackParam<SurfaceID>({param_name});\n"
+                        f"        egl::ScopedSurfacesLockAndRef<3> {internal_name}Ref({{\n"
+                        f"            GetSurfaceRefIfValid(validDisplay, {internal_name}),\n"
+                        f"            egl::ScopedSurfaceRef(thread->getDisplay(), thread->getCurrentDrawSurface()),\n"
+                        f"            egl::ScopedSurfaceRef(thread->getDisplay(), thread->getCurrentReadSurface()),\n"
+                        f"        }});\n"
+                        f"        egl::Surface *{internal_name}Object = {internal_name}Ref.get(0);"
+                    ]
+                elif cmd_name in ["eglSwapBuffers", "eglSwapBuffersWithDamageKHR"]:
+                    packed_gl_enum_conversions += [
+                        f"\n        SurfaceID {internal_name} = PackParam<SurfaceID>({param_name});\n"
+                        f"        egl::ScopedSurfacesLockAndRef<2> {internal_name}Ref({{\n"
+                        f"            GetSurfaceRefIfValid(validDisplay, {internal_name}),\n"
+                        f"            egl::ScopedSurfaceRef(thread->getDisplay(), thread->getCurrentReadSurface()),\n"
+                        f"        }});\n"
+                        f"        egl::Surface *{internal_name}Object = {internal_name}Ref.get(0);"
+                    ]
+                elif len(surface_raw_param_names) == 1:
+                    packed_gl_enum_conversions += [
+                        f"\n        SurfaceID {internal_name} = PackParam<SurfaceID>({param_name});\n"
+                        f"        egl::ScopedSurfaceLockAndRef {internal_name}Ref = GetSurfaceIfValid(validDisplay, {internal_name});\n"
+                        f"        egl::Surface *{internal_name}Object = {internal_name}Ref.get();"
+                    ]
+                elif param_name == surface_raw_param_names[0]:
+                    packed_gl_enum_conversions += [
+                        f"\n        SurfaceID {internal_name} = PackParam<SurfaceID>({param_name});"
+                    ]
+                else:
+                    assert len(surface_raw_param_names) == 2
+                    first_surface = surface_params[0]
+                    packed_gl_enum_conversions += [
+                        f"        SurfaceID {internal_name} = PackParam<SurfaceID>({param_name});\n"
+                        f"        egl::ScopedSurfacesLockAndRef<4> surfacesPackedRef({{\n"
+                        f"            GetSurfaceRefIfValid(validDisplay, {first_surface}),\n"
+                        f"            GetSurfaceRefIfValid(validDisplay, {internal_name}),\n"
+                        f"            egl::ScopedSurfaceRef(thread->getDisplay(), thread->getCurrentDrawSurface()),\n"
+                        f"            egl::ScopedSurfaceRef(thread->getDisplay(), thread->getCurrentReadSurface()),\n"
+                        f"        }});\n"
+                        f"        egl::Surface *{first_surface}Object = surfacesPackedRef.get(0);\n"
+                        f"        egl::Surface *{internal_name}Object = surfacesPackedRef.get(1);"
+                    ]
+            elif api == apis.EGL and param_name in context_raw_param_names:
+                # A thread that has a destroyed context current frees it in eglMakeCurrent(), which
+                # does not lock the display.  Reference the context until the entry point returns,
+                # which keeps it alive, and in the display's context map.  The context lock,
+                # validation and the stub take the referenced context instead of its handle.
+                # eglDestroyContext() hands the reference over to its stub, which drops it in
+                # Display::destroyContext().
+                packed_gl_enum_conversions += [
+                    f"\n        gl::ContextID {internal_name} = PackParam<gl::ContextID>({param_name});\n"
+                    f"        egl::ScopedContextRef {internal_name}Ref = GetContextRefIfValid({egl_context_ref_display}, {internal_name});\n"
+                    f"        gl::Context *{internal_name}Object = {internal_name}Ref.get();"
+                ]
+            else:
+                packed_gl_enum_conversions += [
+                    "\n        " + internal_type + " " + internal_name + " = PackParam<" +
+                    internal_type + ">(" + param_name + ");"
+                ]
 
             if 'AttributeMap' in internal_type:
                 attrib_map_init.append(internal_name + ".initializeWithoutValidation();")
+
+    if api == apis.EGL:
+        if cmd_name == "eglSwapInterval":
+            packed_gl_enum_conversions += [
+                "\n        egl::ScopedSurfaceLockAndRef drawSurfaceRef("
+                "thread->getDisplay(), thread->getCurrentDrawSurface());\n"
+                "        egl::Surface *drawSurface = drawSurfaceRef.get();"
+            ]
+        elif cmd_name == "eglLabelObjectKHR":
+            # Looks up and references the labeled object until the entry point returns, so that
+            # validation and the stub take the same object (see egl::ScopedLabeledObjectRef).
+            packed_gl_enum_conversions += [
+                "\n        egl::ScopedLabeledObjectRef labeledObjectRef(\n"
+                f"            thread, {egl_context_ref_display}, objectTypePacked, object);\n"
+                "        egl::LabeledObject *labeledObject = labeledObjectRef.get();"
+            ]
+        elif cmd_name == "eglDestroyContext":
+            packed_gl_enum_conversions += [
+                "\n        egl::ScopedSurfacesLockAndRef<2> prevSurfaceLocks({\n"
+                "            egl::ScopedSurfaceRef(thread->getDisplay(), thread->getCurrentDrawSurface()),\n"
+                "            egl::ScopedSurfaceRef(thread->getDisplay(), thread->getCurrentReadSurface()),\n"
+                "        });"
+            ]
+
+    labeled_object = get_egl_entry_point_labeled_object(ep_to_object, cmd_name, params,
+                                                        packed_enums)
+
+    decl_params = params[:]
+
+    # When generating the explicit context entry point, update the function named and prepend the explicit context parameter
+    if explicit_context:
+        name = generate_explicit_context_function_name(name)
+        add_explicit_context_parameters(decl_params)
 
     pass_params = [param_print_argument(api, command_node, param) for param in params]
     format_params = [param_format_string(param) for param in params]
@@ -2113,48 +2557,217 @@ def format_entry_point_def(api, command_node, cmd_name, proto, params, cmd_packe
     name_lower_no_suffix = name_no_suffix[0:1].lower() + name_no_suffix[1:]
     entry_point_name = "angle::EntryPoint::GL" + strip_api_prefix(cmd_name)
 
+    # The context lock takes the referenced contexts instead of their handles.
+    internal_context_lock_params = [
+        f"{p}Object" if p in context_params else p for p in internal_context_lock_params
+    ]
+    extra_lock_params = (
+        ", " + ", ".join(internal_context_lock_params)) if internal_context_lock_params else ""
+    context_lock_statement = f"ANGLE_EGL_SCOPED_CONTEXT_LOCK({name}, thread{extra_lock_params});"
+    if cmd_name == "eglMakeCurrent":
+        # eglMakeCurrent() relies on its context lock for its own thread safety, so it is taken
+        # even if ANGLE_ENABLE_CONTEXT_MUTEX is not defined.  It locks the referenced context along
+        # with the context current on the thread.
+        context_lock_statement = f"ANGLE_EGL_SCOPED_CONTEXT_LOCK_ALWAYS({name}, thread{extra_lock_params});"
+    elif api == apis.EGL and stream_param and cmd_name != "eglDestroyStreamKHR":
+        # Lock the stream after the context lock so the lock order (ContextMutex -> Stream::mMutex)
+        # matches Texture::onDestroy() calling Stream::releaseTextures() while holding ContextMutex.
+        context_lock_statement += f"\n            egl::ScopedStreamLock {stream_param}Lock({stream_param}Object);"
+    val_prefix = ""
+
+    packed_display_conversions = ""
+    if api == apis.EGL and dpy_param:
+        if is_egl_threadsafe_display_entry_point(cmd_name):
+            packed_display_conversions = (
+                f"egl::Display *{dpy_param} = PackParam<egl::Display *>({dpy_raw_param_name});\n"
+                f"    egl::ScopedThreadSafeDisplayRef {dpy_param}Ref = GetThreadSafeDisplayIfValid({dpy_param});\n"
+                f"    egl::ThreadSafeDisplay *validDisplay = {dpy_param}Ref.get();\n\n    ")
+        elif is_lockless_egl_entry_point(cmd_name):
+            packed_display_conversions = (
+                f"egl::Display *{dpy_param} = PackParam<egl::Display *>({dpy_raw_param_name});\n"
+                f"    egl::ScopedDisplayRef {dpy_param}Ref = GetDisplayIfValid({dpy_param});\n"
+                f"    const egl::Display *validDisplay = {dpy_param}Ref.get();\n\n    ")
+        else:
+            packed_display_conversions = (
+                f"egl::Display *{dpy_param} = PackParam<egl::Display *>({dpy_raw_param_name});\n"
+                f"        egl::ScopedDisplayLockAndRef {dpy_param}Lock = GetDisplayAndLockIfValid({dpy_param});\n"
+                f"        const egl::Display *validDisplay = {dpy_param}Lock.get();\n\n        ")
+        if labeled_object == f"GetDisplayIfValid({dpy_param})":
+            labeled_object = "validDisplay"
+
+    if api == apis.EGL:
+        if sync_param and (labeled_object == f"GetSyncIfValid({dpy_param}, {sync_param})" or
+                           labeled_object == f"GetSyncIfValid(validDisplay, {sync_param})"):
+            labeled_object = f"{sync_param}Object"
+        if image_param and (labeled_object == f"GetImageIfValid({dpy_param}, {image_param})" or
+                            labeled_object == f"GetImageIfValid(validDisplay, {image_param})"):
+            labeled_object = f"{image_param}Object"
+        for surface_param in surface_params:
+            if (labeled_object == f"GetSurfaceIfValid({dpy_param}, {surface_param})" or
+                    labeled_object == f"GetSurfaceIfValid(validDisplay, {surface_param})"):
+                labeled_object = f"{surface_param}Object"
+
+    internal_val_params = internal_params
+    if api == apis.EGL:
+        if dpy_param:
+            if cmd_name == "eglQueryString":
+                new_val_params = []
+                for p in internal_params:
+                    if p == dpy_param:
+                        new_val_params.append(dpy_raw_param_name)
+                        new_val_params.append("validDisplay")
+                    else:
+                        new_val_params.append(p)
+                internal_val_params = new_val_params
+            else:
+                internal_val_params = [
+                    "validDisplay" if p == dpy_param else p for p in internal_params
+                ]
+        if sync_param:
+            internal_val_params = [
+                f"{sync_param}Object" if p == sync_param else p for p in internal_val_params
+            ]
+        if image_param:
+            internal_val_params = [
+                f"{image_param}Object" if p == image_param else p for p in internal_val_params
+            ]
+        if stream_param:
+            internal_val_params = [
+                f"{stream_param}Object" if p == stream_param else p for p in internal_val_params
+            ]
+        if surface_params:
+            if name == "MakeCurrent":
+                new_val_params = []
+                for p in internal_val_params:
+                    new_val_params.append(p)
+                    if p in surface_params:
+                        new_val_params.append(f"{p}Object")
+                internal_val_params = new_val_params
+            else:
+                internal_val_params = [
+                    f"{p}Object" if p in surface_params else p for p in internal_val_params
+                ]
+        if context_params:
+            new_val_params = []
+            for p in internal_val_params:
+                if p in context_params:
+                    if cmd_name in EGL_VALIDATION_WITH_CONTEXT_HANDLE:
+                        new_val_params.append(p)
+                    new_val_params.append(f"{p}Object")
+                else:
+                    new_val_params.append(p)
+            internal_val_params = new_val_params
+        if cmd_name == "eglSwapInterval":
+            internal_val_params = [internal_val_params[0], "drawSurface"] + internal_val_params[1:]
+        if cmd_name == "eglLabelObjectKHR":
+            internal_val_params = [
+                "labeledObject" if p == "object" else p for p in internal_val_params
+            ]
+    elif api == apis.GLES and image_param:
+        internal_val_params = [
+            f"{image_param}Object" if p == image_param else p for p in internal_val_params
+        ]
+
+    internal_stub_params = internal_params
+    if api == apis.EGL:
+        if dpy_param and is_egl_threadsafe_display_entry_point(cmd_name):
+            internal_stub_params = [
+                "validDisplay" if p == dpy_param else p for p in internal_stub_params
+            ]
+        if sync_param:
+            if cmd_name in ["eglDestroySync", "eglDestroySyncKHR"]:
+                internal_stub_params = [
+                    f"{sync_param}Ref.release()" if p == sync_param else p
+                    for p in internal_stub_params
+                ]
+            else:
+                internal_stub_params = [
+                    f"{sync_param}Object" if p == sync_param else p for p in internal_stub_params
+                ]
+        if image_param:
+            internal_stub_params = [
+                f"{image_param}Object" if p == image_param else p for p in internal_stub_params
+            ]
+        if stream_param:
+            internal_stub_params = [
+                f"{stream_param}Object" if p == stream_param else p for p in internal_stub_params
+            ]
+        if surface_params:
+            internal_stub_params = [
+                f"{p}Object" if p in surface_params else p for p in internal_stub_params
+            ]
+        if context_params:
+            # eglDestroyContext() hands its reference to the context over to the stub.
+            context_stub_suffix = "Ref.release()" if cmd_name == "eglDestroyContext" else "Object"
+            internal_stub_params = [
+                f"{p}{context_stub_suffix}" if p in context_params else p
+                for p in internal_stub_params
+            ]
+        if cmd_name == "eglSwapInterval":
+            internal_stub_params = [internal_stub_params[0], "drawSurface"
+                                   ] + internal_stub_params[1:]
+        if cmd_name == "eglLabelObjectKHR":
+            internal_stub_params = [
+                "labeledObject" if p == "object" else p for p in internal_stub_params
+            ]
+    elif api == apis.GLES and image_param:
+        internal_stub_params = [
+            f"{image_param}Object" if p == image_param else p for p in internal_stub_params
+        ]
+
+    internal_val_str = ", ".join(internal_val_params)
+    if return_type == "void":
+        validation_statement = f"{val_prefix}ANGLE_EGL_VALIDATE_VOID(thread, {name}, {labeled_object}, {internal_val_str});"
+    else:
+        comma_if_needed = ", " if len(internal_params) > 0 else ""
+        validation_statement = f"{val_prefix}ANGLE_EGL_VALIDATE(thread, {name}, {labeled_object}, {return_type}{comma_if_needed}{internal_val_str});"
+
     format_params = {
         "name":
-            strip_api_prefix(cmd_name),
+            name,
         "name_no_suffix":
             name_no_suffix,
         "name_lower_no_suffix":
             name_lower_no_suffix,
+        "name_enum":
+            strip_api_prefix(cmd_name),
         "return_type":
             return_type,
         "params":
-            ", ".join(params),
+            ", ".join(decl_params),
         "internal_params":
-            ", ".join(internal_params),
+            ", ".join(internal_stub_params),
         "attrib_map_init":
             "\n".join(attrib_map_init),
         "context_private_internal_params":
             ", ".join(
                 ["context->getMutablePrivateState()", "context->getMutablePrivateStateCache()"] +
                 internal_params),
-        "internal_context_lock_params":
-            ", ".join(internal_context_lock_params),
+        "context_lock_statement":
+            context_lock_statement,
+        "validation_statement":
+            validation_statement,
         "initialization":
             initialization,
+        "packed_display_conversions":
+            packed_display_conversions,
         "packed_gl_enum_conversions":
             "".join(packed_gl_enum_conversions),
         "pass_params":
             ", ".join(pass_params),
         "comma_if_needed":
             ", " if len(params) > 0 else "",
-        "comma_if_needed_context_lock":
-            ", " if len(internal_context_lock_params) > 0 else "",
         "gl_capture_params":
             ", ".join(["context"] + internal_params),
         "egl_capture_params":
             ", ".join(["thread"] + internal_params),
         "validation_expression":
-            get_validation_expression(api, cmd_name, entry_point_name, internal_params, sources,
-                                      sources_by_command_no_suffix),
+            get_validation_expression(api, cmd_name, entry_point_name, internal_val_params,
+                                      sources, sources_by_command_no_suffix),
         "format_params":
             ", ".join(format_params),
         "context_getter":
-            get_context_getter_function(cmd_name),
+            get_context_getter_function(cmd_name, explicit_context),
         "valid_context_check":
             get_valid_context_check(cmd_name),
         "constext_lost_error_generator":
@@ -2163,8 +2776,6 @@ def format_entry_point_def(api, command_node, cmd_name, proto, params, cmd_packe
             event_comment,
         "mapbufferrange_return_modification":
             mapbufferrange_return_modification,
-        "labeled_object":
-            get_egl_entry_point_labeled_object(ep_to_object, cmd_name, params, packed_enums),
         "context_lock":
             get_context_lock(api, cmd_name),
         "implicit_pls_disable":
@@ -2173,11 +2784,20 @@ def format_entry_point_def(api, command_node, cmd_name, proto, params, cmd_packe
             get_preamble(api, cmd_name, params),
         "epilog":
             get_epilog(api, cmd_name),
-        "egl_lock":
-            get_egl_lock(cmd_name),
     }
 
+    if not is_lockless_egl_entry_point(cmd_name):
+        format_params["egl_lock"] = get_egl_lock(cmd_name, dpy_param)
+
     template = get_def_template(api, cmd_name, return_type, has_errcode_ret)
+    if is_lockless_egl_entry_point(cmd_name):
+        assert "{egl_lock}" not in template, (
+            f"Lockless entry point {cmd_name} must not use a template containing {{egl_lock}}")
+    if template == TEMPLATE_EGL_ENTRY_POINT_WITH_RETURN_TAIL_CALL_HOLDS_DISPLAY:
+        # The template has no {egl_lock}; the display reference is taken by
+        # packed_display_conversions, which requires a thread-safe display entry point.
+        assert dpy_param and is_egl_threadsafe_display_entry_point(cmd_name), (
+            f"{cmd_name} must be a thread-safe display entry point that takes an EGLDisplay")
     return template.format(**format_params)
 
 
@@ -2236,12 +2856,19 @@ def format_capture_method(api, command, cmd_name, proto, params, all_param_types
                                        params)
 
     params_with_type = get_internal_params(
-        api, cmd_name,
+        api,
+        cmd_name,
         ([context_param_typed, "bool isCallValid"] if api != apis.CL else ["bool isCallValid"]) +
-        params, cmd_packed_gl_enums, packed_param_types)
+        params,
+        cmd_packed_gl_enums,
+        packed_param_types,
+        is_capture=True)
     params_with_type_param_header = get_internal_params(
-        api, cmd_name, ([context_param_typed] if api != apis.CL else []) + params,
-        cmd_packed_gl_enums, packed_param_types)
+        api,
+        cmd_name, ([context_param_typed] if api != apis.CL else []) + params,
+        cmd_packed_gl_enums,
+        packed_param_types,
+        is_capture=True)
     params_just_name = ", ".join(
         ([context_param_name] if api != apis.CL else []) +
         [just_the_name_packed(param, packed_gl_enums) for param in params])
@@ -2320,8 +2947,14 @@ def format_capture_method(api, command, cmd_name, proto, params, all_param_types
         return TEMPLATE_CAPTURE_METHOD_WITH_RETURN_VALUE.format(**format_args)
 
 
-def const_pointer_type(param, packed_gl_enums):
+def const_pointer_type(param, packed_gl_enums, use_threadsafe_display=False):
     type = just_the_type_packed(param, packed_gl_enums)
+    if use_threadsafe_display and type == "egl::Display *":
+        return "const egl::ThreadSafeDisplay *"
+    if type == "egl::SyncID":
+        return "const egl::Sync *"
+    if type == "SurfaceID":
+        return "const egl::Surface *"
     if just_the_name(param) == "errcode_ret" or type == "ErrorSet *" or "(" in type:
         return type
     elif "**" in type and "const" not in type:
@@ -2332,25 +2965,62 @@ def const_pointer_type(param, packed_gl_enums):
         return type
 
 
-def get_internal_params(api, cmd_name, params, cmd_packed_gl_enums, packed_param_types):
+def get_internal_params(api,
+                        cmd_name,
+                        params,
+                        cmd_packed_gl_enums,
+                        packed_param_types,
+                        is_capture=False):
     packed_gl_enums = get_packed_enums(api, cmd_packed_gl_enums, cmd_name, packed_param_types,
                                        params)
+    use_threadsafe_display = api == apis.EGL and is_egl_threadsafe_display_entry_point(
+        cmd_name) and not is_capture
+
+    def param_type(param):
+        t = just_the_type_packed(param, packed_gl_enums)
+        if use_threadsafe_display and t == "egl::Display *":
+            return "egl::ThreadSafeDisplay *"
+        if api == apis.GLES and not is_capture and t == "egl::ImageID":
+            return "egl::Image *"
+        return t
+
     return ", ".join([
-        make_param(
-            just_the_type_packed(param, packed_gl_enums),
-            just_the_name_packed(param, packed_gl_enums)) for param in params
+        make_param(param_type(param), just_the_name_packed(param, packed_gl_enums))
+        for param in params
     ])
 
 
 def get_validation_params(api, cmd_name, params, cmd_packed_gl_enums, packed_param_types):
     packed_gl_enums = get_packed_enums(api, cmd_packed_gl_enums, cmd_name, packed_param_types,
                                        params)
+    use_threadsafe_display = api == apis.EGL and is_egl_threadsafe_display_entry_point(cmd_name)
     last = -1 if params and just_the_name(params[-1]) == "errcode_ret" else None
-    return ", ".join([
-        make_param(
-            const_pointer_type(param, packed_gl_enums),
-            just_the_name_packed(param, packed_gl_enums)) for param in params[:last]
-    ])
+    result = []
+    for param in params[:last]:
+        param_name = just_the_name_packed(param, packed_gl_enums)
+        param_type = const_pointer_type(param, packed_gl_enums, use_threadsafe_display)
+        if cmd_name == "eglQueryString" and just_the_type(param) == "EGLDisplay":
+            result.append(make_param("EGLDisplay", just_the_name(param)))
+            result.append(make_param(param_type, param_name))
+        elif cmd_name == "eglMakeCurrent" and just_the_type_packed(param,
+                                                                   packed_gl_enums) == "SurfaceID":
+            result.append(make_param("SurfaceID", param_name))
+            result.append(make_param(param_type, f"{param_name}Object"))
+        elif (api == apis.EGL and just_the_type_packed(param, packed_gl_enums)
+              == "ImageID") or (api == apis.GLES and
+                                just_the_type_packed(param, packed_gl_enums) == "egl::ImageID"):
+            result.append(make_param("const egl::Image *", param_name))
+        elif api == apis.EGL and just_the_type_packed(param, packed_gl_enums) == "gl::ContextID":
+            if cmd_name in EGL_VALIDATION_WITH_CONTEXT_HANDLE:
+                result.append(make_param(param_type, param_name))
+            result.append(make_param("const gl::Context *", f"{param_name}Object"))
+        elif cmd_name == "eglLabelObjectKHR" and param_name == "object":
+            result.append(make_param("const egl::LabeledObject *", "labeledObject"))
+        else:
+            result.append(make_param(param_type, param_name))
+            if cmd_name == "eglSwapInterval" and param_name == "dpyPacked":
+                result.append(make_param("const egl::Surface *", "drawSurface"))
+    return ", ".join(result)
 
 
 def get_context_private_call_params(api, cmd_name, params, cmd_packed_gl_enums,
@@ -2367,14 +3037,18 @@ def get_context_private_call_params(api, cmd_name, params, cmd_packed_gl_enums,
 def get_context_lock_params(api, cmd_name, params, cmd_packed_gl_enums, packed_param_types):
     packed_gl_enums = get_packed_enums(api, cmd_packed_gl_enums, cmd_name, packed_param_types,
                                        params)
-    return ", ".join([
-        make_param(
-            just_the_type_packed(param, packed_gl_enums),
-            just_the_name_packed(param, packed_gl_enums))
-        for param in params
-        if just_the_type_packed(param, packed_gl_enums) in EGL_CONTEXT_LOCK_PARAM_TYPES_FILTER or
-        just_the_name_packed(param, packed_gl_enums) in EGL_CONTEXT_LOCK_PARAM_NAMES_FILTER
-    ])
+    result = []
+    for param in params:
+        param_type = just_the_type_packed(param, packed_gl_enums)
+        param_name = just_the_name_packed(param, packed_gl_enums)
+        if (param_type in EGL_CONTEXT_LOCK_PARAM_TYPES_FILTER or
+                param_name in EGL_CONTEXT_LOCK_PARAM_NAMES_FILTER):
+            if api == apis.EGL and param_type == "gl::ContextID":
+                # The entry points pass the contexts, which they reference, instead of their IDs.
+                param_type = "const gl::Context *"
+                param_name += "Object"
+            result.append(make_param(param_type, param_name))
+    return ", ".join(result)
 
 
 def format_context_decl(api, cmd_name, proto, params, template, cmd_packed_gl_enums,
@@ -2395,14 +3069,28 @@ def format_context_decl(api, cmd_name, proto, params, template, cmd_packed_gl_en
         maybe_const=maybe_const)
 
 
-def format_entry_point_export(cmd_name, proto, params, template):
+def generate_explicit_context_function_name(name):
+    return name + "ContextANGLE"
+
+
+def add_explicit_context_parameters(decl_params):
+    decl_params.insert(0, "GLeglDisplayANGLE dpy")
+    decl_params.insert(1, "GLeglContextANGLE ctx")
+
+
+def format_entry_point_export(cmd_name, proto, params, template, explicit_context):
     internal_params = [just_the_name(param) for param in params]
     return_type = proto[:-len(cmd_name)].strip()
+    stripped = strip_api_prefix(cmd_name)
+    decl_params = params[:]
+    if explicit_context:
+        stripped = generate_explicit_context_function_name(stripped)
+        add_explicit_context_parameters(decl_params)
 
     return template.format(
-        name=strip_api_prefix(cmd_name),
+        name=stripped,
         return_type=return_type,
-        params=", ".join(params),
+        params=", ".join(decl_params),
         internal_params=", ".join(internal_params))
 
 
@@ -2448,16 +3136,23 @@ def format_context_lock_proto(api, cmd_name, params, cmd_packed_gl_enums, packed
     with_extra_params = ["Thread *thread"] + params
     internal_params = get_context_lock_params(api, cmd_name, with_extra_params,
                                               cmd_packed_gl_enums, packed_param_types)
-    return TEMPLATE_CONTEXT_LOCK_PROTO % (strip_api_prefix(cmd_name), internal_params)
+    # eglMakeCurrent() locks the ContextMutexes of both the previous and the new context.
+    return_type = ("ScopedContextMutexesLock" if api == apis.EGL and cmd_name == "eglMakeCurrent"
+                   else "ScopedContextMutexLock")
+    return TEMPLATE_CONTEXT_LOCK_PROTO % (return_type, strip_api_prefix(cmd_name), internal_params)
 
 
 def format_capture_proto(api, cmd_name, proto, params, cmd_packed_gl_enums, packed_param_types):
     context_param_typed = 'egl::Thread *thread' if api == apis.EGL else (
         '' if api == apis.CL else 'const State &glState')
     internal_params = get_internal_params(
-        api, cmd_name,
+        api,
+        cmd_name,
         ([context_param_typed, "bool isCallValid"] if api != apis.CL else ["bool isCallValid"]) +
-        params, cmd_packed_gl_enums, packed_param_types)
+        params,
+        cmd_packed_gl_enums,
+        packed_param_types,
+        is_capture=True)
     return_type = proto[:-len(cmd_name)].strip()
     if return_type != "void":
         internal_params += ", %s returnValue" % return_type
@@ -2491,21 +3186,26 @@ class ANGLEEntryPoints(registry_xml.EntryPoints):
         self.capture_protos = []
         self.capture_methods = []
         self.capture_pointer_funcs = []
+        self.explicit_context_decls = []
+        self.explicit_context_defs = []
 
         for (cmd_name, command_node, param_text, proto_text) in self.get_infos():
-            self.decls.append(format_entry_point_decl(self.api, cmd_name, proto_text, param_text))
+            self.decls.append(
+                format_entry_point_decl(self.api, cmd_name, proto_text, param_text, False))
             self.defs.append(
                 format_entry_point_def(self.api, command_node, cmd_name, proto_text, param_text,
                                        cmd_packed_enums, packed_param_types, ep_to_object,
                                        xml.sources_by_command[cmd_name],
-                                       xml.sources_by_command_no_suffix))
+                                       xml.sources_by_command_no_suffix, False))
 
             self.export_defs.append(
-                format_entry_point_export(cmd_name, proto_text, param_text, export_template))
+                format_entry_point_export(cmd_name, proto_text, param_text, export_template,
+                                          False))
 
-            self.validation_protos.append(
-                format_validation_proto(self.api, cmd_name, param_text, cmd_packed_enums,
-                                        packed_param_types))
+            if (cmd_name not in ALWAYS_VALID):
+                self.validation_protos.append(
+                    format_validation_proto(self.api, cmd_name, param_text, cmd_packed_enums,
+                                            packed_param_types))
 
             if is_context_private_state_command(self.api, cmd_name):
                 proto, function = format_context_private_call_proto(self.api, cmd_name, proto_text,
@@ -2526,6 +3226,15 @@ class ANGLEEntryPoints(registry_xml.EntryPoints):
                 format_capture_method(self.api, command_node, cmd_name, proto_text, param_text,
                                       all_param_types, self.capture_pointer_funcs,
                                       cmd_packed_enums, packed_param_types))
+
+            if api == apis.GLES:
+                self.explicit_context_decls.append(
+                    format_entry_point_decl(self.api, cmd_name, proto_text, param_text, True))
+                self.explicit_context_defs.append(
+                    format_entry_point_def(self.api, command_node, cmd_name, proto_text,
+                                           param_text, cmd_packed_enums, packed_param_types,
+                                           ep_to_object, xml.sources_by_command[cmd_name],
+                                           xml.sources_by_command_no_suffix, True))
 
         # Ensure we store GLint64 in the param types for use with the replay interpreter.
         all_param_types.add('GLint64')
@@ -2770,13 +3479,14 @@ def write_context_api_decls(decls, api):
             out.close()
 
 
-def write_validation_header(annotation, comment, protos, source, template):
+def write_validation_header(annotation, comment, protos, source, template, **template_args):
     content = template.format(
         script_name=os.path.basename(sys.argv[0]),
         data_source_name=source,
         annotation=annotation,
         comment=comment,
-        prototypes="\n".join(protos))
+        prototypes="\n".join(protos),
+        **template_args)
 
     path = path_to("libANGLE", "validation%s_autogen.h" % annotation)
 
@@ -2815,8 +3525,16 @@ def write_context_lock_header(annotation, comment, protos, source, template):
 
 
 def write_gl_validation_header(annotation, comment, protos, source):
-    return write_validation_header(annotation, comment, protos, source,
-                                   TEMPLATE_GL_VALIDATION_HEADER)
+    egl_forward_declarations = ""
+    if any(re.search(r"\begl::Image\b", proto) for proto in protos):
+        egl_forward_declarations = GL_VALIDATION_HEADER_EGL_IMAGE_DECLARATION
+    return write_validation_header(
+        annotation,
+        comment,
+        protos,
+        source,
+        TEMPLATE_GL_VALIDATION_HEADER,
+        egl_forward_declarations=egl_forward_declarations)
 
 
 def write_capture_header(api, annotation, comment, protos, capture_pointer_funcs):
@@ -3167,7 +3885,7 @@ def format_replay_params(api, command_name, param_text_list, packed_enums, resou
         capture_type = get_capture_param_type_name(param_type)
         union_name = get_param_type_union_name(capture_type)
         param_access = 'captures[%d].value.%s' % (i, union_name)
-        cmd_no_suffix = strip_suffix(api, command_name)
+        cmd_no_suffix = strip_suffix_always(api, command_name)
         if cmd_no_suffix in packed_enums and param_name in packed_enums[cmd_no_suffix]:
             packed_type = remove_id_suffix(packed_enums[cmd_no_suffix][param_name])
             if packed_type == 'Sync':
@@ -3319,15 +4037,11 @@ def get_egl_entry_point_labeled_object(ep_to_object, cmd_stripped, params, packe
     if category == "Thread":
         return "GetThreadIfValid(thread)"
     found_param = find_param(params, category, packed_enums)
-    if category == "Context" and not found_param:
-        return "GetContextIfValid(thread->getDisplay(), thread->getContext())"
     assert found_param, "Did not find %s for %s: %s" % (category, cmd_stripped, str(params))
     if category == "Device":
         return "GetDeviceIfValid(%s)" % found_param
     if category == "LabeledObject":
-        object_type_param = find_param(params, "ObjectType", packed_enums)
-        return "GetLabeledObjectIfValid(thread, %s, %s, %s)" % (display_param, object_type_param,
-                                                                found_param)
+        return "labeledObject"
 
     # We then handle the general case which handles the rest of the type categories.
     return "Get%sIfValid(%s, %s)" % (category, display_param, found_param)
@@ -3359,7 +4073,7 @@ def get_context_lock(api, cmd_name):
     # be protected with global lock
     # Also handles ContextMutex merging when "angle_enable_context_mutex" is true.
     if api == apis.GLES and cmd_name.startswith("glEGLImage"):
-        return "SCOPED_EGL_IMAGE_SHARE_CONTEXT_LOCK(context, imagePacked);"
+        return "SCOPED_EGL_IMAGE_SHARE_CONTEXT_LOCK(context, imagePackedObject);"
 
     # Certain commands do not need to hold the share group lock.  Both
     # validation and their implementation in the context are limited to
@@ -3370,13 +4084,12 @@ def get_context_lock(api, cmd_name):
     return "SCOPED_SHARE_CONTEXT_LOCK(context);"
 
 
-def get_egl_lock(cmd_name):
-    if is_egl_sync_entry_point(cmd_name):
-        return "ANGLE_SCOPED_GLOBAL_EGL_SYNC_LOCK();"
-    if is_egl_entry_point_accessing_both_sync_and_non_sync_API_resources(cmd_name):
-        return "ANGLE_SCOPED_GLOBAL_EGL_AND_EGL_SYNC_LOCK();"
-    else:
-        return "ANGLE_SCOPED_GLOBAL_LOCK();"
+def get_egl_lock(cmd_name, dpy_param):
+    assert not is_lockless_egl_entry_point(cmd_name), (
+        f"get_egl_lock() must not be called for lockless entry point {cmd_name}")
+    if dpy_param:
+        return ""
+    return "ANGLE_SCOPED_GLOBAL_LOCK();"
 
 
 def get_prepare_swap_buffers_call(api, cmd_name, params):
@@ -3428,8 +4141,6 @@ def get_preamble(api, cmd_name, params):
 def get_unlocked_tail_call(api, cmd_name):
     # Only the following can generate tail calls:
     #
-    # - eglDestroySurface, eglMakeCurrent and eglReleaseThread -> May destroy
-    #   VkSurfaceKHR in tail call
     # - eglCreateWindowSurface and eglCreatePlatformWindowSurface[EXT] -> May
     #   destroy VkSurfaceKHR in tail call if surface initialization fails
     #
@@ -3449,18 +4160,20 @@ def get_unlocked_tail_call(api, cmd_name):
     # - glCompileShader, glShaderBinary, glLinkProgram -> May perform the compilation /
     #   link in tail call
     #
-    # - eglCreateSync, eglCreateImage, eglDestroySync, eglDestroyImage,
-    #   eglGetCompositorTimingANDROID, eglGetFrameTimestampsANDROID -> Calls
+    # - eglCreateImage, eglGetCompositorTimingANDROID, eglGetFrameTimestampsANDROID -> Calls
     #   native EGL function in tail call
     #
     # - glFlush, glFinish -> May perform the CPU throttling from the implicit swap buffers call when
     #   the current Window Surface is in the single buffer mode.
     #
+    # - eglMakeCurrent -> Runs the internal cleanup of a display that eglTerminate() was called on,
+    #   once the entry point no longer holds the display or any of its surface or context locks
+    #
     if (cmd_name in [
-            'eglDestroySurface', 'eglMakeCurrent', 'eglReleaseThread', 'eglCreateWindowSurface',
-            'eglCreatePlatformWindowSurface', 'eglCreatePlatformWindowSurfaceEXT',
-            'eglPrepareSwapBuffersANGLE', 'glFinishFenceNV', 'glCompileShader', 'glLinkProgram',
-            'glShaderBinary', 'glFlush', 'glFinish'
+            'eglCreateWindowSurface', 'eglCreatePlatformWindowSurface',
+            'eglCreatePlatformWindowSurfaceEXT', 'eglPrepareSwapBuffersANGLE', 'glFinishFenceNV',
+            'glCompileShader', 'glLinkProgram', 'glShaderBinary', 'glFlush', 'glFinish',
+            'eglMakeCurrent'
     ] or cmd_name.startswith('glTexImage2D') or cmd_name.startswith('glTexImage3D') or
             cmd_name.startswith('glTexSubImage2D') or cmd_name.startswith('glTexSubImage3D') or
             cmd_name.startswith('glCompressedTexImage2D') or
@@ -3474,16 +4187,10 @@ def get_unlocked_tail_call(api, cmd_name):
             'eglClientWaitSync',
             'eglCreateImageKHR',
             'eglCreateImage',
-            'eglCreateSyncKHR',
-            'eglCreateSync',
-            'eglDestroySyncKHR',
-            'eglDestroySync',
             'eglGetCompositorTimingANDROID',
             'eglGetFrameTimestampsANDROID',
             'eglSwapBuffers',
             'eglSwapBuffersWithDamageKHR',
-            'eglWaitSyncKHR',
-            'eglWaitSync',
             'glClientWaitSync',
     ]:
         return 'egl::Display::GetCurrentThreadUnlockedTailCall()->run(&returnValue);'
@@ -3495,6 +4202,33 @@ def get_unlocked_tail_call(api, cmd_name):
 def get_epilog(api, cmd_name):
     epilog = get_unlocked_tail_call(api, cmd_name)
     return epilog
+
+
+def get_stub_params(api, cmd_name, params, cmd_packed_egl_enums, packed_param_types):
+    packed_enums = get_packed_enums(api, cmd_packed_egl_enums, cmd_name, packed_param_types,
+                                    params)
+    use_threadsafe_display = api == apis.EGL and is_egl_threadsafe_display_entry_point(cmd_name)
+    stub_params = []
+    for param in params:
+        param_type = just_the_type_packed(param, packed_enums)
+        param_name = just_the_name_packed(param, packed_enums)
+        if use_threadsafe_display and param_type == "egl::Display *":
+            param_type = "egl::ThreadSafeDisplay *"
+        if api == apis.EGL and param_type == "egl::SyncID":
+            param_type = "egl::Sync *"
+        if api == apis.EGL and param_type == "ImageID":
+            param_type = "egl::Image *"
+        if api == apis.EGL and param_type == "SurfaceID":
+            param_type = "egl::Surface *"
+        if api == apis.EGL and param_type == "gl::ContextID":
+            param_type = "gl::Context *"
+        if cmd_name == "eglLabelObjectKHR" and param_name == "object":
+            param_type = "egl::LabeledObject *"
+            param_name = "labeledObject"
+        stub_params.append(make_param(param_type, param_name))
+        if cmd_name == "eglSwapInterval" and param_name == "dpyPacked":
+            stub_params.append(make_param("egl::Surface *", "drawSurface"))
+    return ", ".join(stub_params)
 
 
 def write_stubs_header(api, annotation, title, data_source, out_file, all_commands, commands,
@@ -3518,8 +4252,8 @@ def write_stubs_header(api, annotation, title, data_source, out_file, all_comman
             del params[-1]
         return_type = proto_text[:-len(cmd_name)].strip()
 
-        internal_params = get_internal_params(api, cmd_name, params, cmd_packed_egl_enums,
-                                              packed_param_types)
+        internal_params = get_stub_params(api, cmd_name, params, cmd_packed_egl_enums,
+                                          packed_param_types)
         stubs.append("%s %s(%s);" % (return_type, strip_api_prefix(cmd_name), internal_params))
 
     args = {
@@ -3606,6 +4340,8 @@ def main():
             '../src/libGLESv2/entry_points_gles_3_2_autogen.h',
             '../src/libGLESv2/entry_points_gles_ext_autogen.cpp',
             '../src/libGLESv2/entry_points_gles_ext_autogen.h',
+            '../src/libGLESv2/entry_points_gles_ext_explicit_context_autogen.cpp',
+            '../src/libGLESv2/entry_points_gles_ext_explicit_context_autogen.h',
             '../src/libGLESv2/libGLESv2_autogen.cpp',
             '../src/libGLESv2/libGLESv2_autogen.def',
             '../src/libGLESv2/libGLESv2_no_capture_autogen.def',
@@ -3640,6 +4376,9 @@ def main():
     # Stores core commands to keep track of duplicates
     all_commands_no_suffix = []
     all_commands_with_suffix = []
+
+    explicit_context_decls = []
+    explicit_context_defs = []
 
     # Collect all context-private-state-accessing helper declarations
     context_private_call_protos = []
@@ -3714,6 +4453,9 @@ def main():
         write_capture_source(apis.GLES, 'gles_' + version, validation_annotation, comment,
                              eps.capture_methods)
 
+        explicit_context_decls += eps.explicit_context_decls
+        explicit_context_defs += eps.explicit_context_defs
+
     # After we finish with the main entry points, we process the extensions.
     extension_decls = ["extern \"C\" {"]
     extension_defs = ["extern \"C\" {"]
@@ -3754,6 +4496,8 @@ def main():
         ext_capture_protos += [comment] + eps.capture_protos
         ext_capture_methods += eps.capture_methods
         ext_capture_pointer_funcs += eps.capture_pointer_funcs
+        explicit_context_decls += eps.explicit_context_decls
+        explicit_context_defs += eps.explicit_context_defs
 
         for proto, function in zip(eps.context_private_call_protos,
                                    eps.context_private_call_functions):
@@ -3989,6 +4733,17 @@ def main():
     write_file("gles_ext", "GLES extension", TEMPLATE_ENTRY_POINT_SOURCE,
                "\n".join([item for item in extension_defs]), "cpp", GLES_EXT_SOURCE_INCLUDES,
                "libGLESv2", "gl.xml and gl_angle_ext.xml")
+
+    explicit_context_decls.insert(0, "extern \"C\" {")
+    explicit_context_decls.append("} // extern \"C\"")
+    explicit_context_defs.insert(0, "extern \"C\" {")
+    explicit_context_defs.append("} // extern \"C\"")
+    write_file("gles_ext_explicit_context", "GLES extension", TEMPLATE_ENTRY_POINT_HEADER,
+               "\n".join([item for item in explicit_context_decls]), "h", GLES_EXT_HEADER_INCLUDES,
+               "libGLESv2", "gl.xml and gl_angle_ext.xml")
+    write_file("gles_ext_explicit_context", "GLES extension", TEMPLATE_ENTRY_POINT_SOURCE,
+               "\n".join([item for item in explicit_context_defs]), "cpp",
+               GLES_EXT_SOURCE_INCLUDES, "libGLESv2", "gl.xml and gl_angle_ext.xml")
 
     write_gl_validation_header("ESEXT", "ES extension", ext_validation_protos,
                                "gl.xml and gl_angle_ext.xml")

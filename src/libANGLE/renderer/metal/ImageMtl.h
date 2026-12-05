@@ -29,7 +29,7 @@ class TextureImageSiblingMtl : public ExternalImageSiblingImpl
                                            const egl::AttributeMap &attribs);
 
     egl::Error initialize(const egl::Display *display) override;
-    void onDestroy(const egl::Display *display) override;
+    void onDestroy(const egl::ThreadSafeDisplay *display) override;
 
     // ExternalImageSiblingImpl interface
     gl::Format getFormat() const override;
@@ -63,7 +63,7 @@ class ImageMtl : public ImageImpl
   public:
     ImageMtl(const egl::ImageState &state, const gl::Context *context);
     ~ImageMtl() override;
-    void onDestroy(const egl::Display *display) override;
+    void onDestroy(const egl::ThreadSafeDisplay *display) override;
 
     egl::Error initialize(const egl::Display *display) override;
 
@@ -71,13 +71,9 @@ class ImageMtl : public ImageImpl
 
     const mtl::TextureRef &getTexture() const { return mNativeTexture; }
     gl::TextureType getImageTextureType() const { return mImageTextureType; }
-    uint32_t getImageLevel() const { return mImageLevel; }
-    uint32_t getImageLayer() const { return mImageLayer; }
 
   private:
     gl::TextureType mImageTextureType;
-    uint32_t mImageLevel = 0;
-    uint32_t mImageLayer = 0;
 
     mtl::TextureRef mNativeTexture;
 };

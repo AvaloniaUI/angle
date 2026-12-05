@@ -9,6 +9,7 @@
 #ifndef LIBANGLE_RENDERER_D3D_TEXTURED3D_H_
 #define LIBANGLE_RENDERER_D3D_TEXTURED3D_H_
 
+#include <array>
 #include <functional>
 
 #include "common/Color.h"
@@ -42,15 +43,17 @@ class TextureD3D : public TextureImpl, public angle::ObserverInterface
 
     angle::Result getNativeTexture(const gl::Context *context, TextureStorage **outStorage);
 
-    bool hasDirtyImages() const { return mDirtyImages; }
     void resetDirty() { mDirtyImages = false; }
 
     virtual ImageD3D *getImage(const gl::ImageIndex &index) const = 0;
     virtual GLsizei getLayerCount(int level) const                = 0;
 
-    angle::Result getImageAndSyncFromStorage(const gl::Context *context,
-                                             const gl::ImageIndex &index,
-                                             ImageD3D **outImage);
+    // Returns the ImageD3D for |index|, syncing its CPU staging buffer from |mTexStorage| if
+    // |mTexStorage| holds newer data (i.e. when |mTexStorage| is valid/complete and the image does
+    // not already have uncommitted CPU-side modifications).
+    angle::Result getImageAndSyncFromStorageIfNeeded(const gl::Context *context,
+                                                     const gl::ImageIndex &index,
+                                                     ImageD3D **outImage);
 
     GLint getBaseLevelWidth() const;
     GLint getBaseLevelHeight() const;
@@ -157,6 +160,11 @@ class TextureD3D : public TextureImpl, public angle::ObserverInterface
                                      const gl::PixelUnpackState &unpack,
                                      const uint8_t *pixels,
                                      ptrdiff_t layerOffset);
+    angle::Result setStorageImpl(const gl::Context *context,
+                                 gl::TextureType type,
+                                 size_t levels,
+                                 GLenum internalFormat,
+                                 const gl::Extents &size);
     bool isFastUnpackable(const gl::Buffer *unpackBuffer,
                           const gl::PixelUnpackState &unpack,
                           GLenum sizedInternalFormat);
@@ -167,18 +175,28 @@ class TextureD3D : public TextureImpl, public angle::ObserverInterface
                                    const gl::Box &destArea,
                                    GLenum sizedInternalFormat,
                                    GLenum type,
-                                   RenderTargetD3D *destRenderTarget);
+                                   RenderTargetD3D *destRenderTarget,
+                                   GLint level);
 
     GLint getLevelZeroWidth() const;
     GLint getLevelZeroHeight() const;
     virtual GLint getLevelZeroDepth() const;
+    virtual GLint getBaseLevelStorageDepth() const;
 
     GLint creationLevels(GLsizei width, GLsizei height, GLsizei depth) const;
+    bool isLevelComplete(int level) const;
+    bool isValidLevel(int level) const;
+    virtual bool isNonBaseLevelComplete(int level) const;
     virtual angle::Result initMipmapImages(const gl::Context *context) = 0;
     bool isBaseImageZeroSize() const;
     virtual bool isImageComplete(const gl::ImageIndex &index) const = 0;
 
     bool canCreateRenderTargetForImage(const gl::ImageIndex &index) const;
+    angle::Result copyImageFromFramebufferToStaging(const gl::Context *context,
+                                                    const gl::ImageIndex &index,
+                                                    const gl::Offset &destOffset,
+                                                    const gl::Rectangle &clippedArea,
+                                                    gl::Framebuffer *source);
     angle::Result ensureBindFlags(const gl::Context *context, BindFlags bindFlags);
     angle::Result ensureRenderTarget(const gl::Context *context);
 
@@ -204,8 +222,22 @@ class TextureD3D : public TextureImpl, public angle::ObserverInterface
 
     angle::Result releaseTexStorage(const gl::Context *context,
                                     const gl::TexLevelMask &copyStorageToImagesMask);
+    angle::Result releaseTexStorage(
+        const gl::Context *context,
+        const gl::CubeFaceArray<gl::TexLevelMask> &copyStorageToImagesMask);
+    angle::Result releaseTexStorageIfMismatched(const gl::Context *context,
+                                                GLint level,
+                                                GLenum internalformat,
+                                                const gl::Extents &size,
+                                                bool forceReleaseStorage);
+    angle::Result releaseTexStorageIfMismatched(const gl::Context *context,
+                                                size_t faceIndex,
+                                                GLint level,
+                                                GLenum internalformat,
+                                                const gl::Extents &size,
+                                                bool forceReleaseStorage);
 
-    GLuint getBaseLevel() const { return mBaseLevel; }
+    GLuint getBaseLevel() const { return mState.getEffectiveBaseLevel(); }
 
     virtual void markAllImagesDirty() = 0;
 
@@ -216,6 +248,10 @@ class TextureD3D : public TextureImpl, public angle::ObserverInterface
     bool mDirtyImages;
 
     bool mImmutable;
+    // True when mTexStorage is backed by an EGLImage via setEGLImageTarget
+    // (TextureStorage11_EGLImage). Only meaningful for TextureD3D_2D and TextureD3D_External, as no
+    // other D3D texture types support setEGLImageTarget.
+    bool mEGLImageTarget;
     TextureStorage *mTexStorage;
     angle::ObserverBinding mTexStorageObserverBinding;
 
@@ -224,11 +260,16 @@ class TextureD3D : public TextureImpl, public angle::ObserverInterface
 
     virtual angle::Result updateStorage(const gl::Context *context) = 0;
 
-    bool shouldUseSetData(const ImageD3D *image) const;
+    bool shouldUseSetData(const gl::ImageIndex &index, const ImageD3D *image) const;
+    bool isImageSubresourceMatchingStorage(const gl::ImageIndex &index,
+                                           const ImageD3D *image,
+                                           int storageWidth0,
+                                           int storageHeight0,
+                                           int storageDepth0,
+                                           GLenum storageFormat,
+                                           size_t storageLevels) const;
 
     angle::Result generateMipmapUsingImages(const gl::Context *context, const GLuint maxLevel);
-
-    GLuint mBaseLevel;
 };
 
 class TextureD3D_2D : public TextureD3D
@@ -297,7 +338,7 @@ class TextureD3D_2D : public TextureD3D
                               const gl::ImageIndex &index,
                               GLenum internalFormat,
                               GLenum type,
-                              GLint sourceLevel,
+                              gl::LevelIndex sourceLevel,
                               bool unpackFlipY,
                               bool unpackPremultiplyAlpha,
                               bool unpackUnmultiplyAlpha,
@@ -305,7 +346,7 @@ class TextureD3D_2D : public TextureD3D
     angle::Result copySubTexture(const gl::Context *context,
                                  const gl::ImageIndex &index,
                                  const gl::Offset &destOffset,
-                                 GLint sourceLevel,
+                                 gl::LevelIndex sourceLevel,
                                  const gl::Box &sourceBox,
                                  bool unpackFlipY,
                                  bool unpackPremultiplyAlpha,
@@ -350,8 +391,7 @@ class TextureD3D_2D : public TextureD3D
     angle::Result updateStorage(const gl::Context *context) override;
     angle::Result initMipmapImages(const gl::Context *context) override;
 
-    bool isValidLevel(int level) const;
-    bool isLevelComplete(int level) const;
+    bool isNonBaseLevelComplete(int level) const override;
     bool isImageComplete(const gl::ImageIndex &index) const override;
 
     angle::Result updateStorageLevel(const gl::Context *context, int level);
@@ -362,7 +402,6 @@ class TextureD3D_2D : public TextureD3D
                                 const gl::Extents &size,
                                 bool forceRelease);
 
-    bool mEGLImageTarget;
     gl::TexLevelArray<std::unique_ptr<ImageD3D>> mImageArray;
 };
 
@@ -430,7 +469,7 @@ class TextureD3D_Cube : public TextureD3D
                               const gl::ImageIndex &index,
                               GLenum internalFormat,
                               GLenum type,
-                              GLint sourceLevel,
+                              gl::LevelIndex sourceLevel,
                               bool unpackFlipY,
                               bool unpackPremultiplyAlpha,
                               bool unpackUnmultiplyAlpha,
@@ -438,7 +477,7 @@ class TextureD3D_Cube : public TextureD3D
     angle::Result copySubTexture(const gl::Context *context,
                                  const gl::ImageIndex &index,
                                  const gl::Offset &destOffset,
-                                 GLint sourceLevel,
+                                 gl::LevelIndex sourceLevel,
                                  const gl::Box &sourceBox,
                                  bool unpackFlipY,
                                  bool unpackPremultiplyAlpha,
@@ -481,7 +520,6 @@ class TextureD3D_Cube : public TextureD3D
     angle::Result updateStorage(const gl::Context *context) override;
     angle::Result initMipmapImages(const gl::Context *context) override;
 
-    bool isValidFaceLevel(int faceIndex, int level) const;
     bool isFaceLevelComplete(int faceIndex, int level) const;
     bool isCubeComplete() const;
     bool isImageComplete(const gl::ImageIndex &index) const override;
@@ -564,7 +602,7 @@ class TextureD3D_3D : public TextureD3D
                               const gl::ImageIndex &index,
                               GLenum internalFormat,
                               GLenum type,
-                              GLint sourceLevel,
+                              gl::LevelIndex sourceLevel,
                               bool unpackFlipY,
                               bool unpackPremultiplyAlpha,
                               bool unpackUnmultiplyAlpha,
@@ -572,7 +610,7 @@ class TextureD3D_3D : public TextureD3D
     angle::Result copySubTexture(const gl::Context *context,
                                  const gl::ImageIndex &index,
                                  const gl::Offset &destOffset,
-                                 GLint sourceLevel,
+                                 gl::LevelIndex sourceLevel,
                                  const gl::Box &sourceBox,
                                  bool unpackFlipY,
                                  bool unpackPremultiplyAlpha,
@@ -616,8 +654,7 @@ class TextureD3D_3D : public TextureD3D
     angle::Result updateStorage(const gl::Context *context) override;
     angle::Result initMipmapImages(const gl::Context *context) override;
 
-    bool isValidLevel(int level) const;
-    bool isLevelComplete(int level) const;
+    bool isNonBaseLevelComplete(int level) const override;
     bool isImageComplete(const gl::ImageIndex &index) const override;
     angle::Result updateStorageLevel(const gl::Context *context, int level);
 
@@ -695,7 +732,7 @@ class TextureD3D_2DArray : public TextureD3D
                               const gl::ImageIndex &index,
                               GLenum internalFormat,
                               GLenum type,
-                              GLint sourceLevel,
+                              gl::LevelIndex sourceLevel,
                               bool unpackFlipY,
                               bool unpackPremultiplyAlpha,
                               bool unpackUnmultiplyAlpha,
@@ -703,7 +740,7 @@ class TextureD3D_2DArray : public TextureD3D
     angle::Result copySubTexture(const gl::Context *context,
                                  const gl::ImageIndex &index,
                                  const gl::Offset &destOffset,
-                                 GLint sourceLevel,
+                                 gl::LevelIndex sourceLevel,
                                  const gl::Box &sourceBox,
                                  bool unpackFlipY,
                                  bool unpackPremultiplyAlpha,
@@ -746,11 +783,11 @@ class TextureD3D_2DArray : public TextureD3D
     angle::Result updateStorage(const gl::Context *context) override;
     angle::Result initMipmapImages(const gl::Context *context) override;
 
-    bool isValidLevel(int level) const;
-    bool isLevelComplete(int level) const;
+    bool isNonBaseLevelComplete(int level) const override;
     bool isImageComplete(const gl::ImageIndex &index) const override;
     bool isSRGB(GLint level) const;
     angle::Result updateStorageLevel(const gl::Context *context, int level);
+    GLint getBaseLevelStorageDepth() const override;
 
     void deleteImages();
     angle::Result redefineImage(const gl::Context *context,
@@ -764,8 +801,8 @@ class TextureD3D_2DArray : public TextureD3D
     // to update all the texture layers since they cannot all be updated at once and it makes the
     // most sense for the Image class to not have to worry about layer subresource as well as mip
     // subresources.
-    GLsizei mLayerCounts[gl::IMPLEMENTATION_MAX_TEXTURE_LEVELS];
-    ImageD3D **mImageArray[gl::IMPLEMENTATION_MAX_TEXTURE_LEVELS];
+    std::array<GLsizei, gl::IMPLEMENTATION_MAX_TEXTURE_LEVELS> mLayerCounts                = {};
+    std::array<std::vector<ImageD3D *>, gl::IMPLEMENTATION_MAX_TEXTURE_LEVELS> mImageArray = {};
 };
 
 // Base class for immutable textures. These don't support manipulation of individual texture images.

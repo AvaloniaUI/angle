@@ -24,9 +24,6 @@ struct Argument
 
 struct FunctionData
 {
-    // Whether the original function is used.  If this is false, the function can be removed because
-    // all callers have been modified.
-    bool isOriginalUsed;
     // The original definition of the function, used to create the monomorphized version.
     TIntermFunctionDefinition *originalDefinition;
     // List of monomorphized versions of this function.  They will be added next to the original
@@ -35,6 +32,7 @@ struct FunctionData
 };
 
 using FunctionMap = angle::HashMap<const TFunction *, FunctionData>;
+using UsedFunctionsSet = angle::HashSet<const TFunction *>;
 
 // Traverse the function definitions and initialize the map.  Allows visitAggregate to have access
 // to TIntermFunctionDefinition even when the function is only forward declared at that point.
@@ -49,10 +47,61 @@ void InitializeFunctionMap(TIntermBlock *root, FunctionMap *functionMapOut)
         {
             const TFunction *function = asFuncDef->getFunction();
             ASSERT(function && functionMapOut->find(function) == functionMapOut->end());
-            (*functionMapOut)[function] = FunctionData{false, asFuncDef, {}};
+            (*functionMapOut)[function] = FunctionData{asFuncDef, {}};
         }
     }
 }
+
+void RemoveUnreferencedFunctions(TIntermBlock *root,
+                                 const UsedFunctionsSet &usedFunctions,
+                                 bool *anyPruned)
+{
+    TIntermSequence &sequence = *root->getSequence();
+    TIntermSequence pruned;
+
+    for (TIntermNode *node : sequence)
+    {
+        TIntermFunctionDefinition *asFuncDef = node->getAsFunctionDefinition();
+        TIntermFunctionPrototype *asFuncProto = node->getAsFunctionPrototypeNode();
+        if (asFuncDef != nullptr || asFuncProto != nullptr)
+        {
+            const TFunction *function =
+                asFuncDef ? asFuncDef->getFunction() : asFuncProto->getFunction();
+            if (!function->isMain() && usedFunctions.find(function) == usedFunctions.end())
+            {
+                // This function was never called, remove it
+                *anyPruned = true;
+                continue;
+            }
+        }
+
+        pruned.push_back(node);
+    }
+
+    root->replaceAllChildren(std::move(pruned));
+}
+
+// A copied function body isn't traversed in the current pass, so mark its callees as used here to
+// keep them from being removed while the copy still calls them.
+class MarkCalledFunctionsUsedTraverser final : public TIntermTraverser
+{
+  public:
+    explicit MarkCalledFunctionsUsedTraverser(UsedFunctionsSet *usedFunctions)
+        : TIntermTraverser(true, false, false), mUsedFunctions(usedFunctions)
+    {}
+
+    bool visitAggregate(Visit visit, TIntermAggregate *node) override
+    {
+        if (node->getOp() == EOpCallFunctionInAST)
+        {
+            mUsedFunctions->insert(node->getFunction());
+        }
+        return true;
+    }
+
+  private:
+    UsedFunctionsSet *mUsedFunctions;
+};
 
 const TVariable *GetBaseUniform(TIntermTyped *node, bool *isSamplerInStructOut)
 {
@@ -75,7 +124,7 @@ const TVariable *GetBaseUniform(TIntermTyped *node, bool *isSamplerInStructOut)
             *isSamplerInStructOut = true;
         }
 
-        node = asBinary->getLeft();
+        node = op == EOpComma ? asBinary->getRight() : asBinary->getLeft();
     }
 
     // Only interested in uniform opaque types.  If a function call within another function uses
@@ -99,6 +148,13 @@ TIntermTyped *ExtractSideEffects(TSymbolTable *symbolTable,
                                  TIntermTyped *node,
                                  TIntermSequence *replacementIndices)
 {
+    // If this is a comma expression, throw away the left hand side.  THIS IS INCORRECT, but it's
+    // overly complicated to try and support it.  The IR already handles this correctly.
+    while (node->getAsBinaryNode() != nullptr && node->getAsBinaryNode()->getOp() == EOpComma)
+    {
+        node = node->getAsBinaryNode()->getRight();
+    }
+
     TIntermTyped *withoutSideEffects = node->deepCopy();
 
     for (TIntermBinary *asBinary = withoutSideEffects->getAsBinaryNode(); asBinary;
@@ -192,9 +248,11 @@ const TFunction *MonomorphizeFunction(TSymbolTable *symbolTable,
         if (nextReplacedArg >= replacedArguments->size() ||
             paramIndex != (*replacedArguments)[nextReplacedArg].argumentIndex)
         {
-            TVariable *substituteArgument =
-                new TVariable(symbolTable, originalParam->name(), &originalParam->getType(),
-                              originalParam->symbolType());
+            TVariable *substituteArgument = new TVariable(
+                symbolTable,
+                originalParam->symbolType() == SymbolType::Empty ? kEmptyImmutableString
+                                                                 : originalParam->name(),
+                &originalParam->getType(), originalParam->symbolType());
             // Not replaced, add an identical parameter.
             substituteFunction->addParameter(substituteArgument);
             (*argumentMapOut)[originalParam->uniqueId()] = new TIntermSymbol(substituteArgument);
@@ -260,7 +318,7 @@ class MonomorphizeTraverser final : public TIntermTraverser
         FunctionData &data = (*mFunctionMap)[function];
 
         TIntermFunctionDefinition *monomorphized =
-            processFunctionCall(node, data.originalDefinition, &data.isOriginalUsed);
+            processFunctionCall(node, data.originalDefinition);
         if (monomorphized)
         {
             data.monomorphizedDefinitions.push_back(monomorphized);
@@ -356,8 +414,7 @@ class MonomorphizeTraverser final : public TIntermTraverser
     }
 
     TIntermFunctionDefinition *processFunctionCall(TIntermAggregate *functionCall,
-                                                   TIntermFunctionDefinition *originalDefinition,
-                                                   bool *isOriginalUsedOut)
+                                                   TIntermFunctionDefinition *originalDefinition)
     {
         const TFunction *function            = functionCall->getFunction();
         const TIntermSequence &callArguments = *functionCall->getSequence();
@@ -382,7 +439,6 @@ class MonomorphizeTraverser final : public TIntermTraverser
 
         if (replacedArguments.empty())
         {
-            *isOriginalUsedOut = true;
             return nullptr;
         }
 
@@ -453,17 +509,12 @@ class UpdateFunctionsDefinitionsTraverser final : public TIntermTraverser
         // If nothing to do, leave it be.
         if (data.monomorphizedDefinitions.empty())
         {
-            ASSERT(data.isOriginalUsed || function->isMain());
             return;
         }
 
-        // Replace the prototype with itself (if function is still used) as well as any
-        // monomorphized versions.
+        // Replace the prototype with itself as well as any monomorphized versions.
         TIntermSequence replacement;
-        if (data.isOriginalUsed)
-        {
-            replacement.push_back(node);
-        }
+        replacement.push_back(node);
         for (TIntermFunctionDefinition *monomorphizedDefinition : data.monomorphizedDefinitions)
         {
             replacement.push_back(new TIntermFunctionPrototype(
@@ -484,17 +535,12 @@ class UpdateFunctionsDefinitionsTraverser final : public TIntermTraverser
         // If nothing to do, leave it be.
         if (data.monomorphizedDefinitions.empty())
         {
-            ASSERT(data.isOriginalUsed || function->isMain());
             return false;
         }
 
-        // Replace the definition with itself (if function is still used) as well as any
-        // monomorphized versions.
+        // Replace the definition with itself as well as any monomorphized versions.
         TIntermSequence replacement;
-        if (data.isOriginalUsed)
-        {
-            replacement.push_back(node);
-        }
+        replacement.push_back(node);
         for (TIntermFunctionDefinition *monomorphizedDefinition : data.monomorphizedDefinitions)
         {
             replacement.push_back(monomorphizedDefinition);
@@ -509,34 +555,6 @@ class UpdateFunctionsDefinitionsTraverser final : public TIntermTraverser
     const FunctionMap &mFunctionMap;
 };
 
-void SortDeclarations(TIntermBlock *root)
-{
-    TIntermSequence *original = root->getSequence();
-
-    TIntermSequence replacement;
-    TIntermSequence functionDefs;
-
-    // Accumulate non-function-definition declarations in |replacement| and function definitions in
-    // |functionDefs|.
-    for (TIntermNode *node : *original)
-    {
-        if (node->getAsFunctionDefinition() || node->getAsFunctionPrototypeNode())
-        {
-            functionDefs.push_back(node);
-        }
-        else
-        {
-            replacement.push_back(node);
-        }
-    }
-
-    // Append function definitions to |replacement|.
-    replacement.insert(replacement.end(), functionDefs.begin(), functionDefs.end());
-
-    // Replace root's sequence with |replacement|.
-    root->replaceAllChildren(std::move(replacement));
-}
-
 bool MonomorphizeUnsupportedFunctionsImpl(TCompiler *compiler,
                                           TIntermBlock *root,
                                           TSymbolTable *symbolTable,
@@ -545,7 +563,7 @@ bool MonomorphizeUnsupportedFunctionsImpl(TCompiler *compiler,
     // First, sort out the declarations such that all non-function declarations are placed before
     // function definitions.  This way when the function is replaced with one that references said
     // declarations (i.e. uniforms), the uniform declaration is already present above it.
-    SortDeclarations(root);
+    MoveDeclarationsBeforeFunctions(root);
 
     while (true)
     {
@@ -577,6 +595,26 @@ bool MonomorphizeUnsupportedFunctionsImpl(TCompiler *compiler,
 
     return true;
 }
+
+void PruneDeadFunctions(TIntermBlock *root)
+{
+    // Remove dead functions.  It's hard to track this at the same time as the other pass,
+    // particularly with EOpComma being mishandled and dropping parts of the AST.
+    //
+    // This is particularly inefficient with long chains of calls due to the loop, but this issue
+    // does not exist in the IR, and so this inefficiency is only temporary.
+    bool anyPruned = true;
+    while (anyPruned)
+    {
+        UsedFunctionsSet usedFunctions;
+        MarkCalledFunctionsUsedTraverser markUsed(&usedFunctions);
+        root->traverse(&markUsed);
+
+        anyPruned = false;
+        RemoveUnreferencedFunctions(root, usedFunctions, &anyPruned);
+    }
+}
+
 }  // anonymous namespace
 
 bool MonomorphizeUnsupportedFunctions(TCompiler *compiler,
@@ -590,6 +628,8 @@ bool MonomorphizeUnsupportedFunctions(TCompiler *compiler,
 
     bool result =
         MonomorphizeUnsupportedFunctionsImpl(compiler, root, symbolTable, unsupportedFunctionArgs);
+
+    PruneDeadFunctions(root);
 
     compiler->restoreValidateFunctionCall(enableValidateFunctionCall);
     return result && compiler->validateAST(root);

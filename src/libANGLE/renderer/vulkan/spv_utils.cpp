@@ -7,26 +7,31 @@
 // accordingly.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/vulkan/spv_utils.h"
+#include "common/unsafe_buffers.h"
 
 #include <array>
 #include <cctype>
 #include <numeric>
 
 #include "common/FixedVector.h"
+#include "common/mathutil.h"
 #include "common/spirv/spirv_instruction_builder_autogen.h"
 #include "common/spirv/spirv_instruction_parser_autogen.h"
 #include "common/string_utils.h"
 #include "common/utilities.h"
 #include "libANGLE/Caps.h"
 #include "libANGLE/ProgramLinkedResources.h"
+#include "libANGLE/Shader.h"
 #include "libANGLE/renderer/vulkan/ShaderInterfaceVariableInfoMap.h"
 #include "libANGLE/renderer/vulkan/vk_cache_utils.h"
 #include "libANGLE/trace.h"
+
+// Extended instructions
+namespace spv
+{
+#include <spirv/unified1/GLSL.std.450.h>
+}
 
 namespace spirv = angle::spirv;
 
@@ -68,6 +73,20 @@ uint32_t SpvIsXfbBufferBlockId(spirv::IdRef id)
 {
     return id >= sh::vk::spirv::ReservedIds::kIdXfbEmulationBufferVarZero &&
            id < sh::vk::spirv::ReservedIds::kIdXfbEmulationBufferVarZero + 4;
+}
+
+bool IsDitherApplicable(GLenum type)
+{
+    switch (type)
+    {
+        // We only ever apply dithering to RGB565, RGBA5551 and RGBA4444 formats.  If the shader
+        // writes to these as float or vec2, we don't dither it.
+        case GL_FLOAT_VEC3:
+        case GL_FLOAT_VEC4:
+            return true;
+        default:
+            return false;
+    }
 }
 
 template <typename OutputIter, typename ImplicitIter>
@@ -421,8 +440,12 @@ void AssignOutputLocations(const gl::ProgramExecutable &programExecutable,
                                             implicitOutputs.begin(), implicitOutputs.end()) == 1);
             }
 
-            AddLocationInfo(variableInfoMapOut, shaderType, outputVar.pod.id, location,
-                            ShaderInterfaceVariableInfo::kInvalid, 0, 0);
+            ShaderInterfaceVariableInfo *info =
+                AddLocationInfo(variableInfoMapOut, shaderType, outputVar.pod.id, location,
+                                ShaderInterfaceVariableInfo::kInvalid, 0, 0);
+            info->isArray                 = outputVar.isArray();
+            info->fragmentOutputArraySize = outputVar.getOutermostArraySize();
+            info->dither                  = IsDitherApplicable(outputVar.pod.type);
         }
     }
     // Handle outputs for ESSL version less than 3.00
@@ -433,8 +456,12 @@ void AssignOutputLocations(const gl::ProgramExecutable &programExecutable,
         {
             if (outputVar.name == "gl_FragColor" || outputVar.name == "gl_FragData")
             {
-                AddLocationInfo(variableInfoMapOut, gl::ShaderType::Fragment, outputVar.pod.id, 0,
-                                ShaderInterfaceVariableInfo::kInvalid, 0, 0);
+                ShaderInterfaceVariableInfo *info =
+                    AddLocationInfo(variableInfoMapOut, gl::ShaderType::Fragment, outputVar.pod.id,
+                                    0, ShaderInterfaceVariableInfo::kInvalid, 0, 0);
+                info->isArray                 = outputVar.isArray();
+                info->fragmentOutputArraySize = outputVar.getOutermostArraySize();
+                info->dither                  = IsDitherApplicable(outputVar.pod.type);
             }
         }
     }
@@ -745,10 +772,8 @@ void AssignInterfaceBlockBindings(const SpvSourceOptions &options,
                                   SpvProgramInterfaceInfo *programInterfaceInfo,
                                   ShaderInterfaceVariableInfoMap *variableInfoMapOut)
 {
-    for (uint32_t blockIndex = 0; blockIndex < blocks.size(); ++blockIndex)
+    for (const gl::InterfaceBlock &block : blocks)
     {
-        const gl::InterfaceBlock &block = blocks[blockIndex];
-
         // TODO: http://anglebug.com/42263134: All blocks should be active
         const gl::ShaderBitSet activeShaders =
             programExecutable.getLinkedShaderStages() & block.activeShaders();
@@ -891,7 +916,7 @@ bool IsNonSemanticInstruction(const uint32_t *instruction)
 {
     // To avoid parsing the numerous GLSL OpExtInst instructions, take a quick peek at the set and
     // skip instructions that aren't non-semantic.
-    return instruction[3] == sh::vk::spirv::kIdNonSemanticInstructionSet;
+    return ANGLE_UNSAFE_TODO(instruction[3]) == sh::vk::spirv::kIdNonSemanticInstructionSet;
 }
 
 enum class EntryPointList
@@ -1002,7 +1027,8 @@ const uint32_t *SpirvTransformerBase::getCurrentInstruction(spv::Op *opCodeOut,
 
 void SpirvTransformerBase::copyInstruction(const uint32_t *instruction, size_t wordCount)
 {
-    mSpirvBlobOut->insert(mSpirvBlobOut->end(), instruction, instruction + wordCount);
+    mSpirvBlobOut->insert(mSpirvBlobOut->end(), instruction,
+                          ANGLE_UNSAFE_TODO(instruction + wordCount));
 }
 
 spirv::IdRef SpirvTransformerBase::GetNewId(spirv::Blob *blob)
@@ -1040,6 +1066,10 @@ class SpirvNonSemanticInstructions final : angle::NonCopyable
     bool hasSampleID() const
     {
         return (mOverviewFlags & sh::vk::spirv::kOverviewHasSampleIDMask) != 0;
+    }
+    bool hasFragCoord() const
+    {
+        return (mOverviewFlags & sh::vk::spirv::kOverviewHasFragCoordMask) != 0;
     }
     bool hasOutputPerVertex() const
     {
@@ -1092,6 +1122,8 @@ namespace ID
 {
 namespace
 {
+[[maybe_unused]] constexpr spirv::IdRef GlslStdInstructionSet(
+    sh::vk::spirv::kIdGlslStdInstructionSet);
 [[maybe_unused]] constexpr spirv::IdRef EntryPoint(sh::vk::spirv::kIdEntryPoint);
 [[maybe_unused]] constexpr spirv::IdRef Void(sh::vk::spirv::kIdVoid);
 [[maybe_unused]] constexpr spirv::IdRef Float(sh::vk::spirv::kIdFloat);
@@ -1102,15 +1134,27 @@ namespace
 [[maybe_unused]] constexpr spirv::IdRef Mat3(sh::vk::spirv::kIdMat3);
 [[maybe_unused]] constexpr spirv::IdRef Mat4(sh::vk::spirv::kIdMat4);
 [[maybe_unused]] constexpr spirv::IdRef Int(sh::vk::spirv::kIdInt);
+[[maybe_unused]] constexpr spirv::IdRef IVec2(sh::vk::spirv::kIdIVec2);
 [[maybe_unused]] constexpr spirv::IdRef IVec4(sh::vk::spirv::kIdIVec4);
 [[maybe_unused]] constexpr spirv::IdRef Uint(sh::vk::spirv::kIdUint);
 [[maybe_unused]] constexpr spirv::IdRef IntZero(sh::vk::spirv::kIdIntZero);
 [[maybe_unused]] constexpr spirv::IdRef IntOne(sh::vk::spirv::kIdIntOne);
 [[maybe_unused]] constexpr spirv::IdRef IntTwo(sh::vk::spirv::kIdIntTwo);
 [[maybe_unused]] constexpr spirv::IdRef IntThree(sh::vk::spirv::kIdIntThree);
+[[maybe_unused]] constexpr spirv::IdRef IntFour(sh::vk::spirv::kIdIntFour);
+[[maybe_unused]] constexpr spirv::IdRef IntFive(sh::vk::spirv::kIdIntFive);
+[[maybe_unused]] constexpr spirv::IdRef IntSix(sh::vk::spirv::kIdIntSix);
+[[maybe_unused]] constexpr spirv::IdRef IntSeven(sh::vk::spirv::kIdIntSeven);
+[[maybe_unused]] constexpr spirv::IdRef FloatTwo(sh::vk::spirv::kIdFloatTwo);
+[[maybe_unused]] constexpr spirv::IdRef Vec4Zero(sh::vk::spirv::kIdVec4Zero);
+[[maybe_unused]] constexpr spirv::IdRef IVec4Zero(sh::vk::spirv::kIdIVec4Zero);
 [[maybe_unused]] constexpr spirv::IdRef IntInputTypePointer(sh::vk::spirv::kIdIntInputTypePointer);
+[[maybe_unused]] constexpr spirv::IdRef Vec4InputTypePointer(
+    sh::vk::spirv::kIdVec4InputTypePointer);
 [[maybe_unused]] constexpr spirv::IdRef Vec4OutputTypePointer(
     sh::vk::spirv::kIdVec4OutputTypePointer);
+[[maybe_unused]] constexpr spirv::IdRef Vec3OutputTypePointer(
+    sh::vk::spirv::kIdVec3OutputTypePointer);
 [[maybe_unused]] constexpr spirv::IdRef IVec4FunctionTypePointer(
     sh::vk::spirv::kIdIVec4FunctionTypePointer);
 [[maybe_unused]] constexpr spirv::IdRef OutputPerVertexTypePointer(
@@ -1120,6 +1164,7 @@ namespace
 [[maybe_unused]] constexpr spirv::IdRef XfbEmulationGetOffsetsFunction(
     sh::vk::spirv::kIdXfbEmulationGetOffsetsFunction);
 [[maybe_unused]] constexpr spirv::IdRef SampleID(sh::vk::spirv::kIdSampleID);
+[[maybe_unused]] constexpr spirv::IdRef FragCoord(sh::vk::spirv::kIdFragCoord);
 
 [[maybe_unused]] constexpr spirv::IdRef InputPerVertexBlock(sh::vk::spirv::kIdInputPerVertexBlock);
 [[maybe_unused]] constexpr spirv::IdRef OutputPerVertexBlock(
@@ -1137,6 +1182,21 @@ namespace
     sh::vk::spirv::kIdXfbEmulationBufferBlockThree);
 }  // anonymous namespace
 }  // namespace ID
+
+namespace
+{
+bool verifyEntryPointsContainsID(const spirv::IdRefList &interfaceList, spirv::IdRef Id)
+{
+    for (spirv::IdRef interfaceId : interfaceList)
+    {
+        if (interfaceId == Id)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+}  // anonymous namespace
 
 // Helper class that trims input and output gl_PerVertex declarations to remove inactive builtins.
 //
@@ -1243,13 +1303,21 @@ void SpirvPerVertexTrimmer::visitMemberDecorate(spirv::IdRef id,
             UNREACHABLE();
     }
 
-    if (id == ID::OutputPerVertexBlock && perVertexMember == mOutputPerVertexMaxActiveMember)
+    // The block does not necessarily include every member up to the max active one; for example
+    // gl_ClipDistance is not declared when unused, and the input block of a stage may not include
+    // every member written by the previous stage. Keep the largest member whose built-in is at or
+    // before the max active member. The members of gl_PerVertex are always declared in the order
+    // of gl::PerVertexMember, so the member indices are monotonic in that order.
+    const uint32_t memberIndex = member;
+    if (id == ID::OutputPerVertexBlock && perVertexMember <= mOutputPerVertexMaxActiveMember)
     {
-        mOutputPerVertexMaxActiveMemberIndex = member;
+        mOutputPerVertexMaxActiveMemberIndex =
+            std::max(mOutputPerVertexMaxActiveMemberIndex, memberIndex);
     }
-    else if (id == ID::InputPerVertexBlock && perVertexMember == mInputPerVertexMaxActiveMember)
+    else if (id == ID::InputPerVertexBlock && perVertexMember <= mInputPerVertexMaxActiveMember)
     {
-        mInputPerVertexMaxActiveMemberIndex = member;
+        mInputPerVertexMaxActiveMemberIndex =
+            std::max(mInputPerVertexMaxActiveMemberIndex, memberIndex);
     }
 }
 
@@ -1511,6 +1579,14 @@ class SpirvVaryingPrecisionFixer final : angle::NonCopyable
                                           spv::StorageClass storageClass,
                                           spirv::Blob *blobOut);
 
+    TransformationState transformExtInst(const uint32_t *instruction, spirv::Blob *blobOut);
+
+    void transformAccessChain(spirv::IdResultType typeId,
+                              spirv::IdResult id,
+                              spirv::IdRef baseId,
+                              const spirv::IdRefList &indexList,
+                              spirv::Blob *blobOut);
+
     void modifyEntryPointInterfaceList(EntryPointList entryPointList,
                                        spirv::IdRefList *interfaceList);
     void addDecorate(spirv::IdRef replacedId, spirv::Blob *blobOut);
@@ -1582,6 +1658,53 @@ TransformationState SpirvVaryingPrecisionFixer::transformVariable(
         return TransformationState::Transformed;
     }
     return TransformationState::Unchanged;
+}
+
+TransformationState SpirvVaryingPrecisionFixer::transformExtInst(const uint32_t *instruction,
+                                                                 spirv::Blob *blobOut)
+{
+    spirv::IdResultType typeId;
+    spirv::IdResult id;
+    spirv::IdRef set;
+    spirv::LiteralExtInstInteger extInst;
+    spirv::IdRefList operands;
+    spirv::ParseExtInst(instruction, &typeId, &id, &set, &extInst, &operands);
+
+    switch (extInst)
+    {
+        case spv::GLSLstd450InterpolateAtCentroid:
+        case spv::GLSLstd450InterpolateAtSample:
+        case spv::GLSLstd450InterpolateAtOffset:
+            ASSERT(operands.size() >= 1);
+            ASSERT(operands[0] < mFixedVaryingId.size());
+            if (mFixedVaryingId[operands[0]].valid())
+            {
+                operands[0] = mFixedVaryingId[operands[0]];
+                spirv::WriteExtInst(blobOut, typeId, id, set, extInst, operands);
+                return TransformationState::Transformed;
+            }
+            break;
+        default:
+            return TransformationState::Unchanged;
+    }
+    return TransformationState::Unchanged;
+}
+
+void SpirvVaryingPrecisionFixer::transformAccessChain(spirv::IdResultType typeId,
+                                                      spirv::IdResult id,
+                                                      spirv::IdRef baseId,
+                                                      const spirv::IdRefList &indexList,
+                                                      spirv::Blob *blobOut)
+{
+    ASSERT(baseId < mFixedVaryingId.size());
+    ASSERT(id < mFixedVaryingId.size());
+    if (mFixedVaryingId[baseId].valid())
+    {
+        mFixedVaryingId[id] = SpirvTransformerBase::GetNewId(blobOut);
+        spirv::WriteAccessChain(blobOut, typeId, mFixedVaryingId[id], mFixedVaryingId[baseId],
+                                indexList);
+    }
+    return;
 }
 
 void SpirvVaryingPrecisionFixer::writeInputPreamble(
@@ -1796,8 +1919,8 @@ class SpirvTransformFeedbackCodeGenerator final : angle::NonCopyable
                                GLenum componentType,
                                spirv::Blob *blobOut);
 
-    static constexpr size_t kXfbDecorationCount                           = 3;
-    static constexpr spv::Decoration kXfbDecorations[kXfbDecorationCount] = {
+    static constexpr size_t kXfbDecorationCount                                       = 3;
+    static constexpr std::array<spv::Decoration, kXfbDecorationCount> kXfbDecorations = {
         spv::DecorationXfbBuffer,
         spv::DecorationXfbStride,
         spv::DecorationOffset,
@@ -1849,8 +1972,8 @@ class SpirvTransformFeedbackCodeGenerator final : angle::NonCopyable
     gl::TransformFeedbackBuffersArray<std::vector<XfbVarying>> mXfbVaryings;
 };
 
-constexpr size_t SpirvTransformFeedbackCodeGenerator::kXfbDecorationCount;
-constexpr spv::Decoration SpirvTransformFeedbackCodeGenerator::kXfbDecorations[kXfbDecorationCount];
+constexpr std::array<spv::Decoration, SpirvTransformFeedbackCodeGenerator::kXfbDecorationCount>
+    SpirvTransformFeedbackCodeGenerator::kXfbDecorations;
 
 void SpirvTransformFeedbackCodeGenerator::visitVariable(const ShaderInterfaceVariableInfo &info,
                                                         const XFBInterfaceVariableInfo &xfbInfo,
@@ -2341,9 +2464,8 @@ void SpirvTransformFeedbackCodeGenerator::writeTransformFeedbackEmulationOutput(
 
         // Go over the varyings of this buffer in order.
         const std::vector<XfbVarying> &varyings = mXfbVaryings[bufferIndex];
-        for (size_t varyingIndex = 0; varyingIndex < varyings.size(); ++varyingIndex)
+        for (const XfbVarying &varying : varyings)
         {
-            const XfbVarying &varying                  = varyings[varyingIndex];
             const ShaderInterfaceVariableXfbInfo *info = varying.info;
             ASSERT(info->pod.buffer == bufferIndex);
 
@@ -2581,7 +2703,7 @@ void SpirvTransformFeedbackCodeGenerator::addMemberDecorate(const XFBInterfaceVa
         ASSERT(xfb.pod.stride != ShaderInterfaceVariableXfbInfo::kInvalid);
         ASSERT(xfb.pod.offset != ShaderInterfaceVariableXfbInfo::kInvalid);
 
-        const uint32_t xfbDecorationValues[kXfbDecorationCount] = {
+        const std::array<uint32_t, kXfbDecorationCount> xfbDecorationValues = {
             xfb.pod.buffer,
             xfb.pod.stride,
             xfb.pod.offset,
@@ -2613,7 +2735,7 @@ void SpirvTransformFeedbackCodeGenerator::addDecorate(const XFBInterfaceVariable
     ASSERT(info.xfb.pod.stride != ShaderInterfaceVariableXfbInfo::kInvalid);
     ASSERT(info.xfb.pod.offset != ShaderInterfaceVariableXfbInfo::kInvalid);
 
-    const uint32_t xfbDecorationValues[kXfbDecorationCount] = {
+    const std::array<uint32_t, kXfbDecorationCount> xfbDecorationValues = {
         info.xfb.pod.buffer,
         info.xfb.pod.stride,
         info.xfb.pod.offset,
@@ -2855,21 +2977,6 @@ TransformationState SpirvMultisampleTransformer::transformTypeImage(const uint32
     return TransformationState::Transformed;
 }
 
-namespace
-{
-bool verifyEntryPointsContainsID(const spirv::IdRefList &interfaceList)
-{
-    for (spirv::IdRef interfaceId : interfaceList)
-    {
-        if (interfaceId == ID::SampleID)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-}  // namespace
-
 void SpirvMultisampleTransformer::modifyEntryPointInterfaceList(
     const SpirvNonSemanticInstructions &nonSemantic,
     EntryPointList entryPointList,
@@ -2893,11 +3000,11 @@ void SpirvMultisampleTransformer::modifyEntryPointInterfaceList(
     // Nothing to do if the shader had already declared SampleID
     if (nonSemantic.hasSampleID())
     {
-        ASSERT(verifyEntryPointsContainsID(*interfaceList));
+        ASSERT(verifyEntryPointsContainsID(*interfaceList, ID::SampleID));
         return;
     }
 
-    // Add the SampleID id to the interfaceList.  The variable will later be decalred in
+    // Add the SampleID id to the interfaceList.  The variable will later be declared in
     // writePendingDeclarations.
     interfaceList->push_back(ID::SampleID);
     return;
@@ -3301,7 +3408,11 @@ void SpirvSecondaryOutputTransformer::writeOutputPrologue(
 class SpirvDepthStencilInputRemover final : angle::NonCopyable
 {
   public:
-    SpirvDepthStencilInputRemover() {}
+    SpirvDepthStencilInputRemover(const SpvTransformOptions &options)
+        : removeDepthInput(options.removeDepthInput), removeStencilInput(options.removeStencilInput)
+    {}
+
+    void init(size_t indexBound);
 
     TransformationState transformName(spirv::IdRef id, spirv::LiteralString name);
     TransformationState transformDecorate(spirv::IdRef id,
@@ -3323,24 +3434,36 @@ class SpirvDepthStencilInputRemover final : angle::NonCopyable
     void writePendingDeclarations(spirv::Blob *blobOut);
 
   private:
-    bool isDepthStencilInput(spirv::IdRef id)
-    {
-        return id == sh::vk::spirv::kIdDepthInputAttachment ||
-               id == sh::vk::spirv::kIdStencilInputAttachment;
-    }
+    bool isDepthInput(spirv::IdRef id) { return id == sh::vk::spirv::kIdDepthInputAttachment; }
 
-    spirv::IdRef mVec4ZeroId;
-    spirv::IdRef mIVec4ZeroId;
+    bool isStencilInput(spirv::IdRef id) { return id == sh::vk::spirv::kIdStencilInputAttachment; }
 
-    std::vector<spirv::IdRef> mImageReadParamIdsToRemove;
+    bool removeDepthInput;
+    bool removeStencilInput;
+
+    std::vector<bool> mDepthImageReadParamIdsToRemove;
+    std::vector<bool> mStencilImageReadParamIdsToRemove;
 };
+
+void SpirvDepthStencilInputRemover::init(size_t indexBound)
+{
+    mDepthImageReadParamIdsToRemove.resize(indexBound, false);
+    mStencilImageReadParamIdsToRemove.resize(indexBound, false);
+}
 
 TransformationState SpirvDepthStencilInputRemover::transformName(spirv::IdRef id,
                                                                  spirv::LiteralString name)
 {
-    // Both depth and stencil input variables are removed, so remove their debug info too
-    return isDepthStencilInput(id) ? TransformationState::Transformed
-                                   : TransformationState::Unchanged;
+    if (removeDepthInput && isDepthInput(id))
+    {
+        return TransformationState::Transformed;
+    }
+
+    if (removeStencilInput && isStencilInput(id))
+    {
+        return TransformationState::Transformed;
+    }
+    return TransformationState::Unchanged;
 }
 
 TransformationState SpirvDepthStencilInputRemover::transformDecorate(
@@ -3349,18 +3472,34 @@ TransformationState SpirvDepthStencilInputRemover::transformDecorate(
     const spirv::LiteralIntegerList &decorationValues,
     spirv::Blob *blobOut)
 {
-    // Both depth and stencil input variables are removed, so remove their decorations too
-    return isDepthStencilInput(id) ? TransformationState::Transformed
-                                   : TransformationState::Unchanged;
+    // If depth or stencil input variables are removed, remove their decorations too
+    if (removeDepthInput && isDepthInput(id))
+    {
+        return TransformationState::Transformed;
+    }
+
+    if (removeStencilInput && isStencilInput(id))
+    {
+        return TransformationState::Transformed;
+    }
+    return TransformationState::Unchanged;
 }
 
 TransformationState SpirvDepthStencilInputRemover::transformVariable(spirv::IdResultType typeId,
                                                                      spirv::IdResult id,
                                                                      spirv::Blob *blobOut)
 {
-    // Both depth and stencil input variables are removed
-    return isDepthStencilInput(id) ? TransformationState::Transformed
-                                   : TransformationState::Unchanged;
+    // depth or stencil input variables are removed based on the cached SpvTransformOptions
+    if (removeDepthInput && isDepthInput(id))
+    {
+        return TransformationState::Transformed;
+    }
+
+    if (removeStencilInput && isStencilInput(id))
+    {
+        return TransformationState::Transformed;
+    }
+    return TransformationState::Unchanged;
 }
 
 TransformationState SpirvDepthStencilInputRemover::transformLoad(spirv::IdResultType typeId,
@@ -3368,23 +3507,24 @@ TransformationState SpirvDepthStencilInputRemover::transformLoad(spirv::IdResult
                                                                  spirv::IdRef pointerId,
                                                                  spirv::Blob *blobOut)
 {
-    if (isDepthStencilInput(pointerId))
+    if (removeDepthInput && isDepthInput(pointerId))
     {
-        // Both depth and stencil input variables are removed, so OpLoad from them needs to be
-        // removed.  Later, OpImageRead from the result of this instruction should also be removed,
-        // so keep that in |mImageReadParamIdsToRemove|.
-        mImageReadParamIdsToRemove.push_back(id);
+        // depth input variables are removed, so OpLoad from them needs to be
+        // removed.  Later, OpImageRead from the result of this instruction should also be
+        // removed, so keep that in |mDepthImageReadParamIdsToRemove|.
+        mDepthImageReadParamIdsToRemove[id] = true;
+        return TransformationState::Transformed;
+    }
 
-        // The result of OpLoad for the stencil attachment is decorated with RelaxedPrecision.  At
-        // this point, we have passed the OpDecorate section; instead of adding another pass to
-        // either discover this ID earlier or remove the OpDecorate later, this instruction is
-        // simply replaced with OpCopyObject given the ivec4(0) constant.  The driver would
+    if (removeStencilInput && isStencilInput(pointerId))
+    {
+        mStencilImageReadParamIdsToRemove[id] = true;
+        // The result of OpLoad for the stencil attachment is decorated with RelaxedPrecision.
+        // At this point, we have passed the OpDecorate section; instead of adding another pass
+        // to either discover this ID earlier or remove the OpDecorate later, this instruction
+        // is simply replaced with OpCopyObject given the ivec4(0) constant.  The driver would
         // eliminate it as dead code.
-        if (pointerId == sh::vk::spirv::kIdStencilInputAttachment)
-        {
-            spirv::WriteCopyObject(blobOut, ID::IVec4, id, mIVec4ZeroId);
-        }
-
+        spirv::WriteCopyObject(blobOut, ID::IVec4, id, ID::IVec4Zero);
         return TransformationState::Transformed;
     }
 
@@ -3404,13 +3544,17 @@ TransformationState SpirvDepthStencilInputRemover::transformImageRead(const uint
     spirv::ParseImageRead(instruction, &idResultType, &idResult, &image, &coordinate,
                           &imageOperands, &imageOperandIdsList);
 
-    if (std::find(mImageReadParamIdsToRemove.begin(), mImageReadParamIdsToRemove.end(), image) !=
-        mImageReadParamIdsToRemove.end())
+    if (removeDepthInput && mDepthImageReadParamIdsToRemove[image])
     {
-        // Replace the OpImageRead from removed images with OpCopyObject from [i]vec4(0).
-        ASSERT(idResultType == ID::Vec4 || idResultType == ID::IVec4);
-        spirv::WriteCopyObject(blobOut, idResultType, idResult,
-                               idResultType == ID::Vec4 ? mVec4ZeroId : mIVec4ZeroId);
+        ASSERT(idResultType == ID::Vec4);
+        spirv::WriteCopyObject(blobOut, idResultType, idResult, ID::Vec4Zero);
+        return TransformationState::Transformed;
+    }
+
+    if (removeStencilInput && mStencilImageReadParamIdsToRemove[image])
+    {
+        ASSERT(idResultType == ID::IVec4);
+        spirv::WriteCopyObject(blobOut, idResultType, idResult, ID::IVec4Zero);
         return TransformationState::Transformed;
     }
 
@@ -3420,29 +3564,478 @@ TransformationState SpirvDepthStencilInputRemover::transformImageRead(const uint
 void SpirvDepthStencilInputRemover::modifyEntryPointInterfaceList(spirv::IdRefList *interfaceList,
                                                                   spirv::Blob *blobOut)
 {
-    // Remove the depth and stencil input variables from the interface list.
+    // Remove the depth or stencil input variables from the interface list.
     size_t writeIndex = 0;
     for (size_t index = 0; index < interfaceList->size(); ++index)
     {
         spirv::IdRef id((*interfaceList)[index]);
-        if (!isDepthStencilInput(id))
+        if (removeDepthInput && isDepthInput(id))
         {
-            (*interfaceList)[writeIndex] = id;
-            ++writeIndex;
+            continue;
         }
+
+        if (removeStencilInput && isStencilInput(id))
+        {
+            continue;
+        }
+
+        (*interfaceList)[writeIndex] = id;
+        ++writeIndex;
     }
 
     interfaceList->resize_down(writeIndex);
 }
 
-void SpirvDepthStencilInputRemover::writePendingDeclarations(spirv::Blob *blobOut)
+// Helper class that adds dithering emulation by adding an offset matrix to color outputs.
+// Generates the following dithering emulation code:
+//     const mediump float bayer[4] = { balanced 2x2 bayer divided by 32 };
+//     const mediump float b = bayer[(uint(gl_FragCoord.x) & 1) << 1 |
+//                                   (uint(gl_FragCoord.y) & 1)];
+//
+//     // for each attachment i
+//     //   switch (Dither Format for attachment i)
+//     //   {
+//     //   case kDitherControlDither4444:
+//              colori.rgb += vec3(b * 2);
+//     //       break;
+//     //   case kDitherControlDither5551:
+//              colori.rgb += vec3(b);
+//     //       break;
+//     //   case kDitherControlDither565:
+//              colori.rgb += vec3(b, b / 2, b);
+//     //       break;
+//     //   }
+class SpirvDitherEmulationTransformer final : angle::NonCopyable
 {
-    // Add vec4(0) and uvec4(0) declarations for future use.
-    mVec4ZeroId  = SpirvTransformerBase::GetNewId(blobOut);
-    mIVec4ZeroId = SpirvTransformerBase::GetNewId(blobOut);
+  public:
+    SpirvDitherEmulationTransformer(const SpvTransformOptions &options)
+        : mOptions(options), mFragCoordDecorationAdded(false)
+    {}
 
-    spirv::WriteConstantNull(blobOut, ID::Vec4, mVec4ZeroId);
-    spirv::WriteConstantNull(blobOut, ID::IVec4, mIVec4ZeroId);
+    void init(size_t indexBound);
+
+    void visitTypeArray(spirv::IdResult id, spirv::IdRef typeId);
+
+    void visitTypePointer(spirv::IdResult id, spirv::IdRef typeId);
+
+    void visitVariable(const ShaderInterfaceVariableInfo &info,
+                       spirv::IdResultType typeId,
+                       spirv::IdResult id,
+                       spv::StorageClass storageClass);
+
+    void modifyEntryPointInterfaceList(const SpirvNonSemanticInstructions &nonSemantic,
+                                       spirv::IdRefList *interfaceList,
+                                       spirv::Blob *blobOut);
+
+    TransformationState transformDecorate(const SpirvNonSemanticInstructions &nonSemantic,
+                                          spirv::Blob *blobOut);
+
+    void writePendingDeclarations(const SpirvNonSemanticInstructions &nonSemantic,
+                                  spirv::Blob *blobOut);
+
+    void writeInputPreamble(spirv::Blob *blobOut);
+
+    void writeOutputPrologue(
+        const std::vector<const ShaderInterfaceVariableInfo *> &variableInfoById,
+        spirv::Blob *blobOut,
+        uint16_t ditherControl);
+
+  private:
+    void visitTypeHelper(spirv::IdResult id, spirv::IdRef typeId) { mIsVec3[id] = mIsVec3[typeId]; }
+
+    const SpvTransformOptions mOptions;
+    bool mFragCoordDecorationAdded;
+    std::vector<spirv::IdRef> mFragmentOutputs;
+    // Whether the output is a vec3.  Otherwise, it must be a vec4 per IsDitherApplicable().
+    std::vector<bool> mIsVec3;
+    // Needed for Bayer matrix
+    spirv::IdRef mBayerArrayId;
+    spirv::IdRef mBayerIndexableId;
+    spirv::IdRef mIndexableFloatArrayTypePointerId;
+    spirv::IdRef mFloatFunctionTypePointerId;
+    // Useful consts
+    spirv::IdRef mConst1_1_Ivec2Id;
+    spirv::IdRef mConst15FloatId;
+    spirv::IdRef mConst31FloatId;
+    spirv::IdRef mConst63FloatId;
+};
+
+void SpirvDitherEmulationTransformer::init(size_t indexBound)
+{
+    mIsVec3.resize(indexBound, false);
+    mIsVec3[ID::Vec3] = true;
+}
+
+void SpirvDitherEmulationTransformer::visitTypeArray(spirv::IdResult id, spirv::IdRef typeId)
+{
+    visitTypeHelper(id, typeId);
+}
+
+void SpirvDitherEmulationTransformer::visitTypePointer(spirv::IdResult id, spirv::IdRef typeId)
+{
+    visitTypeHelper(id, typeId);
+}
+
+void SpirvDitherEmulationTransformer::visitVariable(const ShaderInterfaceVariableInfo &info,
+                                                    spirv::IdResultType typeId,
+                                                    spirv::IdResult id,
+                                                    spv::StorageClass storageClass)
+{
+    // Create a list of all fragment output variables that have a valid dither type.
+    if (storageClass != spv::StorageClassOutput || !info.dither)
+    {
+        return;
+    }
+    mFragmentOutputs.push_back(id);
+    mIsVec3[id] = mIsVec3[typeId];
+}
+
+void SpirvDitherEmulationTransformer::modifyEntryPointInterfaceList(
+    const SpirvNonSemanticInstructions &nonSemantic,
+    spirv::IdRefList *interfaceList,
+    spirv::Blob *blobOut)
+{
+    // Append %gl_FragCoord to OpEntryPoint
+
+    // Nothing to do if the shader had already declared FragCoord
+    if (nonSemantic.hasFragCoord())
+    {
+        ASSERT(verifyEntryPointsContainsID(*interfaceList, ID::FragCoord));
+        return;
+    }
+
+    // Add the FragCoord id to the interfaceList.  The variable will later be declared in
+    // writePendingDeclarations.
+    interfaceList->push_back(ID::FragCoord);
+}
+
+TransformationState SpirvDitherEmulationTransformer::transformDecorate(
+    const SpirvNonSemanticInstructions &nonSemantic,
+    spirv::Blob *blobOut)
+{
+    if (!nonSemantic.hasFragCoord() && !mFragCoordDecorationAdded)
+    {
+        // Add the following instruction if it is not available yet:
+        // OpDecorate %gl_FragCoord BuiltIn FragCoord
+        spirv::WriteDecorate(blobOut, ID::FragCoord, spv::DecorationBuiltIn,
+                             {spirv::LiteralInteger(spv::BuiltIn::BuiltInFragCoord)});
+
+        mFragCoordDecorationAdded = true;
+    }
+    return TransformationState::Unchanged;
+}
+
+void SpirvDitherEmulationTransformer::writePendingDeclarations(
+    const SpirvNonSemanticInstructions &nonSemantic,
+    spirv::Blob *blobOut)
+{
+    // Add gl_FragCoord declaration if needed
+    // %gl_FragCoord = OpVariable %_ptr_Input_v4float Input
+    if (!nonSemantic.hasFragCoord())
+    {
+        spirv::WriteVariable(blobOut, ID::Vec4InputTypePointer, ID::FragCoord,
+                             spv::StorageClassInput, nullptr);
+    }
+
+    // Add bayer matrix declarations
+    // const mediump float bayer[4] = { balanced 2x2 bayer divided by 32 };
+    // %uint_4 = OpConstant %uint 4
+    // %_arr_float_uint_4 = OpTypeArray %float %uint_4
+    // %float_n0_01171875 = OpConstant %float -0.01171875
+    // %float_0_00390625 = OpConstant %float 0.00390625
+    // %float_0_01171875 = OpConstant %float 0.01171875
+    // %float_n0_00390625 = OpConstant %float -0.00390625
+    // %mBayerArrayId = OpConstantComposite %_arr_float_uint_4 %float_n0_01171875 %float_0_00390625
+    //                                      %float_0_01171875 %float_n0_00390625
+    spirv::IdRef bayerArrayTypeId = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::IdRefList bayerConstantIds(4);
+    bayerConstantIds[0] = SpirvTransformerBase::GetNewId(blobOut);
+    bayerConstantIds[1] = SpirvTransformerBase::GetNewId(blobOut);
+    bayerConstantIds[2] = SpirvTransformerBase::GetNewId(blobOut);
+    bayerConstantIds[3] = SpirvTransformerBase::GetNewId(blobOut);
+    mBayerArrayId       = SpirvTransformerBase::GetNewId(blobOut);
+
+    spirv::WriteTypeArray(blobOut, bayerArrayTypeId, ID::Float, ID::IntFour);
+    spirv::WriteConstant(blobOut, ID::Float, bayerConstantIds[0],
+                         gl::bitCast<spirv::LiteralContextDependentNumber, float>(-0.01171875));
+    spirv::WriteConstant(blobOut, ID::Float, bayerConstantIds[1],
+                         gl::bitCast<spirv::LiteralContextDependentNumber, float>(0.00390625));
+    spirv::WriteConstant(blobOut, ID::Float, bayerConstantIds[2],
+                         gl::bitCast<spirv::LiteralContextDependentNumber, float>(0.01171875));
+    spirv::WriteConstant(blobOut, ID::Float, bayerConstantIds[3],
+                         gl::bitCast<spirv::LiteralContextDependentNumber, float>(-0.00390625));
+    spirv::WriteConstantComposite(blobOut, bayerArrayTypeId, mBayerArrayId, bayerConstantIds);
+
+    // Add some needed type declarations
+    // %_ptr_Function__arr_float_uint_4 = OpTypePointer Function %_arr_float_uint_4
+    mIndexableFloatArrayTypePointerId = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::WriteTypePointer(blobOut, mIndexableFloatArrayTypePointerId, spv::StorageClassFunction,
+                            bayerArrayTypeId);
+    // %_ptr_Function_float = OpTypePointer Function %float
+    mFloatFunctionTypePointerId = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::WriteTypePointer(blobOut, mFloatFunctionTypePointerId, spv::StorageClassFunction,
+                            ID::Float);
+
+    // Add some needed constants
+    // %ivec2_1_1 = OpConstant %ivec2 1 1
+    mConst1_1_Ivec2Id = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::WriteConstantComposite(blobOut, ID::IVec2, mConst1_1_Ivec2Id, {ID::IntOne, ID::IntOne});
+
+    // Add some constants for roundOutputAfterDithering feature
+    if (mOptions.roundOutputAfterDithering)
+    {
+        // %float_15 = OpConstant %float 15
+        // %float_31 = OpConstant %float 31
+        // %float_63 = OpConstant %float 63
+        mConst15FloatId = SpirvTransformerBase::GetNewId(blobOut);
+        mConst31FloatId = SpirvTransformerBase::GetNewId(blobOut);
+        mConst63FloatId = SpirvTransformerBase::GetNewId(blobOut);
+        spirv::WriteConstant(blobOut, ID::Float, mConst15FloatId,
+                             gl::bitCast<spirv::LiteralContextDependentNumber, float>(15.0f));
+        spirv::WriteConstant(blobOut, ID::Float, mConst31FloatId,
+                             gl::bitCast<spirv::LiteralContextDependentNumber, float>(31.0f));
+        spirv::WriteConstant(blobOut, ID::Float, mConst63FloatId,
+                             gl::bitCast<spirv::LiteralContextDependentNumber, float>(63.0f));
+    }
+}
+
+void SpirvDitherEmulationTransformer::writeInputPreamble(spirv::Blob *blobOut)
+{
+    // Add mBayerIndexableId variable declaration
+    // %mBayerIndexableId = OpVariable %_ptr_Function__arr_float_uint_4 Function
+    mBayerIndexableId = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::WriteVariable(blobOut, mIndexableFloatArrayTypePointerId, mBayerIndexableId,
+                         spv::StorageClassFunction, nullptr);
+}
+
+void SpirvDitherEmulationTransformer::writeOutputPrologue(
+    const std::vector<const ShaderInterfaceVariableInfo *> &variableInfoById,
+    spirv::Blob *blobOut,
+    uint16_t ditherControl)
+{
+    // Add bayer temp variable load from bayer matrix
+    //     const mediump float b = bayer[(uint(gl_FragCoord.x) & 1) << 1 |
+    //                                   (uint(gl_FragCoord.y) & 1)];
+    //
+    //  %fragCoord = OpLoad %vec4 %gl_FragCoord
+    //  %fragCoordXY =  OpVectorShuffle %vec2 %fragCoord %fragCoord 0 1
+    //  %fragCoordInt = OpConvertFToS %ivec2 %fragCoordXY
+    //  %fragCoordAND1 = OpBitwiseAnd %ivec2 %fragCoordInt %ivec2_1_1
+    spirv::IdRef fragCoord     = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::IdRef fragCoordXY   = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::IdRef fragCoordInt  = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::IdRef fragCoordAND1 = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::WriteLoad(blobOut, ID::Vec4, fragCoord, ID::FragCoord, nullptr);
+    spirv::WriteVectorShuffle(blobOut, ID::Vec2, fragCoordXY, fragCoord, fragCoord,
+                              {spirv::LiteralInteger(0), spirv::LiteralInteger(1)});
+    spirv::WriteConvertFToS(blobOut, ID::IVec2, fragCoordInt, fragCoordXY);
+    spirv::WriteBitwiseAnd(blobOut, ID::IVec2, fragCoordAND1, fragCoordInt, mConst1_1_Ivec2Id);
+    //  %fragCoordX = OpCompositeExtract %int %fragCoordAND1 %0
+    //  %fragCoordXFinal = OpShiftLeftLogical %int %fragCoordX %int_1
+    spirv::IdRef fragCoordX      = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::IdRef fragCoordXFinal = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::WriteCompositeExtract(blobOut, ID::Int, fragCoordX, fragCoordAND1,
+                                 {spirv::LiteralInteger(0)});
+    spirv::WriteShiftLeftLogical(blobOut, ID::Int, fragCoordXFinal, fragCoordX, ID::IntOne);
+    //  %fragCoordYFinal = OpCompositeExtract %int %fragCoordAND1 %1
+    spirv::IdRef fragCoordYFinal = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::WriteCompositeExtract(blobOut, ID::Int, fragCoordYFinal, fragCoordAND1,
+                                 {spirv::LiteralInteger(1)});
+
+    //  %bayerIndex = OpBitwiseOr %int %fragCoordXFinal %fragCoordYFinal
+    //  OpStore %mBayerIndexableId %mBayerArrayId
+    //  %bayerElementAccessChain = OpAccessChain %_ptr_Function_float %mBayerIndexableId %bayerIndex
+    //  %bayerElement = OpLoad %float %bayerElementAccessChain
+    spirv::IdRef bayerIndex              = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::IdRef bayerElementAccessChain = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::IdRef bayerElement            = SpirvTransformerBase::GetNewId(blobOut);
+    spirv::WriteBitwiseOr(blobOut, ID::Int, bayerIndex, fragCoordXFinal, fragCoordYFinal);
+    spirv::WriteStore(blobOut, mBayerIndexableId, mBayerArrayId, nullptr);
+    spirv::WriteAccessChain(blobOut, mFloatFunctionTypePointerId, bayerElementAccessChain,
+                            mBayerIndexableId, {bayerIndex});
+    spirv::WriteLoad(blobOut, ID::Float, bayerElement, bayerElementAccessChain, nullptr);
+
+    // Loop through output variables
+    for (spirv::IdRef colorAttachmentId : mFragmentOutputs)
+    {
+        const ShaderInterfaceVariableInfo *info = variableInfoById[colorAttachmentId];
+        ASSERT(info != nullptr);
+
+        uint32_t outputVariableCount = info->isArray ? info->fragmentOutputArraySize : 1;
+        for (uint32_t arrayIndex = 0; arrayIndex < outputVariableCount; arrayIndex++)
+        {
+            uint16_t attachmentDitherControl =
+                static_cast<uint16_t>(ditherControl >> (2 * (info->location + arrayIndex)) & 0x3);
+            if (attachmentDitherControl == sh::vk::kDitherControlNoDither)
+            {
+                continue;
+            }
+
+            // Create a Vec3 array of dither offsets based on format
+            spirv::IdRef ditherOffsets = SpirvTransformerBase::GetNewId(blobOut);
+            switch (attachmentDitherControl)
+            {
+                case sh::vk::kDitherControlDither4444:
+                {
+                    // %bayerElement4Bit = OpFMul %float %bayerElement %float_2
+                    // %ditherOffsets = OpCompositeConstruct %v3float %bayerElement4Bit
+                    //                      %bayerElement4Bit %bayerElement4Bit
+                    spirv::IdRef bayerElement4Bit = SpirvTransformerBase::GetNewId(blobOut);
+                    spirv::WriteFMul(blobOut, ID::Float, bayerElement4Bit, bayerElement,
+                                     ID::FloatTwo);
+                    spirv::WriteCompositeConstruct(
+                        blobOut, ID::Vec3, ditherOffsets,
+                        {bayerElement4Bit, bayerElement4Bit, bayerElement4Bit});
+                    break;
+                }
+                case sh::vk::kDitherControlDither5551:
+                {
+                    // %ditherOffsets = OpCompositeConstruct %v3float %bayerElement %bayerElement
+                    //                      %bayerElement
+                    spirv::WriteCompositeConstruct(blobOut, ID::Vec3, ditherOffsets,
+                                                   {bayerElement, bayerElement, bayerElement});
+                    break;
+                }
+                case sh::vk::kDitherControlDither565:
+                {
+                    // %bayerElement6Bit = OpFDiv %float %bayerElement %float_2
+                    // %ditherOffsets = OpCompositeConstruct %v3float %bayerElement
+                    //                      %bayerElement6Bit %bayerElement
+                    spirv::IdRef bayerElement6Bit = SpirvTransformerBase::GetNewId(blobOut);
+                    spirv::WriteFDiv(blobOut, ID::Float, bayerElement6Bit, bayerElement,
+                                     ID::FloatTwo);
+                    spirv::WriteCompositeConstruct(blobOut, ID::Vec3, ditherOffsets,
+                                                   {bayerElement, bayerElement6Bit, bayerElement});
+                    break;
+                }
+                default:
+                    UNREACHABLE();
+                    break;
+            }
+
+            // Only vec3 and vec4 outputs are dithered.  So if the output is not vec3, it must be
+            // vec4.
+            const bool isVec3Output = mIsVec3[colorAttachmentId];
+
+            // If output variable is an array create an AccessChain otherwise use ID directly for
+            // load/store.
+            spirv::IdRef colorAttachmentAccessChain = colorAttachmentId;
+            if (info->isArray)
+            {
+                // %colorAttachmentAccessChain = OpAccessChain %colorAttachmentAccessChainType
+                //                                 %colorAttachmentId %OpConstantIndex
+                colorAttachmentAccessChain = SpirvTransformerBase::GetNewId(blobOut);
+                spirv::IdRef colorAttachmentAccessChainType =
+                    isVec3Output ? ID::Vec3OutputTypePointer : ID::Vec4OutputTypePointer;
+                spirv::WriteAccessChain(blobOut, colorAttachmentAccessChainType,
+                                        colorAttachmentAccessChain, colorAttachmentId,
+                                        {spirv::IdRef(ID::IntZero + arrayIndex)});
+            }
+            // Load output variable, add offset, and store back result
+            //
+            //  %colorOutVec4 = OpLoad %v4float %colorAttachmentAccessChain
+            //  %colorOutVec3 = OpVectorShuffle %v3float %colorOutVec4 %colorOutVec4 0 1 2
+            //  %finalColorVec3 = OpFAdd %v3float %colorOutVec3 %ditherOffsets
+            //  %finalColorVec4 = OpVectorShuffle %v4float %finalColorVec3 %colorOutVec4 0 1 2 6
+            //  OpStore %colorAttachmentAccessChain %finalColorVec4
+            spirv::IdRef colorOutVec4;
+            spirv::IdRef colorOutVec3   = SpirvTransformerBase::GetNewId(blobOut);
+            spirv::IdRef finalColorVec3 = SpirvTransformerBase::GetNewId(blobOut);
+            spirv::IdRef finalColorVec4 = finalColorVec3;
+            // Load fragment output
+            if (!isVec3Output)
+            {
+                // If output is vec4 convert to vec3
+                colorOutVec4 = SpirvTransformerBase::GetNewId(blobOut);
+                spirv::WriteLoad(blobOut, ID::Vec4, colorOutVec4, colorAttachmentAccessChain,
+                                 nullptr);
+                spirv::WriteVectorShuffle(
+                    blobOut, ID::Vec3, colorOutVec3, colorOutVec4, colorOutVec4,
+                    {spirv::LiteralInteger(0), spirv::LiteralInteger(1), spirv::LiteralInteger(2)});
+            }
+            else
+            {
+                spirv::WriteLoad(blobOut, ID::Vec3, colorOutVec3, colorAttachmentAccessChain,
+                                 nullptr);
+            }
+
+            // Add dither offsets to fragment output
+            // if roundOutputAfterDithering is enabled add the following line after adding the
+            // offsets:
+            // fragmentOutput.rgb = round(fragmentOutput.rgb * roundMultiplier) / roundMultiplier
+            if (mOptions.roundOutputAfterDithering)
+            {
+                spirv::IdRef roundMultiplier     = SpirvTransformerBase::GetNewId(blobOut);
+                spirv::IdRef colorOutPlusOffsets = SpirvTransformerBase::GetNewId(blobOut);
+                spirv::IdRef colorOutMultiplied  = SpirvTransformerBase::GetNewId(blobOut);
+                spirv::IdRef colorOutRounded     = SpirvTransformerBase::GetNewId(blobOut);
+                switch (attachmentDitherControl)
+                {
+                    case sh::vk::kDitherControlDither4444:
+                    {
+                        // %roundMultiplier = OpCompositeConstruct %v3float %mConst15FloatId
+                        //                      %mConst15FloatId %mConst15FloatId
+                        spirv::WriteCompositeConstruct(
+                            blobOut, ID::Vec3, roundMultiplier,
+                            {mConst15FloatId, mConst15FloatId, mConst15FloatId});
+                        break;
+                    }
+                    case sh::vk::kDitherControlDither5551:
+                    {
+                        // %roundMultiplier = OpCompositeConstruct %v3float %mConst31FloatId
+                        //                      %mConst31FloatId %mConst31FloatId
+                        spirv::WriteCompositeConstruct(
+                            blobOut, ID::Vec3, roundMultiplier,
+                            {mConst31FloatId, mConst31FloatId, mConst31FloatId});
+                        break;
+                    }
+                    case sh::vk::kDitherControlDither565:
+                    {
+                        // %roundMultiplier = OpCompositeConstruct %v3float %mConst31FloatId
+                        //                      %mConst63FloatId %mConst31FloatId
+                        spirv::WriteCompositeConstruct(
+                            blobOut, ID::Vec3, roundMultiplier,
+                            {mConst31FloatId, mConst63FloatId, mConst31FloatId});
+                        break;
+                    }
+                    default:
+                        UNREACHABLE();
+                        break;
+                }
+                // %colorOutPlusOffsets = OpFAdd %v3float %colorOutVec3 %ditherOffsets
+                // %colorOutMultiplied = OpFMul %v3float %colorOutPlusOffsets %roundMultiplier
+                // %colorOutRounded = OpExtInst %v3float %GlslStdInstructionSet Round
+                //                    %colorOutMultiplied
+                // %finalColorVec3 = OpFDiv %v3float %colorOutRounded %roundMultiplier
+                spirv::WriteFAdd(blobOut, ID::Vec3, colorOutPlusOffsets, colorOutVec3,
+                                 ditherOffsets);
+                spirv::WriteFMul(blobOut, ID::Vec3, colorOutMultiplied, colorOutPlusOffsets,
+                                 roundMultiplier);
+                spirv::WriteExtInst(blobOut, ID::Vec3, colorOutRounded, ID::GlslStdInstructionSet,
+                                    spirv::LiteralExtInstInteger(spv::GLSLstd450Round),
+                                    {colorOutMultiplied});
+                spirv::WriteFDiv(blobOut, ID::Vec3, finalColorVec3, colorOutRounded,
+                                 roundMultiplier);
+            }
+            else
+            {
+                // Add dither offsets to fragment output
+                spirv::WriteFAdd(blobOut, ID::Vec3, finalColorVec3, colorOutVec3, ditherOffsets);
+            }
+
+            // Store updated fragment output back
+            if (!isVec3Output)
+            {
+                // If output is vec4 convert result back to vec4
+                finalColorVec4 = SpirvTransformerBase::GetNewId(blobOut);
+                spirv::WriteVectorShuffle(blobOut, ID::Vec4, finalColorVec4, finalColorVec3,
+                                          colorOutVec4,
+                                          {spirv::LiteralInteger(0), spirv::LiteralInteger(1),
+                                           spirv::LiteralInteger(2), spirv::LiteralInteger(6)});
+            }
+            spirv::WriteStore(blobOut, colorAttachmentAccessChain, finalColorVec4, nullptr);
+        }
+    }
 }
 
 // A SPIR-V transformer.  It walks the instructions and modifies them as necessary, for example to
@@ -3462,7 +4055,9 @@ class SpirvTransformer final : public SpirvTransformerBase
           mPerVertexTrimmer(options, variableInfoMap),
           mXfbCodeGenerator(options),
           mPositionTransformer(options),
-          mMultisampleTransformer(options)
+          mMultisampleTransformer(options),
+          mDepthStencilInputRemover(options),
+          mDitherEmulationTransformer(options)
     {}
 
     void transform();
@@ -3527,6 +4122,7 @@ class SpirvTransformer final : public SpirvTransformerBase
     SpirvMultisampleTransformer mMultisampleTransformer;
     SpirvSecondaryOutputTransformer mSecondaryOutputTransformer;
     SpirvDepthStencilInputRemover mDepthStencilInputRemover;
+    SpirvDitherEmulationTransformer mDitherEmulationTransformer;
 };
 
 void SpirvTransformer::transform()
@@ -3562,6 +4158,14 @@ void SpirvTransformer::resolveVariableIds()
     if (mOptions.shaderType == gl::ShaderType::Fragment)
     {
         mSecondaryOutputTransformer.init(indexBound);
+    }
+    if (mOptions.removeDepthInput || mOptions.removeStencilInput)
+    {
+        mDepthStencilInputRemover.init(indexBound);
+    }
+    if (mOptions.ditherControl != 0)
+    {
+        mDitherEmulationTransformer.init(indexBound);
     }
 
     // Allocate storage for id-to-info map.  If %i is an id in mVariableInfoMap, index i in this
@@ -3746,9 +4350,10 @@ void SpirvTransformer::transformInstruction()
 // present in the original shader need to be done here.
 void SpirvTransformer::writePendingDeclarations()
 {
-    if (mOptions.removeDepthStencilInput)
+    if (mOptions.ditherControl != 0)
     {
-        mDepthStencilInputRemover.writePendingDeclarations(mSpirvBlobOut);
+        mDitherEmulationTransformer.writePendingDeclarations(mNonSemanticInstructions,
+                                                             mSpirvBlobOut);
     }
 
     mMultisampleTransformer.writePendingDeclarations(mNonSemanticInstructions, mVariableInfoById,
@@ -3772,6 +4377,10 @@ void SpirvTransformer::writePendingDeclarations()
 // Called by transformInstruction to insert necessary instructions for casting varyings.
 void SpirvTransformer::writeInputPreamble()
 {
+    if (mOptions.ditherControl != 0)
+    {
+        mDitherEmulationTransformer.writeInputPreamble(mSpirvBlobOut);
+    }
     if (mOptions.useSpirvVaryingPrecisionFixer)
     {
         mVaryingPrecisionFixer.writeInputPreamble(mVariableInfoById, mOptions.shaderType,
@@ -3783,6 +4392,11 @@ void SpirvTransformer::writeInputPreamble()
 // modifying gl_Position.
 void SpirvTransformer::writeOutputPrologue()
 {
+    if (mOptions.ditherControl != 0)
+    {
+        mDitherEmulationTransformer.writeOutputPrologue(mVariableInfoById, mSpirvBlobOut,
+                                                        mOptions.ditherControl);
+    }
     if (mOptions.useSpirvVaryingPrecisionFixer)
     {
         mVaryingPrecisionFixer.writeOutputPrologue(mVariableInfoById, mOptions.shaderType,
@@ -3876,6 +4490,10 @@ void SpirvTransformer::visitTypeArray(const uint32_t *instruction)
     {
         mSecondaryOutputTransformer.visitTypeArray(id, elementType);
     }
+    if (mOptions.ditherControl != 0)
+    {
+        mDitherEmulationTransformer.visitTypeArray(id, elementType);
+    }
 }
 
 void SpirvTransformer::visitTypePointer(const uint32_t *instruction)
@@ -3894,6 +4512,10 @@ void SpirvTransformer::visitTypePointer(const uint32_t *instruction)
     if (mOptions.shaderType == gl::ShaderType::Fragment)
     {
         mSecondaryOutputTransformer.visitTypePointer(id, typeId);
+    }
+    if (mOptions.ditherControl != 0)
+    {
+        mDitherEmulationTransformer.visitTypePointer(id, typeId);
     }
 }
 
@@ -3959,6 +4581,11 @@ void SpirvTransformer::visitVariable(const uint32_t *instruction)
     }
 
     mMultisampleTransformer.visitVariable(mOptions.shaderType, typeId, id, storageClass);
+
+    if (mOptions.ditherControl != 0)
+    {
+        mDitherEmulationTransformer.visitVariable(*info, typeId, id, storageClass);
+    }
 }
 
 bool SpirvTransformer::visitExtInst(const uint32_t *instruction)
@@ -4015,7 +4642,7 @@ TransformationState SpirvTransformer::transformDecorate(const uint32_t *instruct
         }
     }
 
-    if (mOptions.removeDepthStencilInput)
+    if (mOptions.removeDepthInput || mOptions.removeStencilInput)
     {
         if (mDepthStencilInputRemover.transformDecorate(id, decoration, decorationValues,
                                                         mSpirvBlobOut) ==
@@ -4048,6 +4675,11 @@ TransformationState SpirvTransformer::transformDecorate(const uint32_t *instruct
 
     mMultisampleTransformer.transformDecorate(mNonSemanticInstructions, *info, mOptions.shaderType,
                                               id, replacementId, decoration, mSpirvBlobOut);
+
+    if (mOptions.ditherControl != 0)
+    {
+        mDitherEmulationTransformer.transformDecorate(mNonSemanticInstructions, mSpirvBlobOut);
+    }
 
     uint32_t newDecorationValue = ShaderInterfaceVariableInfo::kInvalid;
 
@@ -4183,7 +4815,7 @@ TransformationState SpirvTransformer::transformName(const uint32_t *instruction)
     spirv::LiteralString name;
     spirv::ParseName(instruction, &id, &name);
 
-    if (mOptions.removeDepthStencilInput)
+    if (mOptions.removeDepthInput || mOptions.removeStencilInput)
     {
         if (mDepthStencilInputRemover.transformName(id, name) == TransformationState::Transformed)
         {
@@ -4233,9 +4865,14 @@ TransformationState SpirvTransformer::transformEntryPoint(const uint32_t *instru
     {
         mVaryingPrecisionFixer.modifyEntryPointInterfaceList(entryPointList(), &interfaceList);
     }
-    if (mOptions.removeDepthStencilInput)
+    if (mOptions.removeDepthInput || mOptions.removeStencilInput)
     {
         mDepthStencilInputRemover.modifyEntryPointInterfaceList(&interfaceList, mSpirvBlobOut);
+    }
+    if (mOptions.ditherControl != 0)
+    {
+        mDitherEmulationTransformer.modifyEntryPointInterfaceList(mNonSemanticInstructions,
+                                                                  &interfaceList, mSpirvBlobOut);
     }
 
     mMultisampleTransformer.modifyEntryPointInterfaceList(
@@ -4280,8 +4917,9 @@ TransformationState SpirvTransformer::transformExtension(const uint32_t *instruc
     spirv::LiteralString name;
     spirv::ParseExtension(instruction, &name);
 
-    return strcmp(name, "SPV_KHR_non_semantic_info") == 0 ? TransformationState::Transformed
-                                                          : TransformationState::Unchanged;
+    return ANGLE_UNSAFE_TODO(strcmp(name, "SPV_KHR_non_semantic_info")) == 0
+               ? TransformationState::Transformed
+               : TransformationState::Unchanged;
 }
 
 TransformationState SpirvTransformer::transformExtInstImport(const uint32_t *instruction)
@@ -4297,6 +4935,13 @@ TransformationState SpirvTransformer::transformExtInstImport(const uint32_t *ins
 
 TransformationState SpirvTransformer::transformExtInst(const uint32_t *instruction)
 {
+    if (mOptions.useSpirvVaryingPrecisionFixer &&
+        mVaryingPrecisionFixer.transformExtInst(instruction, mSpirvBlobOut) ==
+            TransformationState::Transformed)
+    {
+        return TransformationState::Transformed;
+    }
+
     sh::vk::spirv::NonSemanticInstruction inst;
     if (!mNonSemanticInstructions.visitExtInst(instruction, &inst))
     {
@@ -4343,7 +4988,7 @@ TransformationState SpirvTransformer::transformExtInst(const uint32_t *instructi
 
 TransformationState SpirvTransformer::transformLoad(const uint32_t *instruction)
 {
-    if (!mOptions.removeDepthStencilInput)
+    if (!mOptions.removeDepthInput && !mOptions.removeStencilInput)
     {
         return TransformationState::Unchanged;
     }
@@ -4403,7 +5048,7 @@ TransformationState SpirvTransformer::transformVariable(const uint32_t *instruct
         }
     }
 
-    if (mOptions.removeDepthStencilInput)
+    if (mOptions.removeDepthInput || mOptions.removeStencilInput)
     {
         if (mDepthStencilInputRemover.transformVariable(typeId, id, mSpirvBlobOut) ==
             TransformationState::Transformed)
@@ -4448,7 +5093,7 @@ TransformationState SpirvTransformer::transformTypeImage(const uint32_t *instruc
 
 TransformationState SpirvTransformer::transformImageRead(const uint32_t *instruction)
 {
-    if (mOptions.removeDepthStencilInput)
+    if (mOptions.removeDepthInput || mOptions.removeStencilInput)
     {
         if (mDepthStencilInputRemover.transformImageRead(instruction, mSpirvBlobOut) ==
             TransformationState::Transformed)
@@ -4485,19 +5130,24 @@ TransformationState SpirvTransformer::transformAccessChain(const uint32_t *instr
         }
     }
 
-    if (mOptions.useSpirvVaryingPrecisionFixer)
+    if (info->activeStages[mOptions.shaderType])
     {
-        if (info->activeStages[mOptions.shaderType] &&
+        if (!mOptions.useSpirvVaryingPrecisionFixer ||
             info->useRelaxedPrecision == PrecisionAdjustmentEnum::kUnchanged)
         {
             return TransformationState::Unchanged;
         }
-    }
-    else
-    {
-        if (info->activeStages[mOptions.shaderType])
+        // If the fragment shader calls following built-in functions:
+        // interpolateAtCentroid(inputVarying[index])
+        // interpolateAtOffset(inputVarying[index])
+        // interpolateAtSample(inputVarying[index])
+        // And we replace the inputVarying with replacementVarying, we need to generate access chain
+        // instruction on the replaceVarying so that we can modify the functions to take the
+        // replacementVarying[index].
+        if (mOptions.shaderType == gl::ShaderType::Fragment && info->varyingIsInput)
         {
-            return TransformationState::Unchanged;
+            mVaryingPrecisionFixer.transformAccessChain(typeId, id, baseId, indexList,
+                                                        mSpirvBlobOut);
         }
     }
 
@@ -5567,10 +6217,9 @@ void SpvAssignTransformFeedbackLocations(gl::ShaderType shaderType,
 
     if (isTransformFeedbackStage)
     {
-        for (uint32_t varyingIndex = 0; varyingIndex < tfVaryings.size(); ++varyingIndex)
+        for (const gl::TransformFeedbackVarying &tfVarying : tfVaryings)
         {
-            const gl::TransformFeedbackVarying &tfVarying = tfVaryings[varyingIndex];
-            const std::string &tfVaryingName              = tfVarying.name;
+            const std::string &tfVaryingName = tfVarying.name;
 
             if (tfVaryingName == "gl_Position")
             {
@@ -5666,6 +6315,17 @@ angle::Result SpvTransformSpirvCode(const SpvTransformOptions &options,
     if (options.validate)
     {
         ASSERT(spirv::Validate(*spirvBlobOut));
+    }
+
+    if (options.dumpSpirv)
+    {
+        size_t spirvHash     = angle::ComputeGenericHash(angle::as_byte_span(*spirvBlobOut));
+        std::string suffix   = std::string(gl::GetShaderTypeString(options.shaderType)) + ".spv";
+        std::string dumpFile = gl::GetShaderDumpFilePath(spirvHash, suffix.c_str());
+        writeFile(dumpFile.c_str(),
+                  std::string_view(reinterpret_cast<const char *>(spirvBlobOut->data()),
+                                   spirvBlobOut->size() * sizeof(uint32_t)));
+        INFO() << "Dumped SPIR-V binary: " << dumpFile;
     }
 
     return angle::Result::Continue;

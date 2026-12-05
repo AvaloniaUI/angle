@@ -15,6 +15,7 @@
 #include "libANGLE/angletypes.h"
 #include "libANGLE/renderer/gl/formatutilsgl.h"
 
+#include <array>
 #include <map>
 
 namespace angle
@@ -64,6 +65,7 @@ class BlitGL : angle::NonCopyable
                                                       size_t level,
                                                       const gl::Offset &destOffset,
                                                       const gl::Rectangle &sourceArea,
+                                                      GLenum internalFormat,
                                                       gl::Framebuffer *source);
 
     angle::Result blitColorBufferWithShader(const gl::Context *context,
@@ -150,11 +152,20 @@ class BlitGL : angle::NonCopyable
                                     RenderbufferGL *source,
                                     GLenum sizedInternalFormat);
 
+    // Clear uninitialized attachments of |source| specified by |colorAttachments|, |depthClear|,
+    // and |stencilClear|. If |forceClear| is true, clear all specified attachments regardless of
+    // their initialization state.
     angle::Result clearFramebuffer(const gl::Context *context,
                                    const gl::DrawBufferMask &colorAttachments,
                                    bool depthClear,
                                    bool stencilClear,
                                    FramebufferGL *source);
+    angle::Result clearFramebuffer(const gl::Context *context,
+                                   const gl::DrawBufferMask &colorAttachments,
+                                   bool depthClear,
+                                   bool stencilClear,
+                                   FramebufferGL *source,
+                                   bool forceClear);
 
     angle::Result clearRenderableTextureAlphaToOne(const gl::Context *context,
                                                    GLuint texture,
@@ -176,6 +187,7 @@ class BlitGL : angle::NonCopyable
     angle::Result initializeResources(const gl::Context *context);
 
   private:
+    void bindScratchFramebuffer();
     angle::Result orphanScratchTextures(const gl::Context *context);
     angle::Result setScratchTextureParameter(const gl::Context *context,
                                              GLenum param,
@@ -210,12 +222,12 @@ class BlitGL : angle::NonCopyable
     using BlitProgramType = std::tuple<gl::TextureType, GLenum, GLenum>;
     std::map<BlitProgramType, BlitProgram> mBlitPrograms;
 
-    GLuint mScratchTextures[2] = {0};
+    std::array<GLuint, 2> mScratchTextures = {0};
     GLuint mScratchFBO         = 0;
 
     GLuint mVAO                   = 0;
+    bool mOwnsVAO                 = false;
     VertexArrayStateGL *mVAOState = nullptr;
-    bool mOwnsVAOState            = false;
 
     const GLuint mTexcoordAttribLocation = 0;
     GLuint mVertexBuffer                 = 0;

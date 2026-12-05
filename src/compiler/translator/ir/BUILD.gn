@@ -19,8 +19,10 @@ angle_translator_ir_sources = [
   "src/output.rs",
   "src/output/legacy.rs",
   "src/output/null.rs",
+  "src/output/utils.rs",
   "src/reflection.rs",
   "src/transform.rs",
+  "src/transform/add_driver_uniforms.rs",
   "src/transform/astify.rs",
   "src/transform/broadcast_fragcolor.rs",
   "src/transform/clamp_frag_depth.rs",
@@ -29,12 +31,17 @@ angle_translator_ir_sources = [
   "src/transform/dealias.rs",
   "src/transform/emulate_instanced_multiview.rs",
   "src/transform/emulate_multi_draw.rs",
+  "src/transform/ensure_loop_forward_progress.rs",
+  "src/transform/expand_fragment_outputs_to_vec4.rs",
+  "src/transform/gather_default_uniforms.rs",
   "src/transform/initialize_uninitialized_variables.rs",
   "src/transform/localized_workarounds.rs",
   "src/transform/monomorphize_unsupported_functions.rs",
   "src/transform/propagate_precision.rs",
   "src/transform/remove_unused_framebuffer_fetch.rs",
+  "src/transform/rewrite_array_of_array_of_opaque_uniforms.rs",
   "src/transform/rewrite_pixel_local_storage.rs",
+  "src/transform/rewrite_struct_samplers.rs",
   "src/transform/scalarize_vec_and_mat_constructor_args.rs",
   "src/transform/sort_uniforms.rs",
   "src/traverser.rs",
@@ -49,26 +56,46 @@ if (angle_enable_essl) {
   angle_translator_ir_sources += [ "src/output/essl.rs" ]
 }
 if (angle_enable_glsl) {
-  angle_translator_ir_sources += [ "src/output/glsl.rs" ]
+  angle_translator_ir_sources += [
+    "src/output/glsl.rs",
+    "src/transform/glsl/pass1.rs",
+  ]
 }
 if (angle_enable_hlsl) {
-  angle_translator_ir_sources += [ "src/output/hlsl.rs" ]
+  angle_translator_ir_sources += [
+    "src/output/hlsl.rs",
+    "src/transform/hlsl/pass1.rs",
+  ]
+}
+if (angle_enable_glsl || angle_enable_hlsl) {
+  angle_translator_ir_sources +=
+      [ "src/transform/rewrite_texel_fetch_offset.rs" ]
+}
+if (angle_enable_hlsl || angle_enable_wgpu) {
+  angle_translator_ir_sources +=
+      [ "src/transform/remove_switch_fall_through.rs" ]
 }
 if (angle_enable_msl) {
-  angle_translator_ir_sources += [
-    "src/output/msl.rs",
-    "src/transform/msl/ensure_loop_forward_progress.rs",
-  ]
+  angle_translator_ir_sources += [ "src/output/msl.rs" ]
 }
 if (angle_enable_vulkan) {
   angle_translator_ir_sources += [
     "src/output/spirv.rs",
-    "src/transform/spirv/pass1.rs",
     "src/transform/spirv/vertex_instance_id.rs",
+    "src/transform/spirv/vertex_pass1.rs",
   ]
 }
 if (angle_enable_wgpu) {
-  angle_translator_ir_sources += [ "src/output/wgsl.rs" ]
+  angle_translator_ir_sources += [
+    "src/output/wgsl.rs",
+    "src/output/wgsl/prelude.rs",
+    "src/transform/wgsl/apply_driver_uniforms.rs",
+    "src/transform/wgsl/emulate_mutable_function_parameters.rs",
+    "src/transform/wgsl/flatten_shader_io.rs",
+    "src/transform/wgsl/rewrite_sampler_arrays.rs",
+    "src/transform/wgsl/rewrite_uniform_layouts.rs",
+    "src/transform/wgsl/rewrite_unsupported_operations.rs",
+  ]
 }
 
 if (angle_ir) {

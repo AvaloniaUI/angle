@@ -13,8 +13,10 @@ pub fn calculate_function_decl_order(
     ir_meta: &IRMeta,
     function_entries: &[Option<Block>],
 ) -> Vec<FunctionId> {
-    // Build the function call graph first.
-    let mut call_graph = vec![HashSet::new(); function_entries.len()];
+    // Build the function call graph first.  The call graph is a map of functions to the ones they
+    // call (callees).  To make the translation output stable, the set of callees is a vector (as
+    // opposed to an unstable data structure such as hash set).
+    let mut call_graph: Vec<Vec<FunctionId>> = vec![Vec::new(); function_entries.len()];
 
     traverser::visitor::for_each_function(
         &mut (FunctionId { id: 0 }, &mut call_graph),
@@ -26,7 +28,10 @@ pub fn calculate_function_decl_order(
             for instruction in &block.instructions {
                 let (opcode, _) = instruction.get_op_and_result(ir_meta);
                 if let &OpCode::Call(callee, _) = opcode {
-                    call_graph[current_function.id as usize].insert(callee);
+                    let callees = &mut call_graph[current_function.id as usize];
+                    if !callees.contains(&callee) {
+                        callees.push(callee);
+                    }
                 }
             }
 
@@ -128,9 +133,10 @@ struct DuplicateBlockContext<'a, 'b, 'c> {
 pub fn duplicate_variable(ir_meta: &mut IRMeta, variable_id: VariableId) -> VariableId {
     let variable = ir_meta.get_variable(variable_id);
     let replacement = Variable::new(
-        variable.name,
+        variable.name.clone(),
         variable.type_id,
         variable.precision,
+        variable.precise,
         variable.decorations.clone(),
         variable.built_in,
         variable.initializer,
@@ -301,6 +307,7 @@ fn duplicate_instructions(
             OpCode::ConstructStruct(ids) => OpCode::ConstructStruct(mapped_ids!(context, ids)),
             OpCode::ConstructArray(ids) => OpCode::ConstructArray(mapped_ids!(context, ids)),
             &OpCode::Load(pointer) => OpCode::Load(mapped_id!(context, pointer)),
+            &OpCode::Alias(id) => OpCode::Alias(mapped_id!(context, id)),
             &OpCode::Store(pointer, value) => {
                 OpCode::Store(mapped_id!(context, pointer), mapped_id!(context, value))
             }
@@ -437,7 +444,28 @@ pub fn is_precision_applicable_to_type(ir_meta: &IRMeta, type_id: TypeId) -> boo
     while let Some(id) = ir_meta.get_type(base_type_id).get_element_type_id() {
         base_type_id = id;
     }
-    matches!(base_type_id, TYPE_ID_FLOAT | TYPE_ID_INT | TYPE_ID_UINT)
+    match ir_meta.get_type(base_type_id) {
+        Type::Scalar(basic_type) => {
+            // OpenGL ES Shading Language Version 3.20.0
+            // Literal constants do not have precision qualifiers. Neither do Boolean variables.
+            matches!(
+                basic_type,
+                BasicType::Float | BasicType::Int | BasicType::Uint | BasicType::AtomicCounter
+            )
+        }
+        Type::Image(_, _) => true,
+        Type::DeadCodeEliminated => false,
+        Type::Struct(_, _, _) => false,
+        _ => panic!("Unrecognized base_type!"),
+    }
+}
+
+pub fn unassigned_precision(ir_meta: &IRMeta, type_id: TypeId) -> Precision {
+    if is_precision_applicable_to_type(ir_meta, type_id) {
+        Precision::Unassigned
+    } else {
+        Precision::NotApplicable
+    }
 }
 
 // Helper to walk back the instructions starting from an id, in search of some origin.
@@ -534,7 +562,6 @@ pub fn trace_back_to_variable(ir_meta: &IRMeta, id: Id) -> Option<VariableId> {
 // into `while` loops.  In particular:
 //
 // * ESSL 100 needs this to comply with the spec, as the output is passed to the OpenGL ES driver.
-// * HLSL needs this for D3D9.
 //
 // This function checks whether the block ends in loop in the above form.  If so, the information
 // needed to reconstruct the for loop is returned.
@@ -761,6 +788,9 @@ pub fn inspect_pointer_access<State, OnAccess>(
         | &OpCode::Binary(BinaryOpCode::AtomicExchange, pointer, _) => {
             on_access(state, pointer, PointerAccess::Read);
         }
+        OpCode::BuiltIn(BuiltInOpCode::AtomicCompSwap, args) => {
+            on_access(state, args[0], PointerAccess::Read);
+        }
 
         // Write accesses
         &OpCode::Store(pointer, _)
@@ -942,4 +972,226 @@ where
         })
         .collect();
     make(ir_meta, state, result_type_id, columns, result_id)
+}
+
+// Converts `value` to `to_type` with a constructor that has `preserved_precision`, or returns
+// `value` unchanged if it already has that type.
+pub fn cast<C: instruction::InstructionContainer>(
+    ir_meta: &mut IRMeta,
+    builder: &mut instruction::Builder<C>,
+    value: TypedId,
+    to_type: TypeId,
+    preserved_precision: Precision,
+) -> TypedId {
+    if value.type_id != to_type {
+        builder.construct(ir_meta, to_type, vec![value], Some(preserved_precision))
+    } else {
+        value
+    }
+}
+
+// Appends the scalar components of `id` to `components`, extracting matrix columns and vector
+// components.
+fn flatten_constructor_arg(
+    ir_meta: &mut IRMeta,
+    builder: &mut instruction::Builder<traverser::Transforms>,
+    id: TypedId,
+    components: &mut Vec<TypedId>,
+) {
+    match *ir_meta.get_type(id.type_id) {
+        Type::Matrix(_, column_count) => {
+            for column in 0..column_count {
+                let column = ir_meta.get_constant_uint_typed(column, Precision::Low);
+                let column_id = builder.index(ir_meta, id, column);
+                flatten_constructor_arg(ir_meta, builder, column_id, components);
+            }
+        }
+        Type::Vector(_, component_count) => {
+            components.extend(
+                (0..component_count)
+                    .map(|component| builder.vector_component(ir_meta, id, component)),
+            );
+        }
+        _ => components.push(id),
+    }
+}
+
+// Flattens `args` into a list of scalar components.
+fn flatten_constructor_args(
+    ir_meta: &mut IRMeta,
+    builder: &mut instruction::Builder<traverser::Transforms>,
+    args: &[TypedId],
+) -> Vec<TypedId> {
+    let mut components = vec![];
+    for &arg in args {
+        flatten_constructor_arg(ir_meta, builder, arg, &mut components);
+    }
+    components
+}
+
+// Converts each scalar in `args` to the scalar component type of `constructor_type_id` using
+// `preserved_precision`.
+fn cast_constructor_args(
+    ir_meta: &mut IRMeta,
+    builder: &mut instruction::Builder<traverser::Transforms>,
+    args: Vec<TypedId>,
+    constructor_type_id: TypeId,
+    preserved_precision: Precision,
+) -> Vec<TypedId> {
+    let constructor_basic_type_id = ir_meta.get_scalar_type(constructor_type_id);
+    args.into_iter()
+        .map(|arg| cast(ir_meta, builder, arg, constructor_basic_type_id, preserved_precision))
+        .collect()
+}
+
+// Returns the transforms that replace the instruction producing `result` with a vector constructed
+// from the flattened scalar components of `args`, converted to the component type of `result`.
+pub fn build_vector_from_multiple(
+    ir_meta: &mut IRMeta,
+    args: &[TypedId],
+    result: TypedRegisterId,
+) -> traverser::Transforms {
+    let mut builder = instruction::Builder::<traverser::Transforms>::new();
+    let args = flatten_constructor_args(ir_meta, &mut builder, args);
+    let args = cast_constructor_args(ir_meta, &mut builder, args, result.type_id, result.precision);
+    let value = builder.construct(ir_meta, result.type_id, args, Some(result.precision));
+    builder.finish_with_result(ir_meta, result, value)
+}
+
+// Returns the transforms that replace the instruction producing `result` with a matrix whose
+// diagonal is the scalar `arg` (converted to the matrix component type with the precision of
+// `result`) and whose other components are zero, built from column vectors.
+pub fn build_matrix_from_scalar(
+    ir_meta: &mut IRMeta,
+    arg: TypedId,
+    result: TypedRegisterId,
+) -> traverser::Transforms {
+    let mut builder = instruction::Builder::<traverser::Transforms>::new();
+    let constructor_basic_type_id = ir_meta.get_scalar_type(result.type_id);
+    let arg = cast(ir_meta, &mut builder, arg, constructor_basic_type_id, result.precision);
+    let value = construct_matrix_from_scalar(
+        ir_meta,
+        &mut builder,
+        arg,
+        result.type_id,
+        None,
+        TYPED_CONSTANT_ID_FLOAT_ZERO,
+        |ir_meta, builder, type_id, args, _| {
+            builder.construct(ir_meta, type_id, args, Some(result.precision))
+        },
+    );
+    builder.finish_with_result(ir_meta, result, value)
+}
+
+// Returns the transforms that replace the instruction producing `result` with a matrix built from
+// column vectors constructed out of the flattened scalar components of `args`, converted to the
+// component type of `result`.
+pub fn build_matrix_from_multiple(
+    ir_meta: &mut IRMeta,
+    args: &[TypedId],
+    result: TypedRegisterId,
+) -> traverser::Transforms {
+    let mut builder = instruction::Builder::<traverser::Transforms>::new();
+    let args = flatten_constructor_args(ir_meta, &mut builder, args);
+    let args = cast_constructor_args(ir_meta, &mut builder, args, result.type_id, result.precision);
+    let value = construct_matrix_from_multiple(
+        ir_meta,
+        &mut builder,
+        &args,
+        result.type_id,
+        None,
+        |ir_meta, builder, type_id, args, _| {
+            builder.construct(ir_meta, type_id, args, Some(result.precision))
+        },
+    );
+    builder.finish_with_result(ir_meta, result, value)
+}
+
+pub struct InterfaceVariableStatistics {
+    pub has_default_uniform: bool,
+    pub has_struct_uniform: bool,
+    pub has_r32f_image_uniform: bool,
+    pub has_atomic_counter_uniform: bool,
+    pub has_clip_distance: bool,
+    pub has_cull_distance: bool,
+}
+
+fn mark_clip_cull_distance(
+    variable: &Variable,
+    type_info: &Type,
+    stats: &mut InterfaceVariableStatistics,
+) {
+    match variable.built_in {
+        // The variable could be a built-in gl_Clip/CullDistance.
+        Some(BuiltIn::ClipDistance) => {
+            stats.has_clip_distance = true;
+        }
+        Some(BuiltIn::CullDistance) => {
+            stats.has_cull_distance = true;
+        }
+        // It could also be gl_PerVertex, in which case one of the members could be
+        // gl_Clip/CullDistance.
+        Some(BuiltIn::PerVertexIn) | Some(BuiltIn::PerVertexOut) => {
+            if let Type::Struct(_, fields, _) = type_info {
+                fields.iter().for_each(|field| {
+                    match field.built_in {
+                        Some(BuiltIn::ClipDistance) => {
+                            stats.has_clip_distance = true;
+                        }
+                        Some(BuiltIn::CullDistance) => {
+                            stats.has_cull_distance = true;
+                        }
+                        _ => (),
+                    };
+                });
+            }
+        }
+        _ => (),
+    };
+}
+
+// Multiple generators share transformation passes to deal with uniforms and other interface
+// variable types.  To know if those passes should run, this function is used to gather statistics
+// from the interface variables.
+pub fn gather_interface_variable_statistics(ir_meta: &IRMeta) -> InterfaceVariableStatistics {
+    let mut stats = InterfaceVariableStatistics {
+        has_default_uniform: false,
+        has_struct_uniform: false,
+        has_r32f_image_uniform: false,
+        has_atomic_counter_uniform: false,
+        has_clip_distance: false,
+        has_cull_distance: false,
+    };
+
+    for &variable_id in ir_meta.all_global_variables() {
+        let variable = ir_meta.get_variable(variable_id);
+        let type_id = ir_meta.get_pointee_type(variable.type_id);
+        let type_id = ir_meta.get_base_element_type(type_id);
+        let type_info = ir_meta.get_type(type_id);
+
+        mark_clip_cull_distance(variable, type_info, &mut stats);
+
+        let is_uniform = variable.decorations.has(Decoration::Uniform)
+            && !has_decoration!(variable.decorations, Decoration::Block);
+
+        if is_uniform {
+            if !type_info.is_opaque() && !type_info.is_struct_containing_only_samplers(ir_meta) {
+                stats.has_default_uniform = true;
+            }
+            if type_info.is_struct() {
+                stats.has_struct_uniform = true;
+            } else if let Type::Image(ImageBasicType::Float, image_type) = type_info
+                && !image_type.is_sampled
+                && variable
+                    .decorations
+                    .has(Decoration::ImageInternalFormat(ImageInternalFormat::R32F))
+            {
+                stats.has_r32f_image_uniform = true;
+            } else if matches!(type_info, Type::Scalar(BasicType::AtomicCounter)) {
+                stats.has_atomic_counter_uniform = true;
+            }
+        }
+    }
+
+    stats
 }

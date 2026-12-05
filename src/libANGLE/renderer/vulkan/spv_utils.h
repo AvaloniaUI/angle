@@ -52,7 +52,11 @@ struct SpvTransformOptions
     bool enableSampleShading            = false;
     bool validate                       = true;
     bool useSpirvVaryingPrecisionFixer  = false;
-    bool removeDepthStencilInput        = false;
+    bool removeDepthInput               = false;
+    bool removeStencilInput             = false;
+    bool roundOutputAfterDithering      = false;
+    uint16_t ditherControl              = 0;
+    bool dumpSpirv                      = false;
 };
 
 struct ShaderInterfaceVariableXfbInfo
@@ -98,13 +102,16 @@ struct ShaderInterfaceVariableInfo
           location(kInvalid),
           component(kInvalid),
           index(kInvalid),
+          dither(false),
           varyingIsInput(false),
           varyingIsOutput(false),
           hasTransformFeedback(false),
           isArray(false),
           padding(0),
           attributeComponentCount(0),
-          attributeLocationCount(0)
+          attributeLocationCount(0),
+          fragmentOutputArraySize(0),
+          padding2(0)
     {
         SetBitField(useRelaxedPrecision, PrecisionAdjustmentEnum::kUnchanged);
     }
@@ -130,18 +137,24 @@ struct ShaderInterfaceVariableInfo
     // mismatch between the shaders. For example, either the VS casts highp->mediump
     // or the FS casts mediump->highp.
     PrecisionAdjustmentEnum useRelaxedPrecision : 2;
+    // Whether dithering should apply
+    bool dither : 1;
     // Indicate if varying is input or output, or both (in case of for example gl_Position in a
     // geometry shader)
     uint8_t varyingIsInput : 1;
     uint8_t varyingIsOutput : 1;
     uint8_t hasTransformFeedback : 1;
     uint8_t isArray : 1;
-    uint8_t padding : 2;
+    bool padding : 1;
 
     // For vertex attributes, this is the number of components / locations.  These are used by the
     // vertex attribute aliasing transformation only.
     uint8_t attributeComponentCount;
     uint8_t attributeLocationCount;
+
+    // Size of array of shader outputs
+    uint32_t fragmentOutputArraySize : 4;
+    uint32_t padding2 : 28;
 };
 ANGLE_DISABLE_STRUCT_PADDING_WARNINGS
 

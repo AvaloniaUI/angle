@@ -7,12 +7,9 @@
 //   Performance benchmark for the Vulkan Pipeline cache.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "ANGLEPerfTest.h"
 
+#include "common/span.h"
 #include "libANGLE/renderer/vulkan/vk_cache_utils.h"
 #include "libANGLE/renderer/vulkan/vk_helpers.h"
 #include "libANGLE/renderer/vulkan/vk_renderer.h"
@@ -89,7 +86,7 @@ void VulkanPipelineCachePerfTest::randomizeDesc(vk::GraphicsPipelineDesc *desc)
 {
     std::vector<uint8_t> bytes(sizeof(vk::GraphicsPipelineDesc));
     FillVectorWithRandomUBytes(&mRNG, &bytes);
-    memcpy(desc, bytes.data(), sizeof(vk::GraphicsPipelineDesc));
+    angle::byte_span_from_ref(*desc).copy_from(bytes);
 
     desc->setSupportsDynamicStateForTest(GetParam().withDynamicState);
 }
@@ -113,9 +110,9 @@ void VulkanPipelineCachePerfTest::step()
     ssm[gl::ShaderType::Vertex]   = vs;
     ssm[gl::ShaderType::Fragment] = fs;
 
-    spc.init(&pc, nullptr);
-
-    vk::SpecializationConstants defaultSpecConsts{};
+    // No pipeline binaries cache and no mutex: this benchmark drives the pipeline cache directly
+    // from a single thread.
+    spc.init(&pc, nullptr, nullptr);
 
     for (unsigned int iteration = 0; iteration < kIterationsPerStep; ++iteration)
     {
@@ -123,9 +120,8 @@ void VulkanPipelineCachePerfTest::step()
         {
             if (!mCache.getPipeline(hit, &desc, &result))
             {
-                (void)mCache.createPipeline(VK_NULL_HANDLE, &spc, rp, pl,
-                                            {&ssm, &defaultSpecConsts}, PipelineSource::Draw, hit,
-                                            &desc, &result);
+                (void)mCache.createPipeline(VK_NULL_HANDLE, &spc, rp, pl, {&ssm},
+                                            PipelineSource::Draw, hit, &desc, &result);
             }
         }
     }
@@ -136,8 +132,8 @@ void VulkanPipelineCachePerfTest::step()
         const auto &miss = mCacheMisses[mMissIndex];
         if (!mCache.getPipeline(miss, &desc, &result))
         {
-            (void)mCache.createPipeline(VK_NULL_HANDLE, &spc, rp, pl, {&ssm, &defaultSpecConsts},
-                                        PipelineSource::Draw, miss, &desc, &result);
+            (void)mCache.createPipeline(VK_NULL_HANDLE, &spc, rp, pl, {&ssm}, PipelineSource::Draw,
+                                        miss, &desc, &result);
         }
     }
 

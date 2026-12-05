@@ -7,11 +7,8 @@
 // ProgramPipelineVks in order to execute/draw with either.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/vulkan/ProgramExecutableVk.h"
+#include "common/unsafe_buffers.h"
 
 #include "common/string_utils.h"
 #include "libANGLE/renderer/vulkan/BufferVk.h"
@@ -172,11 +169,15 @@ void SetupDefaultPipelineState(const vk::ErrorContext *context,
             glExecutable.getNonBuiltinAttribLocationsMask(), glExecutable.getAttributesTypeMask());
 
         // Include fragment output state
-        gl::BlendStateExt::ColorMaskStorage::Type colorMask =
-            gl::BlendStateExt::ColorMaskStorage::GetReplicatedValue(
-                gl::BlendStateExt::PackColorMask(true, true, true, true),
-                gl::BlendStateExt::ColorMaskStorage::GetMask(gl::IMPLEMENTATION_MAX_DRAW_BUFFERS));
-        graphicsPipelineDescOut->setColorWriteMasks(colorMask, {}, drawBuffers);
+        if (!context->getFeatures().supportsColorWriteMaskDynamicState.enabled)
+        {
+            gl::BlendStateExt::ColorMaskStorage::Type colorMask =
+                gl::BlendStateExt::ColorMaskStorage::GetReplicatedValue(
+                    gl::BlendStateExt::PackColorMask(true, true, true, true),
+                    gl::BlendStateExt::ColorMaskStorage::GetMask(
+                        gl::IMPLEMENTATION_MAX_DRAW_BUFFERS));
+            graphicsPipelineDescOut->setColorWriteMasks(colorMask, {}, drawBuffers);
+        }
     }
 }
 
@@ -184,10 +185,9 @@ void GetPipelineCacheData(ContextVk *contextVk,
                           const vk::PipelineCache &pipelineCache,
                           angle::MemoryBuffer *cacheDataOut)
 {
-    ASSERT(pipelineCache.valid() || contextVk->getState().isGLES1() ||
-           !contextVk->getFeatures().warmUpPipelineCacheAtLink.enabled ||
-           contextVk->getFeatures().skipPipelineCacheSerialization.enabled);
-    if (!pipelineCache.valid() || contextVk->getFeatures().skipPipelineCacheSerialization.enabled)
+    ASSERT(pipelineCache.valid() == (contextVk->getRenderer()->allowProgramPipelineCache() &&
+                                     !contextVk->getState().isGLES1()));
+    if (!pipelineCache.valid())
     {
         return;
     }
@@ -233,14 +233,6 @@ void GetPipelineCacheData(ContextVk *contextVk,
     }
 }
 
-vk::SpecializationConstants MakeSpecConsts(ProgramTransformOptions transformOptions,
-                                           const vk::GraphicsPipelineDesc &desc)
-{
-    vk::SpecializationConstants specConsts;
-    specConsts.dither          = desc.getEmulatedDitherControl();
-    return specConsts;
-}
-
 vk::GraphicsPipelineSubset GetWarmUpSubset(const angle::FeaturesVk &features)
 {
     // Only build the shaders subset of the pipeline if VK_EXT_graphics_pipeline_library is
@@ -272,7 +264,7 @@ angle::Result UpdateFullTexturesDescriptorSet(vk::ErrorContext *context,
     {
         ASSERT(writeDescriptorDescs[writeIndex].descriptorCount > 0);
 
-        VkWriteDescriptorSet &writeSet = writeDescriptorSets[writeIndex];
+        VkWriteDescriptorSet &writeSet = ANGLE_UNSAFE_TODO(writeDescriptorSets[writeIndex]);
         writeSet.descriptorCount       = writeDescriptorDescs[writeIndex].descriptorCount;
         writeSet.descriptorType =
             static_cast<VkDescriptorType>(writeDescriptorDescs[writeIndex].descriptorType);
@@ -306,7 +298,7 @@ angle::Result UpdateFullTexturesDescriptorSet(vk::ErrorContext *context,
         const gl::SamplerBinding &samplerBinding = samplerBindings[samplerIndex];
         uint32_t arraySize = static_cast<uint32_t>(samplerBinding.textureUnitsCount);
 
-        VkWriteDescriptorSet &writeSet = writeDescriptorSets[info.binding];
+        VkWriteDescriptorSet &writeSet = ANGLE_UNSAFE_TODO(writeDescriptorSets[info.binding]);
         // Now fill pImageInfo or pTexelBufferView for writeSet
         for (uint32_t arrayElement = 0; arrayElement < arraySize; ++arrayElement)
         {
@@ -343,8 +335,9 @@ angle::Result UpdateFullTexturesDescriptorSet(vk::ErrorContext *context,
                     samplerState.getSRGBDecode(), samplerUniform.isTexelFetchStaticUse(),
                     isSamplerExternalY2Y);
 
-                VkDescriptorImageInfo *imageInfo = const_cast<VkDescriptorImageInfo *>(
-                    &writeSet.pImageInfo[arrayElement + samplerUniform.getOuterArrayOffset()]);
+                VkDescriptorImageInfo *imageInfo =
+                    const_cast<VkDescriptorImageInfo *>(&ANGLE_UNSAFE_TODO(
+                        writeSet.pImageInfo[arrayElement + samplerUniform.getOuterArrayOffset()]));
                 imageInfo->imageLayout = renderer->getVkImageLayout(imageAccess);
                 imageInfo->imageView   = imageView.getHandle();
                 imageInfo->sampler     = samplerHelper.get().getHandle();
@@ -358,7 +351,7 @@ angle::Result UpdateFullTexturesDescriptorSet(vk::ErrorContext *context,
 void UpdateBufferWithSharedCacheKey(const gl::OffsetBindingPointer<gl::Buffer> &bufferBinding,
                                     const vk::SharedDescriptorSetCacheKey &sharedCacheKey)
 {
-    if (bufferBinding.get() != nullptr)
+    if (bufferBinding.get() != nullptr && vk::GetImpl(bufferBinding.get())->isBufferValid())
     {
         // For simplicity, we do not check if uniform is active or duplicate. The worst case is
         // we unnecessarily delete the cache entry when buffer bound to inactive uniform is
@@ -413,19 +406,12 @@ class ProgramExecutableVk::WarmUpTaskCommon : public vk::ErrorContext, public Li
             return angle::Result::Stop;
         }
 
-        // Accumulate relevant perf counters
-        const angle::VulkanPerfCounters &from = getPerfCounters();
-        angle::VulkanPerfCounters &to         = contextVk->getPerfCounters();
-
-        to.pipelineCreationCacheHits += from.pipelineCreationCacheHits;
-        to.pipelineCreationCacheMisses += from.pipelineCreationCacheMisses;
-        to.pipelineCreationTotalCacheHitsDurationNs +=
-            from.pipelineCreationTotalCacheHitsDurationNs;
-        to.pipelineCreationTotalCacheMissesDurationNs +=
-            from.pipelineCreationTotalCacheMissesDurationNs;
+        contextVk->accumulateFromTaskContext(*this);
 
         return angle::Result::Continue;
     }
+
+    virtual void removeFailedPipeline() {}
 
   protected:
     void mergeProgramExecutablePipelineCacheToRenderer()
@@ -486,12 +472,18 @@ class ProgramExecutableVk::WarmUpGraphicsTask : public WarmUpTaskCommon
                        vk::PipelineProtectedAccess pipelineProtectedAccess,
                        vk::GraphicsPipelineSubset subset,
                        const vk::GraphicsPipelineDesc &graphicsPipelineDesc,
+                       ProgramInfo &programInfo,
+                       CompleteGraphicsPipelineCache &completePipelines,
+                       ShadersGraphicsPipelineCache &shadersPipelines,
                        SharedRenderPass *compatibleRenderPass,
                        vk::PipelineHelper *placeholderPipelineHelper)
         : WarmUpTaskCommon(renderer, executableVk, pipelineRobustness, pipelineProtectedAccess),
           mPipelineSubset(subset),
           mGraphicsPipelineDesc(graphicsPipelineDesc),
           mWarmUpPipelineHelper(placeholderPipelineHelper),
+          mProgramInfo(programInfo),
+          mCompletePipelines(completePipelines),
+          mShadersPipelines(shadersPipelines),
           mCompatibleRenderPass(compatibleRenderPass)
     {
         ASSERT(mCompatibleRenderPass);
@@ -503,7 +495,8 @@ class ProgramExecutableVk::WarmUpGraphicsTask : public WarmUpTaskCommon
     {
         angle::Result result = mExecutableVk->warmUpGraphicsPipelineCache(
             this, mPipelineRobustness, mPipelineProtectedAccess, mPipelineSubset,
-            mGraphicsPipelineDesc, mCompatibleRenderPass->get(), mWarmUpPipelineHelper);
+            mGraphicsPipelineDesc, mProgramInfo, mCompletePipelines, mShadersPipelines,
+            mCompatibleRenderPass->get(), mWarmUpPipelineHelper);
         ASSERT((result == angle::Result::Continue) == (mErrorCode == VK_SUCCESS));
 
         // Release reference to shared renderpass. If this is the last reference -
@@ -522,10 +515,30 @@ class ProgramExecutableVk::WarmUpGraphicsTask : public WarmUpTaskCommon
         }
     }
 
+    void removeFailedPipeline() override
+    {
+        // Remove the placeholder entry in GraphicsPipelineCache. This
+        // function must NOT be called from the task itself, as the cache is
+        // not internally synchronized, which is why there was a placeholder
+        // pipeline in the first place.
+        ASSERT(mErrorCode != VK_SUCCESS);
+        if (mPipelineSubset == vk::GraphicsPipelineSubset::Complete)
+        {
+            mCompletePipelines.remove(mGraphicsPipelineDesc);
+        }
+        else
+        {
+            mShadersPipelines.remove(mGraphicsPipelineDesc);
+        }
+    }
+
   private:
     vk::GraphicsPipelineSubset mPipelineSubset;
     vk::GraphicsPipelineDesc mGraphicsPipelineDesc;
     vk::PipelineHelper *mWarmUpPipelineHelper;
+    ProgramInfo &mProgramInfo;
+    CompleteGraphicsPipelineCache &mCompletePipelines;
+    ShadersGraphicsPipelineCache &mShadersPipelines;
 
     // Temporary objects to clean up at the end
     SharedRenderPass *mCompatibleRenderPass;
@@ -622,6 +635,8 @@ angle::Result ProgramInfo::initProgram(vk::ErrorContext *context,
     gl::ShaderMap<angle::spirv::Blob> transformedSpirvBlobs;
     angle::spirv::Blob &transformedSpirvBlob = transformedSpirvBlobs[shaderType];
 
+    const bool isFragmentShader = shaderType == gl::ShaderType::Fragment;
+
     SpvTransformOptions options;
     options.shaderType               = shaderType;
     options.isLastPreFragmentStage   = isLastPreFragmentStage;
@@ -629,13 +644,17 @@ angle::Result ProgramInfo::initProgram(vk::ErrorContext *context,
                                        !optionBits.removeTransformFeedbackEmulation;
     options.isTransformFeedbackEmulated = context->getFeatures().emulateTransformFeedback.enabled;
     options.isMultisampledFramebufferFetch =
-        optionBits.multiSampleFramebufferFetch && shaderType == gl::ShaderType::Fragment;
+        optionBits.multiSampleFramebufferFetch && isFragmentShader;
     options.enableSampleShading = optionBits.enableSampleShading;
-    options.removeDepthStencilInput =
-        optionBits.removeDepthStencilInput && shaderType == gl::ShaderType::Fragment;
+    options.removeDepthInput    = optionBits.removeDepthInput && isFragmentShader;
+    options.removeStencilInput  = optionBits.removeStencilInput && isFragmentShader;
 
     options.useSpirvVaryingPrecisionFixer =
         context->getFeatures().varyingsRequireMatchingPrecisionInSpirv.enabled;
+    options.dumpSpirv = context->getFeatures().dumpSPIRV.enabled;
+
+    options.ditherControl             = isFragmentShader ? optionBits.ditherControl : 0;
+    options.roundOutputAfterDithering = context->getFeatures().roundOutputAfterDithering.enabled;
 
     ANGLE_TRY(
         SpvTransformSpirvCode(options, variableInfoMap, originalSpirvBlob, &transformedSpirvBlob));
@@ -662,7 +681,6 @@ ProgramExecutableVk::ProgramExecutableVk(const gl::ProgramExecutable *executable
       mImmutableSamplersMaxDescriptorCount(1),
       mUniformBufferDescriptorType(VK_DESCRIPTOR_TYPE_MAX_ENUM),
       mDefaultUniformDynamicDescriptorOffsets{},
-      mValidGraphicsPermutations{},
       mValidComputePermutations{}
 {
     for (std::shared_ptr<BufferAndLayout> &defaultBlock : mDefaultUniformBlocks)
@@ -673,7 +691,7 @@ ProgramExecutableVk::ProgramExecutableVk(const gl::ProgramExecutable *executable
 
 ProgramExecutableVk::~ProgramExecutableVk()
 {
-    ASSERT(!mPipelineCache.valid());
+    ASSERT(!mProgramPipelineCache.valid());
 }
 
 void ProgramExecutableVk::destroy(const gl::Context *context)
@@ -685,7 +703,7 @@ void ProgramExecutableVk::resetLayout(ContextVk *contextVk)
 {
     if (!mPipelineLayout)
     {
-        ASSERT(mValidGraphicsPermutations.none());
+        ASSERT(mGraphicsProgramInfos.empty());
         ASSERT(mValidComputePermutations.none());
         return;
     }
@@ -713,16 +731,23 @@ void ProgramExecutableVk::resetLayout(ContextVk *contextVk)
     // Initialize with an invalid BufferSerial
     mCurrentDefaultUniformBufferSerial = vk::BufferSerial();
 
-    for (size_t index : mValidGraphicsPermutations)
+    for (auto &completeGraphicsPipeline : mCompleteGraphicsPipelines)
     {
-        mCompleteGraphicsPipelines[index].release(contextVk);
-        mShadersGraphicsPipelines[index].release(contextVk);
-
+        completeGraphicsPipeline.second.release(contextVk);
+    }
+    for (auto &shadersGraphicsPipeline : mShadersGraphicsPipelines)
+    {
+        shadersGraphicsPipeline.second.release(contextVk);
+    }
+    for (auto &graphicsProgramInfo : mGraphicsProgramInfos)
+    {
         // Program infos and pipeline layout must be released after pipelines are; they might be
         // having pending jobs that are referencing them.
-        mGraphicsProgramInfos[index].release(contextVk);
+        graphicsProgramInfo.second.release(contextVk);
     }
-    mValidGraphicsPermutations.reset();
+    mCompleteGraphicsPipelines.clear();
+    mShadersGraphicsPipelines.clear();
+    mGraphicsProgramInfos.clear();
 
     mComputePipelines.release(contextVk);
     mComputeProgramInfo.release(contextVk);
@@ -737,17 +762,15 @@ void ProgramExecutableVk::reset(ContextVk *contextVk)
 {
     resetLayout(contextVk);
 
-    if (mPipelineCache.valid())
-    {
-        mPipelineCache.destroy(contextVk->getDevice());
-    }
+    mProgramPipelineCache.destroy(contextVk->getDevice());
 }
 
 angle::Result ProgramExecutableVk::initializePipelineCache(vk::ErrorContext *context,
                                                            bool compressed,
                                                            const std::vector<uint8_t> &pipelineData)
 {
-    ASSERT(!mPipelineCache.valid());
+    ASSERT(context->getRenderer()->allowProgramPipelineCache());
+    ASSERT(!mProgramPipelineCache.valid());
 
     size_t dataSize            = pipelineData.size();
     const uint8_t *dataPointer = pipelineData.data();
@@ -769,12 +792,13 @@ angle::Result ProgramExecutableVk::initializePipelineCache(vk::ErrorContext *con
     pipelineCacheCreateInfo.initialDataSize = dataSize;
     pipelineCacheCreateInfo.pInitialData    = dataPointer;
 
-    ANGLE_VK_TRY(context, mPipelineCache.init(context->getDevice(), pipelineCacheCreateInfo));
+    ANGLE_VK_TRY(context,
+                 mProgramPipelineCache.init(context->getDevice(), pipelineCacheCreateInfo));
 
     // Merge the pipeline cache into Renderer's.
     if (context->getFeatures().mergeProgramPipelineCachesToGlobalCache.enabled)
     {
-        ANGLE_TRY(context->getRenderer()->mergeIntoPipelineCache(context, mPipelineCache));
+        ANGLE_TRY(context->getRenderer()->mergeIntoPipelineCache(context, mProgramPipelineCache));
     }
 
     return angle::Result::Continue;
@@ -782,12 +806,15 @@ angle::Result ProgramExecutableVk::initializePipelineCache(vk::ErrorContext *con
 
 angle::Result ProgramExecutableVk::ensurePipelineCacheInitialized(vk::ErrorContext *context)
 {
-    if (!mPipelineCache.valid())
+    ASSERT(context->getRenderer()->allowProgramPipelineCache());
+
+    if (!mProgramPipelineCache.valid())
     {
         VkPipelineCacheCreateInfo pipelineCacheCreateInfo = {};
         pipelineCacheCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
 
-        ANGLE_VK_TRY(context, mPipelineCache.init(context->getDevice(), pipelineCacheCreateInfo));
+        ANGLE_VK_TRY(context,
+                     mProgramPipelineCache.init(context->getDevice(), pipelineCacheCreateInfo));
     }
 
     return angle::Result::Continue;
@@ -811,19 +838,39 @@ angle::Result ProgramExecutableVk::load(ContextVk *contextVk,
     gl::ShaderMap<size_t> requiredBufferSize;
     stream->readPackedEnumMap(&requiredBufferSize);
 
-    if (!isSeparable && !contextVk->getFeatures().preferGlobalPipelineCache.enabled)
+    if (!isSeparable)
     {
+        // Since we skip cache warm up for GLES1, there will be no data to load and it is better to
+        // use global cache instead of empty program's cache later at draw time.
+        const bool needPipelineCache = contextVk->getRenderer()->allowProgramPipelineCache() &&
+                                       !contextVk->getState().isGLES1();
+
         size_t compressedPipelineDataSize = 0;
         stream->readInt<size_t>(&compressedPipelineDataSize);
 
-        std::vector<uint8_t> compressedPipelineData(compressedPipelineDataSize);
         if (compressedPipelineDataSize > 0)
         {
+            std::vector<uint8_t> compressedPipelineData(compressedPipelineDataSize);
             bool compressedData = false;
             stream->readBool(&compressedData);
             stream->readBytes(compressedPipelineData);
-            // Initialize the pipeline cache based on cached data.
-            ANGLE_TRY(initializePipelineCache(contextVk, compressedData, compressedPipelineData));
+            if (needPipelineCache)
+            {
+                // Initialize the pipeline cache based on cached data.
+                ANGLE_TRY(
+                    initializePipelineCache(contextVk, compressedData, compressedPipelineData));
+            }
+            else
+            {
+                WARN() << "Unexpected non-zero program pipeline cache data - ignoring. "
+                          "ANGLE config changed?";
+            }
+        }
+        else if (needPipelineCache)
+        {
+            WARN() << "Zero program pipeline cache data - loading with empty cache. "
+                      "ANGLE config changed?";
+            ANGLE_TRY(ensurePipelineCacheInitialized(contextVk));
         }
     }
 
@@ -865,15 +912,15 @@ void ProgramExecutableVk::save(ContextVk *contextVk,
     // Need to wait for warm up tasks to complete.
     waitForPostLinkTasksImpl(contextVk);
 
-    // Compress and save mPipelineCache.  Separable programs don't warm up the cache, while program
-    // pipelines do.  However, currently ANGLE doesn't sync program pipelines to cache.  ANGLE could
-    // potentially use VK_EXT_graphics_pipeline_library to create separate pipelines for
+    // Compress and save mProgramPipelineCache.  Separable programs don't warm up the cache, while
+    // program pipelines do.  However, currently ANGLE doesn't sync program pipelines to cache.
+    // ANGLE could potentially use VK_EXT_graphics_pipeline_library to create separate pipelines for
     // pre-rasterization and fragment subsets, but currently those subsets are bundled together.
-    if (!isSeparable && !contextVk->getFeatures().preferGlobalPipelineCache.enabled)
+    if (!isSeparable)
     {
         angle::MemoryBuffer cacheData;
 
-        GetPipelineCacheData(contextVk, mPipelineCache, &cacheData);
+        GetPipelineCacheData(contextVk, mProgramPipelineCache, &cacheData);
         stream->writeInt(cacheData.size());
         if (cacheData.size() > 0)
         {
@@ -921,7 +968,7 @@ angle::Result ProgramExecutableVk::getPipelineCacheWarmUpTasks(
         SharedRenderPass *sharedRenderPass = new SharedRenderPass(std::move(compatibleRenderPass));
 
         // Add a placeholder entry in GraphicsPipelineCache
-        const uint8_t programIndex         = transformOptions.permutationIndex;
+        const uint32_t programIndex        = transformOptions.permutationIndex;
         vk::PipelineHelper *pipelineHelper = nullptr;
         if (subset == vk::GraphicsPipelineSubset::Complete)
         {
@@ -937,7 +984,9 @@ angle::Result ProgramExecutableVk::getPipelineCacheWarmUpTasks(
 
         warmUpSubTasks.push_back(std::make_shared<WarmUpGraphicsTask>(
             renderer, this, pipelineRobustness, pipelineProtectedAccess, subset,
-            *graphicsPipelineDesc, sharedRenderPass, pipelineHelper));
+            *graphicsPipelineDesc, mGraphicsProgramInfos[programIndex],
+            mCompleteGraphicsPipelines[programIndex], mShadersGraphicsPipelines[programIndex],
+            sharedRenderPass, pipelineHelper));
     }
 
     // If the caller hasn't provided a valid async task container, inline the warmUp tasks.
@@ -974,16 +1023,16 @@ angle::Result ProgramExecutableVk::preparePipelineCacheForWarmUp(
     ASSERT(context->getFeatures().warmUpPipelineCacheAtLink.enabled);
 
     // Ensure pipeline cache is initialized
-    if (context->getFeatures().preferGlobalPipelineCache.enabled)
+    if (context->getRenderer()->allowProgramPipelineCache())
+    {
+        // Make sure ProgramExecutableVk's pipeline cache is initialized
+        ANGLE_TRY(ensurePipelineCacheInitialized(context));
+    }
+    else
     {
         // Make sure Renderer's pipeline cache is initialized
         vk::PipelineCacheAccess unused;
         ANGLE_TRY(context->getRenderer()->getPipelineCache(context, &unused));
-    }
-    else
-    {
-        // Make sure ProgramExecutableVk's pipeline cache is initialized
-        ANGLE_TRY(ensurePipelineCacheInitialized(context));
     }
 
     *isComputeOut        = false;
@@ -1048,14 +1097,15 @@ angle::Result ProgramExecutableVk::warmUpComputePipelineCache(
     ASSERT(mComputeProgramInfo.valid(gl::ShaderType::Compute));
 
     vk::PipelineCacheAccess pipelineCache;
-    if (context->getFeatures().preferGlobalPipelineCache.enabled)
+    if (mProgramPipelineCache.valid())
     {
-        ANGLE_TRY(context->getRenderer()->getPipelineCache(context, &pipelineCache));
+        // No synchronization necessary since mProgramPipelineCache is internally synchronized.
+        pipelineCache.init(&mProgramPipelineCache,
+                           context->getRenderer()->getPipelineBinariesCache(), nullptr);
     }
     else
     {
-        // No synchronization necessary since mPipelineCache is internally synchronized.
-        pipelineCache.init(&mPipelineCache, nullptr);
+        ANGLE_TRY(context->getRenderer()->getPipelineCache(context, &pipelineCache));
     }
 
     // There is no state associated with compute programs, so only one pipeline needs creation
@@ -1073,6 +1123,9 @@ angle::Result ProgramExecutableVk::warmUpGraphicsPipelineCache(
     vk::PipelineProtectedAccess pipelineProtectedAccess,
     vk::GraphicsPipelineSubset subset,
     const vk::GraphicsPipelineDesc &graphicsPipelineDesc,
+    ProgramInfo &programInfo,
+    CompleteGraphicsPipelineCache &completePipelines,
+    ShadersGraphicsPipelineCache &shadersPipelines,
     const vk::RenderPass &renderPass,
     vk::PipelineHelper *placeholderPipelineHelper)
 {
@@ -1082,22 +1135,23 @@ angle::Result ProgramExecutableVk::warmUpGraphicsPipelineCache(
 
     vk::PipelineCacheAccess pipelineCache;
 
-    if (context->getFeatures().preferGlobalPipelineCache.enabled)
+    if (mProgramPipelineCache.valid())
     {
-        ANGLE_TRY(context->getRenderer()->getPipelineCache(context, &pipelineCache));
+        // No synchronization necessary since mProgramPipelineCache is internally synchronized.
+        pipelineCache.init(&mProgramPipelineCache,
+                           context->getRenderer()->getPipelineBinariesCache(), nullptr);
     }
     else
     {
-        // No synchronization necessary since mPipelineCache is internally synchronized.
-        pipelineCache.init(&mPipelineCache, nullptr);
+        ANGLE_TRY(context->getRenderer()->getPipelineCache(context, &pipelineCache));
     }
 
     const vk::GraphicsPipelineDesc *descPtr  = nullptr;
-    ProgramTransformOptions transformOptions = {};
 
-    ANGLE_TRY(createGraphicsPipelineImpl(context, transformOptions, subset, &pipelineCache,
-                                         PipelineSource::WarmUp, graphicsPipelineDesc, renderPass,
-                                         &descPtr, &placeholderPipelineHelper));
+    ANGLE_TRY(createGraphicsPipelineImpl(context, programInfo, completePipelines, shadersPipelines,
+                                         subset, &pipelineCache, PipelineSource::WarmUp,
+                                         graphicsPipelineDesc, renderPass, &descPtr,
+                                         &placeholderPipelineHelper));
 
     ASSERT(placeholderPipelineHelper->valid());
     return angle::Result::Continue;
@@ -1131,6 +1185,8 @@ void ProgramExecutableVk::waitForPostLinkTasksImpl(ContextVk *contextVk)
             ANGLE_PERF_WARNING(contextVk->getDebug(), GL_DEBUG_SEVERITY_LOW,
                                "Post-link task unexpectedly failed. Performance may degrade, or "
                                "device may soon be lost");
+
+            warmUpTask->removeFailedPipeline();
         }
     }
 
@@ -1170,11 +1226,14 @@ void ProgramExecutableVk::waitForGraphicsPostLinkTasks(
 
 angle::Result ProgramExecutableVk::mergePipelineCacheToRenderer(vk::ErrorContext *context) const
 {
+    ASSERT(context->getFeatures().warmUpPipelineCacheAtLink.enabled);
+
     // Merge the cache with Renderer's
-    if (context->getFeatures().mergeProgramPipelineCachesToGlobalCache.enabled)
+    if (mProgramPipelineCache.valid() &&
+        context->getFeatures().mergeProgramPipelineCachesToGlobalCache.enabled)
     {
         ANGLE_TRACE_EVENT0("gpu.angle", "ProgramExecutableVk::mergePipelineCacheToRenderer");
-        ANGLE_TRY(context->getRenderer()->mergeIntoPipelineCache(context, mPipelineCache));
+        ANGLE_TRY(context->getRenderer()->mergeIntoPipelineCache(context, mProgramPipelineCache));
     }
 
     return angle::Result::Continue;
@@ -1438,8 +1497,13 @@ void ProgramExecutableVk::initializeWriteDescriptorDesc(vk::ErrorContext *contex
     mShaderResourceWriteDescriptorDescs.updateAtomicCounters(
         mVariableInfoMap, mExecutable->getAtomicCounterBuffers());
     mShaderResourceWriteDescriptorDescs.updateImages(*mExecutable, mVariableInfoMap);
+
+    mShaderResourceWriteDescriptorDescs.initInputAttachments(
+        *mExecutable, mVariableInfoMap, context->getRenderer()->getMaxColorInputAttachmentCount());
     mShaderResourceDescriptorDescBuilder.resize(
         mShaderResourceWriteDescriptorDescs.getTotalDescriptorCount());
+
+    mCurrentInputAttachmentsMask.reset();
 
     // Update mTextureWriteDescriptors and its builder
     mTextureWriteDescriptorDescs.reset();
@@ -1484,9 +1548,16 @@ ProgramTransformOptions ProgramExecutableVk::getTransformOptions(
     transformOptions.multiSampleFramebufferFetch = hasFramebufferFetch && isMultisampled;
     transformOptions.enableSampleShading =
         contextVk->getState().isSampleShadingEnabled() && isMultisampled;
-    transformOptions.removeDepthStencilInput =
-        hasDepthStencilFramebufferFetch &&
-        drawFrameBuffer->getDepthStencilRenderTarget() == nullptr;
+    transformOptions.removeDepthInput =
+        mExecutable->usesDepthFramebufferFetch() &&
+        (drawFrameBuffer->getDepthStencilRenderTarget() == nullptr ||
+         drawFrameBuffer->getDepthStencilRenderTarget()->getImageActualFormat().depthBits == 0);
+    transformOptions.removeStencilInput =
+        mExecutable->usesStencilFramebufferFetch() &&
+        (drawFrameBuffer->getDepthStencilRenderTarget() == nullptr ||
+         drawFrameBuffer->getDepthStencilRenderTarget()->getImageActualFormat().stencilBits == 0);
+
+    transformOptions.ditherControl = static_cast<uint16_t>(desc.getEmulatedDitherControl());
 
     return transformOptions;
 }
@@ -1497,7 +1568,7 @@ angle::Result ProgramExecutableVk::initGraphicsShaderPrograms(
 {
     ASSERT(mExecutable->hasLinkedShaderStage(gl::ShaderType::Vertex));
 
-    const uint8_t programIndex                = transformOptions.permutationIndex;
+    const uint32_t programIndex               = transformOptions.permutationIndex;
     ProgramInfo &programInfo                  = mGraphicsProgramInfos[programIndex];
     const gl::ShaderBitSet linkedShaderStages = mExecutable->getLinkedShaderStages();
     gl::ShaderType lastPreFragmentStage       = gl::GetLastPreFragmentStage(linkedShaderStages);
@@ -1528,13 +1599,18 @@ angle::Result ProgramExecutableVk::initProgramThenCreateGraphicsPipeline(
 {
     ANGLE_TRY(initGraphicsShaderPrograms(context, transformOptions));
 
-    return createGraphicsPipelineImpl(context, transformOptions, pipelineSubset, pipelineCache,
-                                      source, desc, compatibleRenderPass, descPtrOut, pipelineOut);
+    const uint32_t programIndex = transformOptions.permutationIndex;
+    return createGraphicsPipelineImpl(
+        context, mGraphicsProgramInfos[programIndex], mCompleteGraphicsPipelines[programIndex],
+        mShadersGraphicsPipelines[programIndex], pipelineSubset, pipelineCache, source, desc,
+        compatibleRenderPass, descPtrOut, pipelineOut);
 }
 
 angle::Result ProgramExecutableVk::createGraphicsPipelineImpl(
     vk::ErrorContext *context,
-    ProgramTransformOptions transformOptions,
+    ProgramInfo &programInfo,
+    CompleteGraphicsPipelineCache &completePipelines,
+    ShadersGraphicsPipelineCache &shadersPipelines,
     vk::GraphicsPipelineSubset pipelineSubset,
     vk::PipelineCacheAccess *pipelineCache,
     PipelineSource source,
@@ -1547,27 +1623,18 @@ angle::Result ProgramExecutableVk::createGraphicsPipelineImpl(
     // been setup by the caller. Assert that all required state is valid so all that is left will
     // be the call to `vkCreateGraphicsPipelines`
 
-    // Make sure program index is within range
-    const uint8_t programIndex = transformOptions.permutationIndex;
-    ASSERT(programIndex >= 0 && programIndex < ProgramTransformOptions::kPermutationCount);
-
     // Make sure the shader modules for all linked shader stages are valid.
-    ProgramInfo &programInfo = mGraphicsProgramInfos[programIndex];
     for (gl::ShaderType shaderType : mExecutable->getLinkedShaderStages())
     {
         ASSERT(programInfo.valid(shaderType));
     }
 
-    // Generate spec consts, a change in which results in a new pipeline.
-    vk::SpecializationConstants specConsts = MakeSpecConsts(transformOptions, desc);
-
     // Choose appropriate pipeline cache based on pipeline subset
     if (pipelineSubset == vk::GraphicsPipelineSubset::Complete)
     {
-        CompleteGraphicsPipelineCache &pipelines = mCompleteGraphicsPipelines[programIndex];
         return programInfo.getShaderProgram().createGraphicsPipeline(
-            context, &pipelines, pipelineCache, compatibleRenderPass, getPipelineLayout(), source,
-            desc, specConsts, descPtrOut, pipelineOut);
+            context, &completePipelines, pipelineCache, compatibleRenderPass, getPipelineLayout(),
+            source, desc, descPtrOut, pipelineOut);
     }
     else
     {
@@ -1575,10 +1642,9 @@ angle::Result ProgramExecutableVk::createGraphicsPipelineImpl(
         // through the program executable.
         ASSERT(pipelineSubset == vk::GraphicsPipelineSubset::Shaders);
 
-        ShadersGraphicsPipelineCache &pipelines = mShadersGraphicsPipelines[programIndex];
         return programInfo.getShaderProgram().createGraphicsPipeline(
-            context, &pipelines, pipelineCache, compatibleRenderPass, getPipelineLayout(), source,
-            desc, specConsts, descPtrOut, pipelineOut);
+            context, &shadersPipelines, pipelineCache, compatibleRenderPass, getPipelineLayout(),
+            source, desc, descPtrOut, pipelineOut);
     }
 }
 
@@ -1592,7 +1658,7 @@ angle::Result ProgramExecutableVk::getGraphicsPipeline(ContextVk *contextVk,
 
     ANGLE_TRY(initGraphicsShaderPrograms(contextVk, transformOptions));
 
-    const uint8_t programIndex = transformOptions.permutationIndex;
+    const uint32_t programIndex = transformOptions.permutationIndex;
 
     *descPtrOut  = nullptr;
     *pipelineOut = nullptr;
@@ -1624,18 +1690,17 @@ angle::Result ProgramExecutableVk::createGraphicsPipeline(
 {
     ProgramTransformOptions transformOptions = getTransformOptions(contextVk, desc);
 
-    // When creating monolithic pipelines, the renderer's pipeline cache is used as passed in.
-    // When creating the shaders subset of pipelines, the program's own pipeline cache is used,
-    // unless the renderer's pipeline cache is preferred.
+    // Use the program's own pipeline cache if it is valid, was not already merged with the
+    // renderer's (global) cache, and the new pipeline subset is the same that was used during the
+    // warm up.  Otherwise, the renderer's pipeline cache is used as passed in.
     vk::PipelineCacheAccess perProgramPipelineCache;
-    const bool useProgramPipelineCache =
-        !contextVk->getFeatures().preferGlobalPipelineCache.enabled &&
-        pipelineSubset == vk::GraphicsPipelineSubset::Shaders;
-    if (useProgramPipelineCache)
+    if (mProgramPipelineCache.valid() &&
+        !contextVk->getFeatures().mergeProgramPipelineCachesToGlobalCache.enabled &&
+        (pipelineSubset == vk::GraphicsPipelineSubset::Shaders ||
+         !contextVk->getFeatures().supportsGraphicsPipelineLibrary.enabled))
     {
-        ANGLE_TRY(ensurePipelineCacheInitialized(contextVk));
-
-        perProgramPipelineCache.init(&mPipelineCache, nullptr);
+        perProgramPipelineCache.init(&mProgramPipelineCache,
+                                     contextVk->getRenderer()->getPipelineBinariesCache(), nullptr);
         pipelineCache = &perProgramPipelineCache;
     }
 
@@ -1646,12 +1711,6 @@ angle::Result ProgramExecutableVk::createGraphicsPipeline(
     ANGLE_TRY(initProgramThenCreateGraphicsPipeline(
         contextVk, transformOptions, pipelineSubset, pipelineCache, source, desc,
         *compatibleRenderPass, descPtrOut, pipelineOut));
-
-    if (useProgramPipelineCache &&
-        contextVk->getFeatures().mergeProgramPipelineCachesToGlobalCache.enabled)
-    {
-        ANGLE_TRY(contextVk->getRenderer()->mergeIntoPipelineCache(contextVk, mPipelineCache));
-    }
 
     return angle::Result::Continue;
 }
@@ -1664,18 +1723,20 @@ angle::Result ProgramExecutableVk::createLinkedGraphicsPipeline(
     const vk::GraphicsPipelineDesc **descPtrOut,
     vk::PipelineHelper **pipelineOut)
 {
+    ASSERT(contextVk->getFeatures().supportsGraphicsPipelineLibrary.enabled);
     ProgramTransformOptions transformOptions = getTransformOptions(contextVk, desc);
-    const uint8_t programIndex               = transformOptions.permutationIndex;
+    const uint32_t programIndex              = transformOptions.permutationIndex;
 
-    // When linking libraries, use the program's own pipeline cache if monolithic pipelines are not
-    // to be created, otherwise there is effectively a merge to global pipeline cache happening.
+    // When linking libraries, use the program's own pipeline cache if merge to global pipeline
+    // cache is disabled, otherwise there is effectively a merge to global cache happening.
     vk::PipelineCacheAccess programPipelineCache;
     vk::PipelineCacheAccess *linkPipelineCache = pipelineCache;
-    if (!contextVk->getFeatures().preferGlobalPipelineCache.enabled &&
-        !contextVk->getFeatures().preferMonolithicPipelinesOverLibraries.enabled)
+    if (mProgramPipelineCache.valid() &&
+        !contextVk->getFeatures().mergeProgramPipelineCachesToGlobalCache.enabled)
     {
-        // No synchronization necessary since mPipelineCache is internally synchronized.
-        programPipelineCache.init(&mPipelineCache, nullptr);
+        // No synchronization necessary since mProgramPipelineCache is internally synchronized.
+        programPipelineCache.init(&mProgramPipelineCache,
+                                  contextVk->getRenderer()->getPipelineBinariesCache(), nullptr);
         linkPipelineCache = &programPipelineCache;
     }
 
@@ -1691,10 +1752,8 @@ angle::Result ProgramExecutableVk::createLinkedGraphicsPipeline(
     // asynchronously.
     if (contextVk->getFeatures().preferMonolithicPipelinesOverLibraries.enabled)
     {
-        vk::SpecializationConstants specConsts = MakeSpecConsts(transformOptions, desc);
-
         mGraphicsProgramInfos[programIndex].getShaderProgram().createMonolithicPipelineCreationTask(
-            contextVk, pipelineCache, desc, getPipelineLayout(), specConsts, *pipelineOut);
+            contextVk, pipelineCache, desc, getPipelineLayout(), *pipelineOut);
     }
 
     return angle::Result::Continue;
@@ -2104,7 +2163,10 @@ angle::Result ProgramExecutableVk::updateUniformsAndXfbDescInfo(
     ANGLE_TRY(updateUniformsAndXfbDescriptorSet(context, currentFrameCount, updateBuilder,
                                                 currentUniformBuffer, &newSharedCacheKey));
 
-    if (newSharedCacheKey)
+    // If transform feedback is inactive or paused, updateUniformsAndXfb (via
+    // updateTransformFeedbackDescriptorDesc) will bind emptyBuffer, so there is no need to register
+    // the new descriptor set cache key with the actual transform feedback buffers.
+    if (newSharedCacheKey && activeUnpaused)
     {
         transformFeedbackVk->onNewDescriptorSet(*getExecutable(), newSharedCacheKey);
     }
@@ -2211,9 +2273,10 @@ void ProgramExecutableVk::updateShaderResourcesWithSharedCacheKey(
     }
 }
 
+template <typename CommandBufferHelperT>
 angle::Result ProgramExecutableVk::updateShaderResourcesDescInfo(
     ContextVk *contextVk,
-    vk::CommandBufferHelperCommon *commandBufferHelper,
+    CommandBufferHelperT *commandBufferHelper,
     const FramebufferVk *framebufferVk,
     const gl::BufferVector &shaderStorageBufferBindings,
     const gl::BufferVector &atomicCounterBufferBindings,
@@ -2242,18 +2305,9 @@ angle::Result ProgramExecutableVk::updateShaderResourcesDescInfo(
     // Update input attachments first since it could change descriptor counts
     if (hasFramebufferFetch)
     {
-        // Update writeDescriptorDescs with inputAttachments
-        mShaderResourceWriteDescriptorDescs.updateInputAttachments(*executable, mVariableInfoMap,
-                                                                   framebufferVk);
-
-        // Total descriptor count could have changed, resize DescriptorSetDescBuilder
-        mShaderResourceDescriptorDescBuilder.resize(
-            mShaderResourceWriteDescriptorDescs.getTotalDescriptorCount());
-
-        // Update DescriptorSetDescBuilder with inputAttachments
         ANGLE_TRY(mShaderResourceDescriptorDescBuilder.updateInputAttachments(
             contextVk, *executable, mVariableInfoMap, framebufferVk,
-            mShaderResourceWriteDescriptorDescs));
+            mShaderResourceWriteDescriptorDescs, &mCurrentInputAttachmentsMask));
     }
 
     if (hasStorageBuffers)
@@ -2305,6 +2359,34 @@ angle::Result ProgramExecutableVk::updateShaderResourcesDescInfo(
 
     return angle::Result::Continue;
 }
+
+template angle::Result ProgramExecutableVk::updateShaderResourcesDescInfo<
+    vk::RenderPassCommandBufferHelper>(ContextVk *contextVk,
+                                       vk::RenderPassCommandBufferHelper *commandBufferHelper,
+                                       const FramebufferVk *framebufferVk,
+                                       const gl::BufferVector &shaderStorageBufferBindings,
+                                       const gl::BufferVector &atomicCounterBufferBindings,
+                                       const VkPhysicalDeviceLimits &limits,
+                                       const vk::BufferHelper &emptyBuffer,
+                                       const GLbitfield memoryBarrierBits,
+                                       const gl::ActiveTextureArray<TextureVk *> &activeImages,
+                                       const std::vector<gl::ImageUnit> &imageUnits,
+                                       uint32_t currentFrameCount,
+                                       UpdateDescriptorSetsBuilder *updateBuilder);
+template angle::Result
+ProgramExecutableVk::updateShaderResourcesDescInfo<vk::OutsideRenderPassCommandBufferHelper>(
+    ContextVk *contextVk,
+    vk::OutsideRenderPassCommandBufferHelper *commandBufferHelper,
+    const FramebufferVk *framebufferVk,
+    const gl::BufferVector &shaderStorageBufferBindings,
+    const gl::BufferVector &atomicCounterBufferBindings,
+    const VkPhysicalDeviceLimits &limits,
+    const vk::BufferHelper &emptyBuffer,
+    const GLbitfield memoryBarrierBits,
+    const gl::ActiveTextureArray<TextureVk *> &activeImages,
+    const std::vector<gl::ImageUnit> &imageUnits,
+    uint32_t currentFrameCount,
+    UpdateDescriptorSetsBuilder *updateBuilder);
 
 template <typename CommandBufferT>
 angle::Result ProgramExecutableVk::bindDescriptorSets(
@@ -2429,7 +2511,8 @@ angle::Result ProgramExecutableVk::updateUniforms(vk::Context *context,
         if (mDefaultUniformBlocksDirty[shaderType])
         {
             const angle::MemoryBuffer &uniformData = mDefaultUniformBlocks[shaderType]->uniformData;
-            memcpy(&bufferData[offsets[shaderType]], uniformData.data(), uniformData.size());
+            ANGLE_UNSAFE_TODO(
+                memcpy(&bufferData[offsets[shaderType]], uniformData.data(), uniformData.size()));
             mDefaultUniformDynamicDescriptorOffsets[offsetIndex] =
                 static_cast<uint32_t>(bufferOffset + offsets[shaderType]);
             mDefaultUniformBlocksDirty.reset(shaderType);
@@ -2457,10 +2540,14 @@ angle::Result ProgramExecutableVk::updateUniforms(vk::Context *context,
         vk::SharedDescriptorSetCacheKey newSharedCacheKey;
         ANGLE_TRY(updateUniformsAndXfbDescriptorSet(context, currentFrame, updateBuilder,
                                                     defaultUniformBuffer, &newSharedCacheKey));
+        // If transform feedback is inactive or paused, updateUniformsAndXfb (via
+        // updateTransformFeedbackDescriptorDesc) will bind emptyBuffer, so there is no need to
+        // register the new descriptor set cache key with the actual transform feedback buffers.
         if (newSharedCacheKey)
         {
             if (mExecutable->hasTransformFeedbackOutput() &&
-                context->getFeatures().emulateTransformFeedback.enabled)
+                context->getFeatures().emulateTransformFeedback.enabled &&
+                isTransformFeedbackActiveUnpaused)
             {
                 transformFeedbackVk->onNewDescriptorSet(*mExecutable, newSharedCacheKey);
             }

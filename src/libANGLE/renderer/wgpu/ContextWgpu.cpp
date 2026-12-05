@@ -7,11 +7,8 @@
 //    Implements the class methods for ContextWgpu.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_libc_calls
-#endif
-
 #include "libANGLE/renderer/wgpu/ContextWgpu.h"
+#include "common/unsafe_buffers.h"
 
 #include "common/PackedEnums.h"
 #include "common/debug.h"
@@ -19,7 +16,6 @@
 #include "compiler/translator/wgsl/OutputUniformBlocks.h"
 #include "libANGLE/Context.h"
 #include "libANGLE/Error.h"
-#include "libANGLE/renderer/OverlayImpl.h"
 #include "libANGLE/renderer/wgpu/BufferWgpu.h"
 #include "libANGLE/renderer/wgpu/CompilerWgpu.h"
 #include "libANGLE/renderer/wgpu/DisplayWgpu.h"
@@ -96,7 +92,16 @@ ContextWgpu::~ContextWgpu() {}
 
 void ContextWgpu::onDestroy(const gl::Context *context)
 {
+    mIncompleteTextures.onDestroy(context);
     mImageLoadContext = {};
+}
+
+angle::Result ContextWgpu::getIncompleteTexture(const gl::Context *context,
+                                                gl::TextureType type,
+                                                gl::SamplerFormat format,
+                                                gl::Texture **textureOut)
+{
+    return mIncompleteTextures.getIncompleteTexture(context, type, format, nullptr, textureOut);
 }
 
 angle::Result ContextWgpu::initialize(const angle::ImageLoadContext &imageLoadContext)
@@ -124,7 +129,7 @@ angle::Result ContextWgpu::initialize(const angle::ImageLoadContext &imageLoadCo
         wgpu->deviceCreateBindGroupLayout(getDevice().get(), &driverUniformsBindGroupLayoutDesc));
 
     // Driver uniforms should be set to 0 for later memcmp.
-    memset(&mDriverUniforms, 0, sizeof(mDriverUniforms));
+    ANGLE_UNSAFE_TODO(memset(&mDriverUniforms, 0, sizeof(mDriverUniforms)));
 
     return angle::Result::Continue;
 }
@@ -248,6 +253,12 @@ angle::Result ContextWgpu::getCurrentCommandEncoder(webgpu::RenderPassClosureRea
     ensureCommandEncoderCreated();
     *outHandle = mCurrentCommandEncoder;
     return angle::Result::Continue;
+}
+
+webgpu::CommandEncoderHandle ContextWgpu::getOutsideRenderPassCommandEncoder()
+{
+    ensureCommandEncoderCreated();
+    return mCurrentCommandEncoder;
 }
 
 angle::Result ContextWgpu::finish(const gl::Context *context)
@@ -744,6 +755,7 @@ angle::Result ContextWgpu::syncState(const gl::Context *context,
             case gl::state::DIRTY_BIT_DEPTH_TEST_ENABLED:
                 // Enabled and func get combined into one state in WebGPU. Only sync it once.
                 iter.setLaterBit(gl::state::DIRTY_BIT_DEPTH_FUNC);
+                iter.setLaterBit(gl::state::DIRTY_BIT_DEPTH_MASK);
                 break;
             case gl::state::DIRTY_BIT_DEPTH_FUNC:
                 if (mRenderPipelineDesc.setDepthFunc(
@@ -754,6 +766,12 @@ angle::Result ContextWgpu::syncState(const gl::Context *context,
                 }
                 break;
             case gl::state::DIRTY_BIT_DEPTH_MASK:
+                if (mRenderPipelineDesc.setDepthWriteEnabled(
+                        glState.getDepthStencilState().depthTest &&
+                        glState.getDepthStencilState().depthMask))
+                {
+                    invalidateCurrentRenderPipeline();
+                }
                 break;
             case gl::state::DIRTY_BIT_STENCIL_TEST_ENABLED:
                 // Changing the state of stencil test affects both the front and back funcs, which
@@ -890,6 +908,7 @@ angle::Result ContextWgpu::syncState(const gl::Context *context,
                 break;
             case gl::state::DIRTY_BIT_PROGRAM_BINDING:
             case gl::state::DIRTY_BIT_PROGRAM_EXECUTABLE:
+                updatePipelineColorMasks();
                 invalidateCurrentRenderPipeline();
                 iter.setLaterBit(gl::state::DIRTY_BIT_TEXTURE_BINDINGS);
                 break;
@@ -914,8 +933,6 @@ angle::Result ContextWgpu::syncState(const gl::Context *context,
                 break;
             case gl::state::DIRTY_BIT_SAMPLE_ALPHA_TO_ONE:
                 break;
-            case gl::state::DIRTY_BIT_COVERAGE_MODULATION:
-                break;
             case gl::state::DIRTY_BIT_FRAMEBUFFER_SRGB_WRITE_CONTROL_MODE:
                 break;
             case gl::state::DIRTY_BIT_CURRENT_VALUES:
@@ -926,19 +943,16 @@ angle::Result ContextWgpu::syncState(const gl::Context *context,
                 break;
             case gl::state::DIRTY_BIT_PATCH_VERTICES:
                 break;
+            case gl::state::DIRTY_BIT_CLIP_CONTROL:
+                // Driver uniforms are calculated using the clip control state.
+                invalidateDriverUniforms();
+                break;
             case gl::state::DIRTY_BIT_EXTENDED:
             {
-                for (auto extendedIter    = extendedDirtyBits.begin(),
-                          extendedEndIter = extendedDirtyBits.end();
-                     extendedIter != extendedEndIter; ++extendedIter)
+                for (size_t extendedDirtyBit : extendedDirtyBits)
                 {
-                    const size_t extendedDirtyBit = *extendedIter;
                     switch (extendedDirtyBit)
                     {
-                        case gl::state::EXTENDED_DIRTY_BIT_CLIP_CONTROL:
-                            // Driver uniforms are calculated using the clip control state.
-                            invalidateDriverUniforms();
-                            break;
                         case gl::state::EXTENDED_DIRTY_BIT_CLIP_DISTANCES:
                             // Driver uniforms include the clip distances.
                             invalidateDriverUniforms();
@@ -985,27 +999,25 @@ angle::Result ContextWgpu::syncState(const gl::Context *context,
 
 void ContextWgpu::updatePipelineColorMasks()
 {
-
     FramebufferWgpu *framebufferWgpu      = webgpu::GetImpl(mState.getDrawFramebuffer());
     gl::DrawBufferMask enabledDrawBuffers = framebufferWgpu->getState().getEnabledDrawBuffers();
+
+    const gl::ProgramExecutable *executable = mState.getProgramExecutable();
+    if (executable)
+    {
+        enabledDrawBuffers &= executable->getActiveOutputVariablesMask();
+    }
 
     bool changed = false;
 
     const gl::BlendStateExt &blendStateExt = mState.getBlendStateExt();
     for (size_t i = 0; i < blendStateExt.getDrawBufferCount(); i++)
     {
-        bool r, g, b, a;
+        // Disabled/inactive draw buffers have their color mask set to 0.
+        bool r = 0, g = 0, b = 0, a = 0;
         if (enabledDrawBuffers.test(i))
         {
             blendStateExt.getColorMaskIndexed(i, &r, &g, &b, &a);
-        }
-        else
-        {
-            // Disabled draw buffers just have their color mask set to 0.
-            r = 0;
-            g = 0;
-            b = 0;
-            a = 0;
         }
         changed = mRenderPipelineDesc.setColorWriteMask(i, r, g, b, a) || changed;
     }
@@ -1144,11 +1156,6 @@ SemaphoreImpl *ContextWgpu::createSemaphore()
     return nullptr;
 }
 
-OverlayImpl *ContextWgpu::createOverlay(const gl::OverlayState &state)
-{
-    return new OverlayImpl(state);
-}
-
 angle::Result ContextWgpu::dispatchCompute(const gl::Context *context,
                                            GLuint numGroupsX,
                                            GLuint numGroupsY,
@@ -1185,11 +1192,8 @@ void ContextWgpu::handleError(GLenum errorCode,
 
 angle::Result ContextWgpu::startRenderPass(const webgpu::PackedRenderPassDescriptor &desc)
 {
-    const DawnProcTable *wgpu = webgpu::GetProcs(this);
-
-    ensureCommandEncoderCreated();
-
-    mCurrentRenderPass = webgpu::CreateRenderPass(wgpu, mCurrentCommandEncoder, desc);
+    ASSERT(!mCurrentRenderPassDesc.has_value());
+    mCurrentRenderPassDesc = desc;
     mDirtyBits |= mNewRenderPassDirtyBits;
 
     return angle::Result::Continue;
@@ -1197,22 +1201,25 @@ angle::Result ContextWgpu::startRenderPass(const webgpu::PackedRenderPassDescrip
 
 angle::Result ContextWgpu::endRenderPass(webgpu::RenderPassClosureReason closureReason)
 {
-    if (mCurrentRenderPass)
+    if (mCurrentRenderPassDesc.has_value())
     {
         const DawnProcTable *wgpu = webgpu::GetProcs(this);
 
         const char *reasonText = kRenderPassClosureReason[closureReason];
         ASSERT(reasonText);
 
+        ensureCommandEncoderCreated();
+        webgpu::RenderPassEncoderHandle renderPass =
+            webgpu::CreateRenderPass(wgpu, mCurrentCommandEncoder, *mCurrentRenderPassDesc);
+
         if (mCommandBuffer.hasCommands())
         {
-            ANGLE_WGPU_SCOPED_DEBUG_TRY(this,
-                                        mCommandBuffer.recordCommands(wgpu, mCurrentRenderPass));
+            ANGLE_WGPU_SCOPED_DEBUG_TRY(this, mCommandBuffer.recordCommands(wgpu, renderPass));
             mCommandBuffer.clear();
         }
 
-        wgpu->renderPassEncoderEnd(mCurrentRenderPass.get());
-        mCurrentRenderPass = nullptr;
+        wgpu->renderPassEncoderEnd(renderPass.get());
+        mCurrentRenderPassDesc.reset();
     }
 
     mDirtyBits.set(DIRTY_BIT_RENDER_PASS);
@@ -1251,8 +1258,15 @@ angle::Result ContextWgpu::setupDraw(const gl::Context *context,
     }
 
     ProgramExecutableWgpu *executableWgpu = webgpu::GetImpl(mState.getProgramExecutable());
-    if (executableWgpu->checkDirtyUniforms() || executableWgpu->hasDirtySamplerBindings())
+    if (executableWgpu->checkDirtyUniforms())
     {
+        mDirtyBits.set(DIRTY_BIT_BIND_GROUPS);
+    }
+    if (executableWgpu->hasDirtySamplerBindings())
+    {
+        // Update the sampler and texture bind group before processing dirty bits so
+        // DIRTY_BIT_BIND_GROUPS picks up the updated bind group.
+        ANGLE_TRY(executableWgpu->updateSamplerAndTextureBindGroup(context, this));
         mDirtyBits.set(DIRTY_BIT_BIND_GROUPS);
     }
 
@@ -1398,13 +1412,14 @@ angle::Result ContextWgpu::handleDirtyViewport(DirtyBits::Iterator *dirtyBitsIte
 
     // This clamping should be done by the front end. WebGPU requires values in this range.
     ASSERT(depthMin >= 0 && depthMin <= 1);
-    ASSERT(depthMin >= 0 && depthMin <= 1);
+    ASSERT(depthMax >= 0 && depthMax <= 1);
 
     // WebGPU requires that the maxDepth is at least minDepth. WebGL requires the same but core GL
-    // ES does not.
+    // ES does not. Swap an inverted depth range here; the vertex shader compensates by flipping
+    // gl_Position.z when the driver uniform depth range has near > far.
     if (depthMin > depthMax)
     {
-        UNIMPLEMENTED();
+        std::swap(depthMin, depthMax);
     }
 
     bool isDefaultViewport = (clampedViewport == framebufferRect) && depthMin == 0 && depthMax == 1;
@@ -1558,9 +1573,8 @@ angle::Result ContextWgpu::handleDirtyBindGroups(DirtyBits::Iterator *dirtyBitsI
     ANGLE_TRY(executableWgpu->updateUniformsAndGetBindGroup(this, &defaultUniformBindGroup));
     mCommandBuffer.setBindGroup(sh::kDefaultUniformBlockBindGroup, defaultUniformBindGroup);
 
-    webgpu::BindGroupHandle samplerAndTextureBindGroup;
-    ANGLE_TRY(executableWgpu->getSamplerAndTextureBindGroup(this, &samplerAndTextureBindGroup));
-    mCommandBuffer.setBindGroup(sh::kTextureAndSamplerBindGroup, samplerAndTextureBindGroup);
+    mCommandBuffer.setBindGroup(sh::kTextureAndSamplerBindGroup,
+                                executableWgpu->getSamplerAndTextureBindGroup());
 
     // Creating the driver uniform bind group is handled by handleDirtyDriverUniforms().
     mCommandBuffer.setBindGroup(sh::kDriverUniformBindGroup, mDriverUniformsBindGroup);
@@ -1606,13 +1620,14 @@ angle::Result ContextWgpu::handleDirtyDriverUniforms(DirtyBits::Iterator *dirtyB
         (alphaToCoverage << sh::vk::kDriverUniformsMiscAlphaToCoverageOffset);
 
     // If no change to driver uniforms, return early.
-    if (memcmp(&newDriverUniforms, &mDriverUniforms, sizeof(DriverUniforms)) == 0)
+    if (ANGLE_UNSAFE_TODO(memcmp(&newDriverUniforms, &mDriverUniforms, sizeof(DriverUniforms))) ==
+        0)
     {
         return angle::Result::Continue;
     }
 
     // Cache the uniforms so we can check for changes later.
-    memcpy(&mDriverUniforms, &newDriverUniforms, sizeof(DriverUniforms));
+    ANGLE_UNSAFE_TODO(memcpy(&mDriverUniforms, &newDriverUniforms, sizeof(DriverUniforms)));
 
     // Upload the new driver uniforms to a new GPU buffer.
     webgpu::BufferHelper driverUniformBuffer;
@@ -1624,7 +1639,7 @@ angle::Result ContextWgpu::handleDirtyDriverUniforms(DirtyBits::Iterator *dirtyB
     ASSERT(driverUniformBuffer.valid());
 
     uint8_t *bufferData = driverUniformBuffer.getMapWritePointer(0, sizeof(DriverUniforms));
-    memcpy(bufferData, &mDriverUniforms, sizeof(DriverUniforms));
+    ANGLE_UNSAFE_TODO(memcpy(bufferData, &mDriverUniforms, sizeof(DriverUniforms)));
 
     ANGLE_TRY(driverUniformBuffer.unmap());
 

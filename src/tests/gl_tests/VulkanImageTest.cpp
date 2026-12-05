@@ -6,13 +6,10 @@
 
 // VulkanImageTest.cpp : Tests of EGL_ANGLE_vulkan_image & GL_ANGLE_vulkan_image extensions.
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "test_utils/ANGLETest.h"
 
 #include "common/debug.h"
+#include "common/span.h"
 #include "test_utils/VulkanHelper.h"
 #include "test_utils/angle_test_instantiate.h"
 #include "test_utils/gl_raii.h"
@@ -52,6 +49,9 @@ class VulkanImageTest : public ANGLETest<>
     }
 };
 
+class VulkanRGB565Test : public VulkanImageTest
+{};
+
 class VulkanMemoryTest : public ANGLETest<>
 {
   protected:
@@ -59,18 +59,36 @@ class VulkanMemoryTest : public ANGLETest<>
 
     bool compatibleMemorySizesForDeviceOOMTest(VkPhysicalDevice physicalDevice,
                                                VkDeviceSize *totalDeviceMemorySizeOut);
+};
 
-    angle::VulkanPerfCounters getPerfCounters()
+class VulkanMemoryBlockGrowthTest : public ANGLETest<>
+{
+  protected:
+    // Creates an RGBA8 texture filled with |color|, or with the contents of the bound
+    // GL_PIXEL_UNPACK_BUFFER if |color| is nullptr.
+    void createTexture(GLTexture &texture, GLsizei width, GLsizei height, const GLColor *color)
     {
-        if (mIndexMap.empty())
+        std::vector<GLColor> data;
+        if (color != nullptr)
         {
-            mIndexMap = BuildCounterNameToIndexMap();
+            data.assign(static_cast<size_t>(width) * height, *color);
         }
-
-        return GetPerfCounters(mIndexMap);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
+                        color != nullptr ? data.data() : nullptr);
+        EXPECT_GL_NO_ERROR();
     }
 
-    CounterNameToIndexMap mIndexMap;
+    void verifyTexture(GLTexture &texture, GLsizei width, GLsizei height, const GLColor &color)
+    {
+        GLFramebuffer fbo;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+        EXPECT_PIXEL_RECT_EQ(0, 0, width, height, color);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
 };
 
 bool VulkanMemoryTest::compatibleMemorySizesForDeviceOOMTest(VkPhysicalDevice physicalDevice,
@@ -84,15 +102,16 @@ bool VulkanMemoryTest::compatibleMemorySizesForDeviceOOMTest(VkPhysicalDevice ph
 
     *totalDeviceMemorySizeOut                 = 0;
     uint32_t heapsWithoutLocalDeviceMemoryBit = 0;
-    for (uint32_t i = 0; i < memoryProperties.memoryHeapCount; i++)
+    for (const VkMemoryHeap &heap :
+         Span(memoryProperties.memoryHeaps).first(memoryProperties.memoryHeapCount))
     {
-        if ((memoryProperties.memoryHeaps[i].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0)
+        if ((heap.flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0)
         {
             heapsWithoutLocalDeviceMemoryBit++;
         }
         else
         {
-            *totalDeviceMemorySizeOut += memoryProperties.memoryHeaps[i].size;
+            *totalDeviceMemorySizeOut += heap.size;
         }
     }
 
@@ -155,26 +174,16 @@ TEST_P(VulkanImageTest, DeviceVulkan)
         EXPECT_EGL_TRUE(
             eglQueryDeviceAttribEXT(device, EGL_VULKAN_DEVICE_EXTENSIONS_ANGLE, &result));
         const char *const *extensions = reinterpret_cast<const char *const *>(result);
-        EXPECT_NE(extensions, nullptr);
-        int extension_count = 0;
-        while (extensions[extension_count])
-        {
-            extension_count++;
-        }
-        EXPECT_NE(extension_count, 0);
+        ASSERT_NE(extensions, nullptr);
+        EXPECT_NE(extensions[0], nullptr);
     }
 
     {
         EXPECT_EGL_TRUE(
             eglQueryDeviceAttribEXT(device, EGL_VULKAN_INSTANCE_EXTENSIONS_ANGLE, &result));
         const char *const *extensions = reinterpret_cast<const char *const *>(result);
-        EXPECT_NE(extensions, nullptr);
-        int extension_count = 0;
-        while (extensions[extension_count])
-        {
-            extension_count++;
-        }
-        EXPECT_NE(extension_count, 0);
+        ASSERT_NE(extensions, nullptr);
+        EXPECT_NE(extensions[0], nullptr);
     }
 
     EXPECT_EGL_TRUE(eglQueryDeviceAttribEXT(device, EGL_VULKAN_FEATURES_ANGLE, &result));
@@ -556,6 +565,173 @@ TEST_P(VulkanImageTest, ClientBufferWithDraw)
 
     ANGLE_GL_PROGRAM(drawGreen, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
     drawQuad(drawGreen, essl1_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
+
+    EXPECT_GL_NO_ERROR();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    framebuffer.reset();
+    texture.reset();
+
+    glFinish();
+
+    EXPECT_EGL_TRUE(eglDestroyImageKHR(display, eglImage));
+    vkDestroyImage(helper.getDevice(), vkImage, nullptr);
+    vkFreeMemory(helper.getDevice(), vkDeviceMemory, nullptr);
+}
+
+// Test importing VkImage with eglCreateImageKHR with RGB565, drawing and updating the texture.
+TEST_P(VulkanRGB565Test, ClientBufferWithDraw)
+{
+    EGLWindow *window  = getEGLWindow();
+    EGLDisplay display = window->getDisplay();
+
+    ANGLE_SKIP_TEST_IF(!IsEGLDisplayExtensionEnabled(display, "EGL_ANGLE_vulkan_image"));
+
+    VulkanHelper helper;
+    helper.initializeFromANGLE();
+
+    constexpr VkImageUsageFlags kDefaultImageUsageFlags =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+
+    VkImage vkImage                   = VK_NULL_HANDLE;
+    VkDeviceMemory vkDeviceMemory     = VK_NULL_HANDLE;
+    VkDeviceSize deviceSize           = 0u;
+    VkImageCreateInfo imageCreateInfo = {};
+
+    VkResult result = VK_SUCCESS;
+    result = helper.createImage2D(VK_FORMAT_R5G6B5_UNORM_PACK16, 0, kDefaultImageUsageFlags,
+                                  {kWidth, kHeight, 1}, &vkImage, &vkDeviceMemory, &deviceSize,
+                                  &imageCreateInfo);
+    EXPECT_EQ(result, VK_SUCCESS);
+    EXPECT_EQ(imageCreateInfo.sType, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+
+    uint64_t info    = reinterpret_cast<uint64_t>(&imageCreateInfo);
+    EGLint attribs[] = {
+        EGL_VULKAN_IMAGE_CREATE_INFO_HI_ANGLE,
+        static_cast<EGLint>((info >> 32) & 0xffffffff),
+        EGL_VULKAN_IMAGE_CREATE_INFO_LO_ANGLE,
+        static_cast<EGLint>(info & 0xffffffff),
+        EGL_NONE,
+    };
+    EGLImageKHR eglImage = eglCreateImageKHR(display, EGL_NO_CONTEXT, EGL_VULKAN_IMAGE_ANGLE,
+                                             reinterpret_cast<EGLClientBuffer>(&vkImage), attribs);
+    EXPECT_NE(eglImage, EGL_NO_IMAGE_KHR);
+
+    GLTexture texture;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, eglImage);
+
+    GLuint textures[1] = {texture};
+    GLenum layouts[1]  = {GL_NONE};
+    glAcquireTexturesANGLE(1, textures, layouts);
+
+    GLFramebuffer framebuffer;
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    glViewport(0, 0, kWidth, kHeight);
+    // Clear framebuffer with white.
+    glClearColor(1.f, 1.f, 1.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // Draw red to the texture.
+    ANGLE_GL_PROGRAM(drawRed, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    drawQuad(drawRed, essl1_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight, GLColor::red);
+
+    // Copy cyan to one half of the image.
+    std::vector<uint16_t> cyanBlock(kWidth * kHeight, 0x7FF);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, kHeight / 2, GL_RGB, GL_UNSIGNED_SHORT_5_6_5,
+                    cyanBlock.data());
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight / 2, GLColor::cyan);
+    EXPECT_PIXEL_RECT_EQ(0, kHeight / 2, kWidth, kHeight / 2, GLColor::red);
+
+    // Copy yellow to one half of the image.
+    std::vector<GLColorRGB> yellowBlock(kWidth * kHeight, GLColorRGB::yellow);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth / 2, kHeight, GL_RGB, GL_UNSIGNED_BYTE,
+                    yellowBlock.data());
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWidth / 2, kHeight, GLColor::yellow);
+    EXPECT_PIXEL_RECT_EQ(kWidth / 2, 0, kWidth / 2, kHeight / 2, GLColor::cyan);
+    EXPECT_PIXEL_RECT_EQ(kWidth / 2, kHeight / 2, kWidth / 2, kHeight / 2, GLColor::red);
+
+    EXPECT_GL_NO_ERROR();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    framebuffer.reset();
+    texture.reset();
+
+    glFinish();
+
+    EXPECT_EGL_TRUE(eglDestroyImageKHR(display, eglImage));
+    vkDestroyImage(helper.getDevice(), vkImage, nullptr);
+    vkFreeMemory(helper.getDevice(), vkDeviceMemory, nullptr);
+}
+
+// Test importing a preinitialized VkImage with eglCreateImageKHR and blending to make sure the
+// contents of the image are not discarded.
+TEST_P(VulkanImageTest, ClientBufferPreInitializedAndBlend)
+{
+    EGLWindow *window  = getEGLWindow();
+    EGLDisplay display = window->getDisplay();
+
+    ANGLE_SKIP_TEST_IF(!IsEGLDisplayExtensionEnabled(display, "EGL_ANGLE_vulkan_image"));
+
+    VulkanHelper helper;
+    helper.initializeFromANGLE();
+
+    constexpr VkImageUsageFlags kDefaultImageUsageFlags =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+
+    VkImage vkImage                   = VK_NULL_HANDLE;
+    VkDeviceMemory vkDeviceMemory     = VK_NULL_HANDLE;
+    VkDeviceSize deviceSize           = 0u;
+    VkImageCreateInfo imageCreateInfo = {};
+
+    VkResult result = VK_SUCCESS;
+    result = helper.createImage2D(VK_FORMAT_R8G8B8A8_UNORM, 0, kDefaultImageUsageFlags,
+                                  {kWidth, kHeight, 1}, &vkImage, &vkDeviceMemory, &deviceSize,
+                                  &imageCreateInfo);
+    EXPECT_EQ(result, VK_SUCCESS);
+    EXPECT_EQ(imageCreateInfo.sType, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+
+    // Preinitialize the image
+    helper.writePixels(vkImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_FORMAT_R8G8B8A8_UNORM, {0, 0, 0},
+                       {1, 1, 1}, static_cast<const void *>(&GLColor::red), sizeof(GLColor));
+
+    uint64_t info    = reinterpret_cast<uint64_t>(&imageCreateInfo);
+    EGLint attribs[] = {
+        EGL_VULKAN_IMAGE_CREATE_INFO_HI_ANGLE,
+        static_cast<EGLint>((info >> 32) & 0xffffffff),
+        EGL_VULKAN_IMAGE_CREATE_INFO_LO_ANGLE,
+        static_cast<EGLint>(info & 0xffffffff),
+        EGL_NONE,
+    };
+    EGLImageKHR eglImage = eglCreateImageKHR(display, EGL_NO_CONTEXT, EGL_VULKAN_IMAGE_ANGLE,
+                                             reinterpret_cast<EGLClientBuffer>(&vkImage), attribs);
+    EXPECT_NE(eglImage, EGL_NO_IMAGE_KHR);
+
+    GLTexture texture;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, eglImage);
+
+    GLuint textures[1] = {texture};
+    GLenum layouts[1]  = {expectedGLLayoutAfterTransfer(helper)};
+    glAcquireTexturesANGLE(1, textures, layouts);
+
+    GLFramebuffer framebuffer;
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    ANGLE_GL_PROGRAM(drawGreen, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    drawQuad(drawGreen, essl1_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::yellow);
 
     EXPECT_GL_NO_ERROR();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -931,9 +1107,179 @@ TEST_P(VulkanMemoryTest, AllocateBufferAfterFreeing2DGarbageWhenDeviceOOM)
     EXPECT_GL_NO_ERROR();
 }
 
+// Test importing VkImage with VK_FORMAT_R5G6B5_UNORM_PACK16 when ForceFallbackFormat is enabled.
+// This forces ANGLE to use a fallback format (RGBA8) for internal GLES RGB565 textures,
+// but the imported sibling must still use the actual RGB565 format.
+TEST_P(VulkanRGB565Test, ImportRGB565)
+{
+    EGLWindow *window  = getEGLWindow();
+    EGLDisplay display = window->getDisplay();
+
+    ANGLE_SKIP_TEST_IF(!IsEGLDisplayExtensionEnabled(display, "EGL_ANGLE_vulkan_image"));
+
+    VulkanHelper helper;
+    helper.initializeFromANGLE();
+
+    // Check if VK_FORMAT_R5G6B5_UNORM_PACK16 is supported by the physical device.
+    VkFormatProperties properties;
+    vkGetPhysicalDeviceFormatProperties(helper.getPhysicalDevice(), VK_FORMAT_R5G6B5_UNORM_PACK16,
+                                        &properties);
+    ANGLE_SKIP_TEST_IF(!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT));
+
+    constexpr VkImageUsageFlags kDefaultImageUsageFlags =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+
+    VkImage vkImage                   = VK_NULL_HANDLE;
+    VkDeviceMemory vkDeviceMemory     = VK_NULL_HANDLE;
+    VkDeviceSize deviceSize           = 0u;
+    VkImageCreateInfo imageCreateInfo = {};
+
+    VkResult result = VK_SUCCESS;
+    result = helper.createImage2D(VK_FORMAT_R5G6B5_UNORM_PACK16, 0, kDefaultImageUsageFlags,
+                                  {kWidth, kHeight, 1}, &vkImage, &vkDeviceMemory, &deviceSize,
+                                  &imageCreateInfo);
+    EXPECT_EQ(result, VK_SUCCESS);
+    EXPECT_EQ(imageCreateInfo.sType, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+
+    uint64_t info    = reinterpret_cast<uint64_t>(&imageCreateInfo);
+    EGLint attribs[] = {
+        EGL_VULKAN_IMAGE_CREATE_INFO_HI_ANGLE,
+        static_cast<EGLint>((info >> 32) & 0xffffffff),
+        EGL_VULKAN_IMAGE_CREATE_INFO_LO_ANGLE,
+        static_cast<EGLint>(info & 0xffffffff),
+        EGL_NONE,
+    };
+    EGLImageKHR eglImage = eglCreateImageKHR(display, EGL_NO_CONTEXT, EGL_VULKAN_IMAGE_ANGLE,
+                                             reinterpret_cast<EGLClientBuffer>(&vkImage), attribs);
+    EXPECT_NE(eglImage, EGL_NO_IMAGE_KHR);
+
+    // Create a custom FBO with RGBA8 attachment for rendering to avoid 16x16 window limits.
+    GLTexture colorTex;
+    glBindTexture(GL_TEXTURE_2D, colorTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kWidth, kHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 nullptr);
+
+    GLFramebuffer framebuffer;
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTex, 0);
+    EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    // Set up the imported RGB565 texture.
+    GLTexture texture;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, eglImage);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    GLuint textures[1] = {texture};
+    GLenum layouts[1]  = {GL_NONE};
+    glAcquireTexturesANGLE(1, textures, layouts);
+
+    // Fill the texture with red color (0xF800 in RGB565).
+    std::vector<GLushort> pixels(kWidth * kHeight, 0xF800);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, kHeight, GL_RGB, GL_UNSIGNED_SHORT_5_6_5,
+                    pixels.data());
+    EXPECT_GL_NO_ERROR();
+
+    // Draw a quad to our FBO sampling from the imported texture.
+    ANGLE_GL_PROGRAM(drawTex2D, essl1_shaders::vs::Texture2D(), essl1_shaders::fs::Texture2D());
+    glUseProgram(drawTex2D);
+
+    glViewport(0, 0, kWidth, kHeight);
+    glClearColor(0.f, 0.f, 1.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    drawQuad(drawTex2D, essl1_shaders::PositionAttrib(), 0.5f);
+    EXPECT_GL_NO_ERROR();
+
+    // Verify the FBO is now red.
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight, GLColor::red);
+
+    // Release the texture before destroying the image.
+    glReleaseTexturesANGLE(1, textures, layouts);
+
+    EXPECT_GL_NO_ERROR();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    framebuffer.reset();
+    colorTex.reset();
+    texture.reset();
+
+    glFinish();
+
+    EXPECT_EGL_TRUE(eglDestroyImageKHR(display, eglImage));
+    vkDestroyImage(helper.getDevice(), vkImage, nullptr);
+    vkFreeMemory(helper.getDevice(), vkDeviceMemory, nullptr);
+}
+
+// Test that buffers whose sizes land in each step of the buffer block growth (initial block, 2MB
+// and 4MB blocks, default block, dedicated memory) keep their contents, also after they are freed
+// and allocated again. Texture uploads from client memory use staging buffers from the same pools.
+TEST_P(VulkanMemoryBlockGrowthTest, BuffersOfIncreasingSize)
+{
+    // RGBA8 sizes: 256KB, 1.5MB, 3MB, 3MB and 6MB.
+    struct Size
+    {
+        GLsizei width;
+        GLsizei height;
+    };
+    constexpr std::array<Size, 5> kSizes = {{
+        {256, 256},
+        {768, 512},
+        {1024, 768},
+        {1024, 768},
+        {1536, 1024},
+    }};
+    const std::array<GLColor, 5> kColors = {GLColor::red, GLColor::green, GLColor::blue,
+                                            GLColor::yellow, GLColor::magenta};
+
+    for (int iteration = 0; iteration < 2; ++iteration)
+    {
+        std::array<GLTexture, kSizes.size()> textures;
+        for (size_t i = 0; i < kSizes.size(); ++i)
+        {
+            createTexture(textures[i], kSizes[i].width, kSizes[i].height, &kColors[i]);
+        }
+
+        // Fill buffers of the same sizes, and upload each one into a texture to verify it.
+        std::array<GLBuffer, kSizes.size()> buffers;
+        std::array<GLTexture, kSizes.size()> bufferTextures;
+        for (size_t i = 0; i < kSizes.size(); ++i)
+        {
+            const GLColor &color = kColors[kSizes.size() - 1 - i];
+            std::vector<GLColor> data(static_cast<size_t>(kSizes[i].width) * kSizes[i].height,
+                                      color);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffers[i]);
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, data.size() * sizeof(GLColor), data.data(),
+                         GL_STATIC_DRAW);
+            createTexture(bufferTextures[i], kSizes[i].width, kSizes[i].height, nullptr);
+        }
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+        for (size_t i = 0; i < kSizes.size(); ++i)
+        {
+            verifyTexture(textures[i], kSizes[i].width, kSizes[i].height, kColors[i]);
+            verifyTexture(bufferTextures[i], kSizes[i].width, kSizes[i].height,
+                          kColors[kSizes.size() - 1 - i]);
+        }
+
+        // Free everything and end the frame, so that empty buffer blocks can be pruned before the
+        // next iteration allocates again.
+        swapBuffers();
+    }
+}
+
 // Use this to select which configurations (e.g. which renderer, which GLES major version) these
 // tests should be run against.
-ANGLE_INSTANTIATE_TEST_ES2_AND_ES3(VulkanImageTest);
+ANGLE_INSTANTIATE_TEST_ES2_AND_ES3_AND(VulkanImageTest,
+                                       ES3_VULKAN().enable(Feature::ForceFallbackFormat));
+ANGLE_INSTANTIATE_TEST_ES2_AND_ES3_AND(
+    VulkanRGB565Test,
+    ES3_VULKAN_SWIFTSHADER().enable(Feature::PreferBGR565ToRGB565),
+    ES3_VULKAN().enable(Feature::ForceFallbackFormat),
+    ES3_VULKAN().enable(Feature::PreferBGR565ToRGB565).enable(Feature::ForceFallbackFormat));
 ANGLE_INSTANTIATE_TEST_ES3(VulkanMemoryTest);
+ANGLE_INSTANTIATE_TEST(VulkanMemoryBlockGrowthTest, ES3_VULKAN(), ES3_VULKAN_SWIFTSHADER());
 
 }  // namespace angle

@@ -10,13 +10,10 @@
 #ifndef LIBANGLE_RENDERER_VULKAN_VK_UTILS_H_
 #define LIBANGLE_RENDERER_VULKAN_VK_UTILS_H_
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include <atomic>
 #include <limits>
 #include <queue>
+#include "common/unsafe_buffers.h"
 
 #include "GLSLANG/ShaderLang.h"
 #include "common/FixedVector.h"
@@ -26,6 +23,7 @@
 #include "common/WorkerThread.h"
 #include "common/backtrace_utils.h"
 #include "common/debug.h"
+#include "common/span.h"
 #include "libANGLE/Error.h"
 #include "libANGLE/Observer.h"
 #include "libANGLE/angletypes.h"
@@ -42,7 +40,6 @@
     PROC(Context)                \
     PROC(Framebuffer)            \
     PROC(MemoryObject)           \
-    PROC(Overlay)                \
     PROC(Program)                \
     PROC(ProgramExecutable)      \
     PROC(ProgramPipeline)        \
@@ -58,6 +55,7 @@
 
 namespace egl
 {
+class ThreadSafeDisplay;
 class Display;
 class Image;
 class ShareGroup;
@@ -65,7 +63,6 @@ class ShareGroup;
 
 namespace gl
 {
-class MockOverlay;
 class ProgramExecutable;
 struct RasterizerState;
 struct SwizzleState;
@@ -79,6 +76,7 @@ ANGLE_GL_OBJECTS_X(ANGLE_PRE_DECLARE_OBJECT)
 
 namespace rx
 {
+class ThreadSafeDisplayVk;
 class DisplayVk;
 class ImageVk;
 class ProgramExecutableVk;
@@ -276,7 +274,7 @@ void AppendToPNextChain(VulkanStruct1 *chainStart, VulkanStruct2 *ptr)
 class QueueSerialIndexAllocator final
 {
   public:
-    QueueSerialIndexAllocator() : mLargestIndexEverAllocated(kInvalidQueueSerialIndex)
+    QueueSerialIndexAllocator() : mLargestIndexEverAllocated(0)
     {
         // Start with every index is free
         mFreeIndexBitSetArray.set();
@@ -294,7 +292,8 @@ class QueueSerialIndexAllocator final
         SerialIndex index = static_cast<SerialIndex>(mFreeIndexBitSetArray.first());
         ASSERT(index < kMaxQueueSerialIndexCount);
         mFreeIndexBitSetArray.reset(index);
-        mLargestIndexEverAllocated = (~mFreeIndexBitSetArray).last();
+        // Increase mLargestIndexEverAllocated to include the newly allocated index.
+        mLargestIndexEverAllocated = std::max<size_t>(mLargestIndexEverAllocated, index);
         return index;
     }
 
@@ -351,6 +350,9 @@ class [[nodiscard]] ScopedQueueSerialIndex final : angle::NonCopyable
 };
 
 class RefCountedEventsGarbageRecycler;
+
+constexpr uint64_t kNanoSecToMilliSec = 1000000;
+
 // Abstracts error handling. Implemented by ContextVk for GL, DisplayVk for EGL, worker threads,
 // CLContextVk etc.
 class ErrorContext : angle::NonCopyable
@@ -371,11 +373,25 @@ class ErrorContext : angle::NonCopyable
     angle::VulkanPerfCounters &getPerfCounters() { return mPerfCounters; }
     const DeviceQueueIndex &getDeviceQueueIndex() const { return mDeviceQueueIndex; }
 
+    ANGLE_INLINE void recordPipelineLatency(float latencyMs, bool cacheHit)
+    {
+        std::vector<float> &latencyData = cacheHit ? mPerfCounters.pipelineLatencyDataHits
+                                                   : mPerfCounters.pipelineLatencyDataMisses;
+        latencyData.push_back(latencyMs);
+    }
+
+    // Merges perf counters and pipeline latency recorded by a worker task's context, which is
+    // expected to have created exactly one pipeline.
+    void accumulateFromTaskContext(const ErrorContext &task);
+
   protected:
     Renderer *const mRenderer;
     DeviceQueueIndex mDeviceQueueIndex;
     angle::VulkanPerfCounters mPerfCounters;
 };
+
+void LogVulkanPerformanceCounters(const ContextVk *contextVk,
+                                  const angle::VulkanPerfCounters &perfCounters);
 
 // Abstract global operations that are handled differently between EGL and OpenCL.
 class GlobalOps : angle::NonCopyable
@@ -394,6 +410,7 @@ class GlobalOps : angle::NonCopyable
 
     virtual void putBlob(const angle::BlobCacheKey &key, const angle::MemoryBuffer &value) = 0;
     virtual bool getBlob(const angle::BlobCacheKey &key, angle::BlobCacheValue *valueOut)  = 0;
+    virtual bool getBlobSize(const angle::BlobCacheKey &key, size_t *sizeOut)              = 0;
 
     virtual std::shared_ptr<angle::WaitableEvent> postMultiThreadWorkerTask(
         const std::shared_ptr<angle::Closure> &task) = 0;
@@ -440,9 +457,9 @@ struct ImplTypeHelper<gl::OBJ>         \
 ANGLE_GL_OBJECTS_X(ANGLE_IMPL_TYPE_HELPER_GL)
 
 template <>
-struct ImplTypeHelper<gl::MockOverlay>
+struct ImplTypeHelper<egl::ThreadSafeDisplay>
 {
-    using ImplType = OverlayVk;
+    using ImplType = ThreadSafeDisplayVk;
 };
 
 template <>
@@ -476,12 +493,6 @@ template <typename T>
 GetImplType<T> *SafeGetImpl(const T *glObject)
 {
     return SafeGetImplAs<GetImplType<T>>(glObject);
-}
-
-template <>
-inline OverlayVk *GetImpl(const gl::MockOverlay *glObject)
-{
-    return nullptr;
 }
 
 // Reference to a deleted object. The object is due to be destroyed at some point in the future.
@@ -547,18 +558,28 @@ class MemoryProperties final : angle::NonCopyable
         }
 
         ASSERT(memoryType < getMemoryTypeCount());
-        return mMemoryProperties.memoryTypes[memoryType].heapIndex;
+        return getMemoryTypes()[memoryType].heapIndex;
     }
 
     VkDeviceSize getHeapSizeForMemoryType(uint32_t memoryType) const
     {
-        uint32_t heapIndex = mMemoryProperties.memoryTypes[memoryType].heapIndex;
-        return mMemoryProperties.memoryHeaps[heapIndex].size;
+        uint32_t heapIndex = getMemoryTypes()[memoryType].heapIndex;
+        return getMemoryHeaps()[heapIndex].size;
     }
 
     const VkMemoryType &getMemoryType(uint32_t memoryTypeIndex) const
     {
-        return mMemoryProperties.memoryTypes[memoryTypeIndex];
+        return getMemoryTypes()[memoryTypeIndex];
+    }
+
+    // Views of the valid entries of the fixed-size Vulkan arrays.
+    angle::Span<const VkMemoryType> getMemoryTypes() const
+    {
+        return angle::Span(mMemoryProperties.memoryTypes).first(mMemoryProperties.memoryTypeCount);
+    }
+    angle::Span<const VkMemoryHeap> getMemoryHeaps() const
+    {
+        return angle::Span(mMemoryProperties.memoryHeaps).first(mMemoryProperties.memoryHeapCount);
     }
 
     uint32_t getMemoryHeapCount() const { return mMemoryProperties.memoryHeapCount; }
@@ -581,7 +602,10 @@ class StagingBuffer final : angle::NonCopyable
     void collectGarbage(Renderer *renderer, const QueueSerial &queueSerial);
     void destroy(Renderer *renderer);
 
-    angle::Result init(ErrorContext *context, VkDeviceSize size, StagingUsage usage);
+    angle::Result init(ErrorContext *context,
+                       VkDeviceSize size,
+                       StagingUsage usage,
+                       const int initValue);
 
     Buffer &getBuffer() { return mBuffer; }
     const Buffer &getBuffer() const { return mBuffer; }
@@ -742,7 +766,10 @@ template <typename T>
 class [[nodiscard]] RendererScoped final : angle::NonCopyable
 {
   public:
-    RendererScoped(Renderer *renderer) : mRenderer(renderer) {}
+    template <typename... Args>
+    RendererScoped(Renderer *renderer, Args... args)
+        : mRenderer(renderer), mVar(std::forward<Args>(args)...)
+    {}
     ~RendererScoped() { mVar.release(mRenderer); }
 
     const T &get() const { return mVar; }
@@ -1207,16 +1234,6 @@ class Recycler final : angle::NonCopyable
     StorageT mObjectFreeList;
 };
 
-ANGLE_ENABLE_STRUCT_PADDING_WARNINGS
-struct SpecializationConstants final
-{
-    VkBool32 surfaceRotation;
-    uint32_t dither;
-};
-ANGLE_DISABLE_STRUCT_PADDING_WARNINGS
-
-template <typename T>
-using SpecializationConstantMap = angle::PackedEnumMap<sh::vk::SpecializationConstantId, T>;
 
 using ShaderModulePtr = SharedPtr<ShaderModule>;
 using ShaderModuleMap = gl::ShaderMap<ShaderModulePtr>;
@@ -1230,6 +1247,8 @@ void MakeDebugUtilsLabel(GLenum source, const char *marker, VkDebugUtilsLabelEXT
 
 constexpr size_t kUnpackedDepthIndex   = gl::IMPLEMENTATION_MAX_DRAW_BUFFERS;
 constexpr size_t kUnpackedStencilIndex = gl::IMPLEMENTATION_MAX_DRAW_BUFFERS + 1;
+constexpr gl::AttachmentsMask kDepthStencilAttachmentsMask({kUnpackedDepthIndex,
+                                                            kUnpackedStencilIndex});
 constexpr uint32_t kUnpackedColorBuffersMask =
     angle::BitMask<uint32_t>(gl::IMPLEMENTATION_MAX_DRAW_BUFFERS);
 
@@ -1282,7 +1301,7 @@ class ClearValuesArray final
     {                                                                         \
       public:                                                                 \
         constexpr Type##Serial() : mSerial(kInvalid) {}                       \
-        constexpr explicit Type##Serial(uint32_t serial) : mSerial(serial) {} \
+        constexpr explicit Type##Serial(uint64_t serial) : mSerial(serial) {} \
                                                                               \
         constexpr bool operator==(const Type##Serial &other) const            \
         {                                                                     \
@@ -1294,7 +1313,7 @@ class ClearValuesArray final
             ASSERT(mSerial != kInvalid || other.mSerial != kInvalid);         \
             return mSerial != other.mSerial;                                  \
         }                                                                     \
-        constexpr uint32_t getValue() const                                   \
+        constexpr uint64_t getValue() const                                   \
         {                                                                     \
             return mSerial;                                                   \
         }                                                                     \
@@ -1304,8 +1323,8 @@ class ClearValuesArray final
         }                                                                     \
                                                                               \
       private:                                                                \
-        uint32_t mSerial;                                                     \
-        static constexpr uint32_t kInvalid = 0;                               \
+        uint64_t mSerial;                                                     \
+        static constexpr uint64_t kInvalid = 0;                               \
     };                                                                        \
     static constexpr Type##Serial kInvalid##Type##Serial = Type##Serial();
 
@@ -1322,16 +1341,28 @@ class ResourceSerialFactory final : angle::NonCopyable
     ANGLE_VK_SERIAL_OP(ANGLE_DECLARE_GEN_VK_SERIAL)
 
   private:
-    uint32_t issueSerial();
+    uint64_t issueSerial();
 
     // Kept atomic so it can be accessed from multiple Context threads at once.
-    std::atomic<uint32_t> mCurrentUniqueSerial;
+    std::atomic<uint64_t> mCurrentUniqueSerial;
 };
 
 #if defined(ANGLE_ENABLE_PERF_COUNTER_OUTPUT)
 constexpr bool kOutputCumulativePerfCounters = ANGLE_ENABLE_PERF_COUNTER_OUTPUT;
 #else
 constexpr bool kOutputCumulativePerfCounters = false;
+#endif
+
+#ifdef ANGLE_LOG_PIPELINE_CREATION_DURATION_STATS
+constexpr bool kEnablePipelineCreationDurationLog = true;
+#else
+constexpr bool kEnablePipelineCreationDurationLog = false;
+#endif
+
+#ifdef ANGLE_LOG_PERF_COUNTERS
+constexpr bool kEnablePerfCountersDump = true;
+#else
+constexpr bool kEnablePerfCountersDump = false;
 #endif
 
 // Performance and resource counters.
@@ -1367,6 +1398,9 @@ struct RenderPassPerfCounters
 
 // A Vulkan image level index.
 using LevelIndex = gl::LevelIndexWrapper<uint32_t>;
+// For uniformity with vk::LevelIndex, even though there's no translation between gl::OwnerLayer
+// and vk::LayerIndex.
+using LayerIndex = gl::OwnerLayer;
 
 // Ensure viewport is within Vulkan requirements
 void ClampViewport(VkViewport *viewport);
@@ -1395,8 +1429,13 @@ constexpr bool IsStorageBuffer(const VkDescriptorType descriptorType)
            descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 }
 
+enum class GraphicsPipelineSubset;
+enum class CacheLookUpFeedback;
+
 void ApplyPipelineCreationFeedback(ErrorContext *context,
-                                   const VkPipelineCreationFeedback &feedback);
+                                   const VkPipelineCreationFeedback &feedback,
+                                   GraphicsPipelineSubset subset,
+                                   CacheLookUpFeedback feedbackOut);
 
 angle::Result SetDebugUtilsObjectName(ContextVk *contextVk,
                                       VkObjectType objectType,
@@ -1477,14 +1516,19 @@ void InitExtendedDynamicStateEXTFunctions(VkDevice device);
 // VK_EXT_extended_dynamic_state2
 void InitExtendedDynamicState2EXTFunctions(VkDevice device);
 
+// VK_EXT_extended_dynamic_state3
+void InitExtendedDynamicState3EXTFunctions(VkDevice device);
+void InitExtendedDynamicState3EXTWithDepthClipControlEXTFunctions(VkDevice device);
+void InitExtendedDynamicState3EXTWithBlendOperationAdvancedEXTFunctions(VkDevice device);
+void InitExtendedDynamicState3EXTWithProvokingVertexEXTFunctions(VkDevice device);
+void InitExtendedDynamicState3EXTWithTransformFeedbackEXTFunctions(VkDevice device);
+void InitExtendedDynamicState3EXTWithLineRasterizationEXTFunctions(VkDevice device);
+
 // VK_EXT_vertex_input_dynamic_state
 void InitVertexInputDynamicStateEXTFunctions(VkDevice device);
 
 // VK_KHR_dynamic_rendering
 void InitDynamicRenderingFunctions(VkDevice device);
-
-// VK_KHR_dynamic_rendering_local_read
-void InitDynamicRenderingLocalReadFunctions(VkDevice device);
 
 // VK_KHR_fragment_shading_rate
 void InitFragmentShadingRateKHRInstanceFunction(VkInstance instance);
@@ -1517,6 +1561,9 @@ void InitExternalMemoryHostFunctions(VkDevice device);
 // VK_KHR_buffer_device_address
 void InitBufferDeviceAddressFunctions(VkDevice device);
 
+// VK_KHR_pipeline_binary
+void InitPipelineBinaryKHRFunctions(VkDevice device);
+
 #endif  // !defined(ANGLE_SHARED_LIBVULKAN)
 
 // Promoted to Vulkan 1.1
@@ -1527,11 +1574,14 @@ void InitSamplerYcbcrKHRFunctionsFromCore();
 void InitGetMemoryRequirements2KHRFunctionsFromCore();
 void InitBindMemory2KHRFunctionsFromCore();
 
+// Promoted to KHR
+void InitGetImageSubresourceLayoutEXTFunctionFromKHR();
+
 GLenum CalculateGenerateMipmapFilter(ContextVk *contextVk, angle::FormatID formatID);
 
 bool HasRequiredGlobalPriority(
-    const std::vector<VkQueueFamilyGlobalPriorityPropertiesEXT> &globalPriorityProperties,
-    VkQueueGlobalPriorityEXT requiredGlobalPriority);
+    const VkQueueFamilyGlobalPriorityProperties &globalPriorityProperties,
+    VkQueueGlobalPriority requiredGlobalPriority);
 
 namespace gl_vk
 {
@@ -1552,6 +1602,8 @@ VkComponentSwizzle GetSwizzle(const GLenum swizzle);
 VkCompareOp GetCompareOp(const GLenum compareFunc);
 VkStencilOp GetStencilOp(const GLenum compareOp);
 VkLogicOp GetLogicOp(const GLenum logicOp);
+VkBlendOp GetBlendOp(const gl::BlendEquationType blendOp);
+VkBlendFactor GetBlendFactor(const gl::BlendFactorType blendFactor);
 
 constexpr gl::ShaderMap<VkShaderStageFlagBits> kShaderStageMap = {
     {gl::ShaderType::Vertex, VK_SHADER_STAGE_VERTEX_BIT},
@@ -1582,7 +1634,7 @@ void GetExtentsAndLayerCount(gl::TextureType textureType,
                              VkExtent3D *extentsOut,
                              uint32_t *layerCountOut);
 
-vk::LevelIndex GetLevelIndex(gl::LevelIndex levelGL, gl::LevelIndex baseLevel);
+vk::LevelIndex GetLevelIndex(gl::OwnerLevel levelGL, gl::OwnerLevel baseLevel);
 
 VkImageTiling GetTilingMode(gl::TilingMode tilingMode);
 
@@ -1616,7 +1668,7 @@ GLuint GetMaxSampleCount(VkSampleCountFlags sampleCounts);
 // Return a supported sample count that's at least as large as the requested one.
 GLuint GetSampleCount(VkSampleCountFlags supportedCounts, GLuint requestedCount);
 
-gl::LevelIndex GetLevelIndex(vk::LevelIndex levelVk, gl::LevelIndex baseLevel);
+gl::OwnerLevel GetLevelIndex(vk::LevelIndex levelVk, gl::OwnerLevel baseLevel);
 
 GLenum ConvertVkFixedRateToGLFixedRate(const VkImageCompressionFixedRateFlagsEXT vkCompressionRate);
 GLint ConvertCompressionFlagsToGLFixedRates(
@@ -1697,7 +1749,7 @@ enum class RenderPassClosureReason
     TemporaryForClearTexture,
     TemporaryForImageClear,
     TemporaryForImageCopy,
-    TemporaryForOverlayDraw,
+    TemporaryForMSRTTUnresolve,
 
     // LegacyDithering requires updating the render pass
     LegacyDithering,
@@ -1708,6 +1760,7 @@ enum class RenderPassClosureReason
     InvalidEnum,
     EnumCount = InvalidEnum,
 };
+std::ostream &operator<<(std::ostream &os, const RenderPassClosureReason reason);
 
 enum class QueueSubmitReason
 {
@@ -1732,7 +1785,7 @@ enum class QueueSubmitReason
     CopySurfaceImageToBuffer,
     ForeignImageRelease,
     ImageUseThenReleaseToExternal,
-    InitNonZeroMemory,
+    InitializeMemory,
     TextureReformatToRenderable,
     CopyTextureOnCPU,
     GenerateMipmapOnCPU,
@@ -1764,12 +1817,12 @@ enum class QueueSubmitReason
 
     // Others
     DeferredFlush,
-    DrawOverlay,
     TileMemoryFallback,
 
     InvalidEnum,
     EnumCount = InvalidEnum,
 };
+std::ostream &operator<<(std::ostream &os, const QueueSubmitReason reason);
 
 // The scope of synchronization for a sync object.  Synchronization is done between the signal
 // entity (src) and the entities waiting on the signal (dst)

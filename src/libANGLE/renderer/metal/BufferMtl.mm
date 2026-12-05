@@ -7,13 +7,14 @@
 //    Implements the class methods for BufferMtl.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/metal/BufferMtl.h"
 
+#include <tuple>
+
 #include "common/debug.h"
+#include "common/hash_utils.h"
+#include "common/span.h"
+#include "common/unsafe_buffers.h"
 #include "common/utilities.h"
 #include "libANGLE/ErrorStrings.h"
 #include "libANGLE/renderer/metal/ContextMtl.h"
@@ -36,8 +37,10 @@ angle::Result GetFirstLastIndices(const IndexType *indices,
 {
     IndexType first, last;
     // Use memcpy to avoid unaligned memory access crash:
-    memcpy(&first, &indices[0], sizeof(first));
-    memcpy(&last, &indices[count - 1], sizeof(last));
+    ANGLE_UNSAFE_TODO({
+        memcpy(&first, &indices[0], sizeof(first));
+        memcpy(&last, &indices[count - 1], sizeof(last));
+    })
 
     outIndices->first  = first;
     outIndices->second = last;
@@ -57,9 +60,8 @@ bool isOffsetAndSizeMetalBlitCompatible(size_t offset, size_t size)
 ConversionBufferMtl::ConversionBufferMtl(ContextMtl *contextMtl,
                                          size_t initialSize,
                                          size_t alignment)
-    : dirty(true), convertedBuffer(nullptr), convertedOffset(0)
 {
-    data.initialize(contextMtl, initialSize, alignment, 0);
+    bufferPool.initialize(contextMtl, initialSize, alignment, 0);
 }
 
 ConversionBufferMtl::~ConversionBufferMtl() = default;
@@ -77,16 +79,13 @@ IndexConversionBufferMtl::IndexConversionBufferMtl(ContextMtl *context,
       primitiveRestartEnabled(primitiveRestartEnabledIn)
 {}
 
-IndexRange IndexConversionBufferMtl::getRangeForConvertedBuffer(size_t count)
-{
-    return IndexRange{0, count};
-}
-
 // UniformConversionBufferMtl implementation
 UniformConversionBufferMtl::UniformConversionBufferMtl(ContextMtl *context,
+                                                       uint64_t programSerialIdIn,
                                                        std::pair<size_t, size_t> offsetIn,
                                                        size_t uniformBufferBlockSize)
     : ConversionBufferMtl(context, 0, mtl::kUniformBufferSettingOffsetMinAlignment),
+      programSerialId(programSerialIdIn),
       uniformBufferBlockSize(uniformBufferBlockSize),
       offset(offsetIn)
 {}
@@ -101,6 +100,20 @@ VertexConversionBufferMtl::VertexConversionBufferMtl(ContextMtl *context,
       stride(strideIn),
       offset(offsetIn)
 {}
+
+// ProvokingVertexConversionKey implementation.
+size_t ProvokingVertexConversionKey::Hash::operator()(const ProvokingVertexConversionKey &key) const
+{
+    return angle::HashMultiple(key.mode, key.elemType, key.firstIndex, key.count,
+                               key.primitiveRestartEnabled);
+}
+
+bool ProvokingVertexConversionKey::operator==(const ProvokingVertexConversionKey &other) const
+{
+    return std::tie(mode, elemType, firstIndex, count, primitiveRestartEnabled) ==
+           std::tie(other.mode, other.elemType, other.firstIndex, other.count,
+                    other.primitiveRestartEnabled);
+}
 
 // BufferMtl implementation
 BufferMtl::BufferMtl(const gl::BufferState &state) : BufferImpl(state) {}
@@ -127,15 +140,25 @@ angle::Result BufferMtl::setData(const gl::Context *context,
                                  const void *data,
                                  size_t intendedSize,
                                  gl::BufferUsage usage,
-                                 BufferFeedback *feedback)
+                                 BufferFeedback *feedback,
+                                 gl::ZeroFillRequired zeroFillRequired)
 {
+    const void *dataForImpl = data;
+    if (zeroFillRequired == gl::ZeroFillRequired::Yes)
+    {
+        const angle::MemoryBuffer *scratchBuffer = nullptr;
+        ANGLE_CHECK_GL_ALLOC(mtl::GetImpl(context),
+                             context->getZeroFilledBuffer(intendedSize, &scratchBuffer));
+        dataForImpl = scratchBuffer->data();
+    }
+
     ANGLE_TRY(setDataImpl(context, target, intendedSize, usage, feedback));
-    if (data == nullptr || intendedSize == 0)
+    if (dataForImpl == nullptr || intendedSize == 0)
     {
         return angle::Result::Continue;
     }
-    ANGLE_UNSAFE_BUFFERS(
-        angle::Span<const uint8_t> dataSpan(static_cast<const uint8_t *>(data), intendedSize));
+    auto dataSpan = ANGLE_UNSAFE_TODO(
+        angle::Span<const uint8_t>(static_cast<const uint8_t *>(dataForImpl), intendedSize));
     return setSubDataImpl(context, dataSpan, 0, feedback);
 }
 
@@ -147,8 +170,8 @@ angle::Result BufferMtl::setSubData(const gl::Context *context,
                                     BufferFeedback *feedback)
 {
     ASSERT(data != nullptr);
-    ANGLE_UNSAFE_BUFFERS(
-        angle::Span<const uint8_t> dataSpan(static_cast<const uint8_t *>(data), size));
+    auto dataSpan =
+        ANGLE_UNSAFE_TODO(angle::Span<const uint8_t>(static_cast<const uint8_t *>(data), size));
     return setSubDataImpl(context, dataSpan, offset, feedback);
 }
 
@@ -223,17 +246,20 @@ angle::Result BufferMtl::mapRange(const gl::Context *context,
     if (mapPtr)
     {
         ContextMtl *contextMtl = mtl::GetImpl(context);
+        uint8_t *ptr           = nullptr;
         if (mShadowCopy.size() == 0)
         {
-            *mapPtr = mBuffer
-                          ->mapWithOpt(contextMtl, (access & GL_MAP_WRITE_BIT) == 0,
-                                       access & GL_MAP_UNSYNCHRONIZED_BIT, offset, length)
-                          .data();
+            ptr = mBuffer
+                      ->mapWithOpt(contextMtl, (access & GL_MAP_WRITE_BIT) == 0,
+                                   access & GL_MAP_UNSYNCHRONIZED_BIT, offset, length)
+                      .data();
         }
         else
         {
-            *mapPtr = syncAndObtainShadowCopy(contextMtl, offset, length).data();
+            ptr = syncAndObtainShadowCopy(contextMtl, offset, length).data();
         }
+        ANGLE_TRY(contextMtl->checkCommandBufferError());
+        *mapPtr = ptr;
     }
 
     return angle::Result::Continue;
@@ -387,7 +413,7 @@ ConversionBufferMtl *BufferMtl::getVertexConversionBuffer(ContextMtl *context,
     mVertexConversionBuffers.emplace_back(context, formatID, stride, offset);
     ConversionBufferMtl *conv        = &mVertexConversionBuffers.back();
     const angle::Format &angleFormat = angle::Format::Get(formatID);
-    conv->data.updateAlignment(context, angleFormat.pixelBytes);
+    conv->bufferPool.updateAlignment(context, angleFormat.pixelBytes);
 
     return conv;
 }
@@ -411,12 +437,14 @@ IndexConversionBufferMtl *BufferMtl::getIndexConversionBuffer(ContextMtl *contex
 }
 
 ConversionBufferMtl *BufferMtl::getUniformConversionBuffer(ContextMtl *context,
+                                                           uint64_t programSerialId,
                                                            std::pair<size_t, size_t> offset,
                                                            size_t stdSize)
 {
     for (UniformConversionBufferMtl &buffer : mUniformConversionBuffers)
     {
-        if (buffer.offset.first == offset.first && buffer.uniformBufferBlockSize == stdSize)
+        if (buffer.programSerialId == programSerialId && buffer.offset.first == offset.first &&
+            buffer.uniformBufferBlockSize == stdSize)
         {
             if (buffer.offset.second <= offset.second &&
                 (offset.second - buffer.offset.second) % buffer.uniformBufferBlockSize == 0)
@@ -424,33 +452,76 @@ ConversionBufferMtl *BufferMtl::getUniformConversionBuffer(ContextMtl *context,
         }
     }
 
-    mUniformConversionBuffers.emplace_back(context, offset, stdSize);
+    constexpr size_t kMaxCacheSize = 32;
+    if (mUniformConversionBuffers.size() >= kMaxCacheSize)
+    {
+        mUniformConversionBuffers.pop_front();
+    }
+
+    mUniformConversionBuffers.emplace_back(context, programSerialId, offset, stdSize);
     return &mUniformConversionBuffers.back();
+}
+
+ConversionBufferMtl *BufferMtl::getProvokingVertexConversionBuffer(ContextMtl *context,
+                                                                   gl::PrimitiveMode mode,
+                                                                   gl::DrawElementsType elemType,
+                                                                   size_t firstIndex,
+                                                                   GLsizei count,
+                                                                   bool primitiveRestartEnabled)
+{
+    const ProvokingVertexConversionKey key          = {mode, elemType, firstIndex, count,
+                                                       primitiveRestartEnabled};
+    ProvokingVertexConversionCache::iterator cached = mProvokingVertexConversionBuffers.Get(key);
+    if (cached != mProvokingVertexConversionBuffers.end())
+    {
+        return cached->second.get();
+    }
+
+    std::unique_ptr<ConversionBufferMtl> conversion;
+    if (mProvokingVertexConversionBuffers.size() >= kMaxProvokingVertexConversionBuffers)
+    {
+        // Reuse the least recently used entry's pool to avoid allocating a new Metal buffer on
+        // every draw when an application cycles through more ranges than fit in the cache.
+        ProvokingVertexConversionCache::reverse_iterator oldest =
+            mProvokingVertexConversionBuffers.rbegin();
+        conversion = std::move(oldest->second);
+        mProvokingVertexConversionBuffers.Erase(oldest);
+        conversion->dirty  = true;
+        conversion->buffer = {};
+    }
+    else
+    {
+        conversion =
+            std::make_unique<ConversionBufferMtl>(context, 0, mtl::kIndexBufferOffsetAlignment);
+    }
+    return mProvokingVertexConversionBuffers.Put(key, std::move(conversion))->second.get();
 }
 
 void BufferMtl::markConversionBuffersDirty()
 {
     for (VertexConversionBufferMtl &buffer : mVertexConversionBuffers)
     {
-        buffer.dirty           = true;
-        buffer.convertedBuffer = nullptr;
-        buffer.convertedOffset = 0;
+        buffer.dirty  = true;
+        buffer.buffer = {};
     }
 
     for (IndexConversionBufferMtl &buffer : mIndexConversionBuffers)
     {
-        buffer.dirty           = true;
-        buffer.convertedBuffer = nullptr;
-        buffer.convertedOffset = 0;
+        buffer.dirty  = true;
+        buffer.buffer = {};
     }
 
     for (UniformConversionBufferMtl &buffer : mUniformConversionBuffers)
     {
-        buffer.dirty           = true;
-        buffer.convertedBuffer = nullptr;
-        buffer.convertedOffset = 0;
+        buffer.dirty  = true;
+        buffer.buffer = {};
     }
-    mRestartRangeCache.reset();
+    for (ProvokingVertexConversionCache::value_type &entry : mProvokingVertexConversionBuffers)
+    {
+        entry.second->dirty  = true;
+        entry.second->buffer = {};
+    }
+    mDrawIndexRangeCache.reset();
 }
 
 void BufferMtl::clearConversionBuffers()
@@ -458,89 +529,88 @@ void BufferMtl::clearConversionBuffers()
     mVertexConversionBuffers.clear();
     mIndexConversionBuffers.clear();
     mUniformConversionBuffers.clear();
-    mRestartRangeCache.reset();
+    mProvokingVertexConversionBuffers.Clear();
+    mDrawIndexRangeCache.reset();
 }
 
 template <typename T>
-static std::vector<IndexRange> CalculateRestartRanges(angle::Span<const uint8_t> data)
+static std::vector<DrawIndexRange> CalculateDrawIndexRanges(angle::Span<const uint8_t> data)
 {
-    std::vector<IndexRange> result;
+    std::vector<DrawIndexRange> result;
     angle::Span<const T> elements = angle::reinterpret_span<const T>(data);
     constexpr T restartMarker     = std::numeric_limits<T>::max();
     const auto begin              = elements.cbegin();
     const auto end                = elements.cend();
-    for (auto it = begin; it != end; ++it)
+    auto it                       = begin;
+    while (it != end)
     {
-        // Find the start of the restart range, i.e. first index with value of restart marker.
-        if (*it != restartMarker)
+        if (*it == restartMarker)
         {
+            ANGLE_UNSAFE_TODO(++it);
             continue;
         }
-        uint32_t restartBegin = static_cast<uint32_t>(std::distance(begin, it));
-        // Find the end of the restart range, i.e. last index with value of restart marker.
+        auto rangeBegin = it;
         do
         {
-            ++it;
-        } while (it != end && *it == restartMarker);
-        result.emplace_back(restartBegin, static_cast<uint32_t>(std::distance(begin, it)) - 1);
-        if (it == end)
-        {
-            break;
-        }
+            ANGLE_UNSAFE_TODO(++it);
+        } while (it != end && *it != restartMarker);
+        result.emplace_back(static_cast<size_t>(std::distance(begin, rangeBegin)),
+                            static_cast<size_t>(std::distance(begin, it)) - 1);
     }
     return result;
 }
 
-const std::vector<IndexRange> &BufferMtl::getRestartIndices(ContextMtl *ctx,
-                                                            gl::DrawElementsType indexType)
+const std::vector<DrawIndexRange> &BufferMtl::getDrawIndexRanges(ContextMtl *ctx,
+                                                                 gl::DrawElementsType indexType)
 {
-    if (!mRestartRangeCache || mRestartRangeCache->indexType != indexType)
+    if (!mDrawIndexRangeCache || mDrawIndexRangeCache->indexType != indexType)
     {
-        mRestartRangeCache.reset();
+        mDrawIndexRangeCache.reset();
         angle::Span<const uint8_t> data = getBufferDataReadOnly(ctx, 0);
-        std::vector<IndexRange> ranges;
+        std::vector<DrawIndexRange> ranges;
         switch (indexType)
         {
             case gl::DrawElementsType::UnsignedByte:
-                ranges = CalculateRestartRanges<uint8_t>(data);
+                ranges = CalculateDrawIndexRanges<uint8_t>(data);
                 break;
             case gl::DrawElementsType::UnsignedShort:
-                ranges = CalculateRestartRanges<uint16_t>(data);
+                ranges = CalculateDrawIndexRanges<uint16_t>(data);
                 break;
             case gl::DrawElementsType::UnsignedInt:
-                ranges = CalculateRestartRanges<uint32_t>(data);
+                ranges = CalculateDrawIndexRanges<uint32_t>(data);
                 break;
             default:
                 ASSERT(false);
         }
-        mRestartRangeCache.emplace(std::move(ranges), indexType);
+        mDrawIndexRangeCache.emplace(std::move(ranges), indexType);
     }
-    return mRestartRangeCache->ranges;
+    return mDrawIndexRangeCache->ranges;
 }
 
-const std::vector<IndexRange> BufferMtl::getRestartIndicesFromClientData(
-    ContextMtl *ctx,
-    gl::DrawElementsType indexType,
-    mtl::BufferRef idxBuffer)
+const std::vector<DrawIndexRange> BufferMtl::GetDrawIndexRangesFromClientData(
+    gl::DrawElementsType type,
+    GLint count,
+    const void *indices)
 {
-    angle::Span<const uint8_t> data = idxBuffer->mapReadOnly(ctx);
-    std::vector<IndexRange> restartIndices;
-    switch (indexType)
+    auto data = ANGLE_UNSAFE_TODO(
+        angle::Span<const uint8_t>(static_cast<const uint8_t *>(indices),
+                                   static_cast<size_t>(count) * gl::GetDrawElementsTypeSize(type)));
+    std::vector<DrawIndexRange> ranges;
+    switch (type)
     {
         case gl::DrawElementsType::UnsignedByte:
-            restartIndices = CalculateRestartRanges<uint8_t>(data);
+            ranges = CalculateDrawIndexRanges<uint8_t>(data);
             break;
         case gl::DrawElementsType::UnsignedShort:
-            restartIndices = CalculateRestartRanges<uint16_t>(data);
+            ranges = CalculateDrawIndexRanges<uint16_t>(data);
             break;
         case gl::DrawElementsType::UnsignedInt:
-            restartIndices = CalculateRestartRanges<uint32_t>(data);
+            ranges = CalculateDrawIndexRanges<uint32_t>(data);
             break;
         default:
             ASSERT(false);
     }
-    idxBuffer->unmap(ctx);
-    return restartIndices;
+    return ranges;
 }
 
 angle::Result BufferMtl::allocateNewMetalBuffer(ContextMtl *contextMtl,
@@ -722,7 +792,7 @@ angle::Result BufferMtl::updateShadowCopyThenCopyShadowToNewBuffer(ContextMtl *c
     ensureShadowCopySyncedFromGPU(contextMtl);
 
     // 2. Copy data from client to shadow copy.
-    std::copy(data.begin(), data.end(), mShadowCopy.data() + offset);
+    ANGLE_UNSAFE_TODO(std::copy(data.begin(), data.end(), mShadowCopy.data() + offset));
 
     // 3. Copy data from shadow copy to GPU.
     return commitShadowCopy(contextMtl, feedback);

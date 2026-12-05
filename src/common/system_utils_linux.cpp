@@ -6,10 +6,6 @@
 
 // system_utils_linux.cpp: Implementation of OS-specific functions for Linux
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "common/debug.h"
 #include "system_utils.h"
 
@@ -27,16 +23,15 @@ std::string GetExecutablePath()
 {
     // We cannot use lstat to get the size of /proc/self/exe as it always returns 0
     // so we just use a big buffer and hope the path fits in it.
-    char path[4096];
+    std::array<char, 4096> path;
 
-    ssize_t result = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if (result < 0 || static_cast<size_t>(result) >= sizeof(path) - 1)
+    ssize_t result = readlink("/proc/self/exe", path.data(), path.size());
+    if (result < 0 || static_cast<size_t>(result) >= path.size())
     {
         return "";
     }
 
-    path[result] = '\0';
-    return path;
+    return std::string(path.data(), static_cast<size_t>(result));
 }
 
 std::string GetExecutableDirectory()
@@ -54,8 +49,15 @@ const char *GetSharedLibraryExtension()
 double GetCurrentSystemTime()
 {
     struct timespec currentTime;
-    clock_gettime(CLOCK_MONOTONIC, &currentTime);
+    clock_gettime(CLOCK_MONOTONIC_RAW, &currentTime);
     return currentTime.tv_sec + currentTime.tv_nsec * 1e-9;
+}
+
+uint64_t GetCurrentSystemTimeNs()
+{
+    struct timespec currentTime;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &currentTime);
+    return static_cast<uint64_t>(currentTime.tv_sec) * 1000'000'000 + currentTime.tv_nsec;
 }
 
 void SetCurrentThreadName(const char *name)

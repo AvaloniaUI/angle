@@ -4,13 +4,10 @@
 // found in the LICENSE file.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_libc_calls
-#endif
-
 // system_utils_posix.cpp: Implementation of POSIX OS-specific functions.
 
 #include "common/debug.h"
+#include "common/unsafe_buffers.h"
 #include "system_utils.h"
 
 #include <array>
@@ -400,7 +397,7 @@ namespace
 {
 bool SetMemoryProtection(uintptr_t start, size_t size, int protections)
 {
-    int ret = mprotect(reinterpret_cast<void *>(start), size, protections);
+    int ret = mprotect(reinterpret_cast<void *>(UntagAddress(start)), size, protections);
     if (ret < 0)
     {
         perror("mprotect failed");
@@ -435,7 +432,7 @@ void PosixPageFaultHandler::handle(int sig, siginfo_t *info, void *unused)
     if ((sig == SIGSEGV || sig == SIGBUS) &&
         (info->si_code == SEGV_ACCERR || info->si_code == SEGV_MAPERR))
     {
-        found = mCallback(reinterpret_cast<uintptr_t>(info->si_addr)) ==
+        found = mCallback(UntagAddress(reinterpret_cast<uintptr_t>(info->si_addr))) ==
                 PageFaultHandlerRangeType::InRange;
     }
 
@@ -520,14 +517,14 @@ uint64_t GetProcessMemoryUsageKB()
 
     uint64_t kb = 0;
 
-    while (fgets(line.data(), line.size(), file) != nullptr)
+    while (ANGLE_UNSAFE_TODO(fgets(line.data(), line.size(), file)) != nullptr)
     {
-        if (strncmp(line.data(), kSearchString, strlen(kSearchString)) == 0)
+        if (ANGLE_UNSAFE_TODO(strncmp(line.data(), kSearchString, strlen(kSearchString))) == 0)
         {
             std::vector<std::string> strings;
             SplitStringAlongWhitespace(line.data(), &strings);
 
-            sscanf(strings[1].c_str(), "%" SCNu64, &kb);
+            ANGLE_UNSAFE_TODO(sscanf(strings[1].c_str(), "%" SCNu64, &kb));
             break;
         }
     }

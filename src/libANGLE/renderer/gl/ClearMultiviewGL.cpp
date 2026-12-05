@@ -25,7 +25,7 @@ ClearMultiviewGL::~ClearMultiviewGL()
 {
     if (mFramebuffer != 0u)
     {
-        mFunctions->deleteFramebuffers(1, &mFramebuffer);
+        mStateManager->deleteFramebuffer(mFramebuffer);
     }
 }
 
@@ -59,7 +59,13 @@ void ClearMultiviewGL::clearLayeredFBO(const gl::FramebufferState &state,
 {
     initializeResources();
 
+    const bool wasDrawFboBound =
+        (mStateManager->getFramebufferID(angle::FramebufferBindingDraw) == mFramebuffer);
     mStateManager->bindFramebuffer(GL_DRAW_FRAMEBUFFER, mFramebuffer);
+    if (wasDrawFboBound)
+    {
+        mStateManager->flushQueriesIfNecessary();
+    }
 
     const gl::FramebufferAttachment *firstAttachment = state.getFirstNonNullAttachment();
     ASSERT(firstAttachment->isMultiview() && !firstAttachment->isRenderToTexture());
@@ -72,10 +78,15 @@ void ClearMultiviewGL::clearLayeredFBO(const gl::FramebufferState &state,
     int baseViewIndex = firstAttachment->getBaseViewIndex();
     for (int i = 0; i < numViews; ++i)
     {
+        if (i > 0)
+        {
+            mStateManager->flushQueriesIfNecessary();
+        }
         attachTextures(state, baseViewIndex + i);
         genericClear(clearCommandType, mask, buffer, drawbuffer, values, depth, stencil);
     }
 
+    mStateManager->flushQueriesIfNecessary();
     detachTextures(state);
 }
 
@@ -127,9 +138,10 @@ void ClearMultiviewGL::attachTextures(const gl::FramebufferState &state, int lay
         GLenum colorAttachment =
             static_cast<GLenum>(GL_COLOR_ATTACHMENT0 + static_cast<int>(drawBufferId));
         const TextureGL *textureGL = GetImplAs<TextureGL>(attachment->getTexture());
+        TextureGL::NativeLevelTarget nativeTarget =
+            textureGL->getNativeLevelTarget(imageIndex.getTarget(), imageIndex.getLevelIndex());
         mFunctions->framebufferTextureLayer(GL_DRAW_FRAMEBUFFER, colorAttachment,
-                                            textureGL->getTextureID(), imageIndex.getLevelIndex(),
-                                            layer);
+                                            nativeTarget.textureID, nativeTarget.level, layer);
     }
 
     const gl::FramebufferAttachment *depthStencilAttachment = state.getDepthStencilAttachment();
@@ -141,9 +153,10 @@ void ClearMultiviewGL::attachTextures(const gl::FramebufferState &state, int lay
         ASSERT(imageIndex.getType() == gl::TextureType::_2DArray);
 
         const TextureGL *textureGL = GetImplAs<TextureGL>(depthStencilAttachment->getTexture());
+        TextureGL::NativeLevelTarget nativeTarget =
+            textureGL->getNativeLevelTarget(imageIndex.getTarget(), imageIndex.getLevelIndex());
         mFunctions->framebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
-                                            textureGL->getTextureID(), imageIndex.getLevelIndex(),
-                                            layer);
+                                            nativeTarget.textureID, nativeTarget.level, layer);
     }
     else if (depthAttachment != nullptr)
     {
@@ -151,9 +164,10 @@ void ClearMultiviewGL::attachTextures(const gl::FramebufferState &state, int lay
         ASSERT(imageIndex.getType() == gl::TextureType::_2DArray);
 
         const TextureGL *textureGL = GetImplAs<TextureGL>(depthAttachment->getTexture());
+        TextureGL::NativeLevelTarget nativeTarget =
+            textureGL->getNativeLevelTarget(imageIndex.getTarget(), imageIndex.getLevelIndex());
         mFunctions->framebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                                            textureGL->getTextureID(), imageIndex.getLevelIndex(),
-                                            layer);
+                                            nativeTarget.textureID, nativeTarget.level, layer);
     }
     else if (stencilAttachment != nullptr)
     {
@@ -161,9 +175,10 @@ void ClearMultiviewGL::attachTextures(const gl::FramebufferState &state, int lay
         ASSERT(imageIndex.getType() == gl::TextureType::_2DArray);
 
         const TextureGL *textureGL = GetImplAs<TextureGL>(stencilAttachment->getTexture());
+        TextureGL::NativeLevelTarget nativeTarget =
+            textureGL->getNativeLevelTarget(imageIndex.getTarget(), imageIndex.getLevelIndex());
         mFunctions->framebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
-                                            textureGL->getTextureID(), imageIndex.getLevelIndex(),
-                                            layer);
+                                            nativeTarget.textureID, nativeTarget.level, layer);
     }
 }
 

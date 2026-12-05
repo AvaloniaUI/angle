@@ -6,17 +6,15 @@
 
 // DisplayEGL.cpp: Common across EGL parts of platform specific egl::Display implementations
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_libc_calls
-#endif
-
 #include "libANGLE/renderer/gl/egl/DisplayEGL.h"
+#include "common/unsafe_buffers.h"
 
 #include "common/debug.h"
 #include "common/system_utils.h"
 #include "libANGLE/Context.h"
 #include "libANGLE/Display.h"
 #include "libANGLE/Surface.h"
+#include "libANGLE/renderer/driver_utils.h"
 #include "libANGLE/renderer/gl/ContextGL.h"
 #include "libANGLE/renderer/gl/RendererGL.h"
 #include "libANGLE/renderer/gl/egl/ContextEGL.h"
@@ -90,7 +88,12 @@ namespace rx
 
 DisplayEGL::DisplayEGL(const egl::DisplayState &state) : DisplayGL(state) {}
 
-DisplayEGL::~DisplayEGL() {}
+DisplayEGL::~DisplayEGL()
+{
+    // Make sure mRenderer is released before the rest of DisplayEGL is destroyed.  Its destructor
+    // calls into this object.
+    mRenderer.reset();
+}
 
 ImageImpl *DisplayEGL::createImage(const egl::ImageState &state,
                                    const gl::Context *context,
@@ -100,7 +103,7 @@ ImageImpl *DisplayEGL::createImage(const egl::ImageState &state,
     return new ImageEGL(state, context, target, attribs, mEGL);
 }
 
-EGLSyncImpl *DisplayEGL::createSync()
+EGLSyncImpl *ThreadSafeDisplayEGL::createSync()
 {
     return new SyncEGL(mEGL);
 }
@@ -404,7 +407,12 @@ void DisplayEGL::terminate()
     mRenderer.reset();
     mVirtualizationGroups.clear();
 
-    mCurrentNativeContexts.clear();
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        mCurrentNativeContexts.clear();
+    }
+
+    mDrmFormats.reset();
 
     egl::Error result = mEGL->terminate();
     if (result.isError())
@@ -456,10 +464,12 @@ class ExternalSurfaceEGL : public SurfaceEGL
     {}
     ~ExternalSurfaceEGL() override = default;
 
-    egl::Error initialize(const egl::Display *display) override { return egl::NoError(); }
+    egl::Error initialize(const egl::ThreadSafeDisplay *display) override { return egl::NoError(); }
     EGLint getSwapBehavior() const override { return EGL_BUFFER_DESTROYED; }
     gl::Extents getSize() const final { return gl::Extents(mWidth, mHeight, 1); }
-    egl::Error getUserSize(const egl::Display *display, EGLint *width, EGLint *height) const final
+    egl::Error getUserSize(const egl::ThreadSafeDisplay *display,
+                           EGLint *width,
+                           EGLint *height) const final
     {
         if (width != nullptr)
         {
@@ -620,46 +630,46 @@ egl::ConfigSet DisplayEGL::generateConfigs()
         ASSERT(success == EGL_TRUE && numConfigs2 == numConfigs);
     }
 
-    for (size_t i = 0; i < configs.size(); i++)
+    for (EGLConfig eglConfig : configs)
     {
         egl::Config config;
 
-        getConfigAttrib(configs[i], EGL_BUFFER_SIZE, &config.bufferSize);
-        getConfigAttrib(configs[i], EGL_RED_SIZE, &config.redSize);
-        getConfigAttrib(configs[i], EGL_GREEN_SIZE, &config.greenSize);
-        getConfigAttrib(configs[i], EGL_BLUE_SIZE, &config.blueSize);
-        getConfigAttrib(configs[i], EGL_LUMINANCE_SIZE, &config.luminanceSize);
-        getConfigAttrib(configs[i], EGL_ALPHA_SIZE, &config.alphaSize);
-        getConfigAttrib(configs[i], EGL_ALPHA_MASK_SIZE, &config.alphaMaskSize);
-        getConfigAttrib(configs[i], EGL_BIND_TO_TEXTURE_RGB, &config.bindToTextureRGB);
-        getConfigAttrib(configs[i], EGL_BIND_TO_TEXTURE_RGBA, &config.bindToTextureRGBA);
-        getConfigAttrib(configs[i], EGL_COLOR_BUFFER_TYPE, &config.colorBufferType);
-        getConfigAttrib(configs[i], EGL_CONFIG_CAVEAT, &config.configCaveat);
-        getConfigAttrib(configs[i], EGL_CONFIG_ID, &config.configID);
-        getConfigAttrib(configs[i], EGL_CONFORMANT, &config.conformant);
-        getConfigAttrib(configs[i], EGL_DEPTH_SIZE, &config.depthSize);
-        getConfigAttrib(configs[i], EGL_LEVEL, &config.level);
-        getConfigAttrib(configs[i], EGL_MAX_PBUFFER_WIDTH, &config.maxPBufferWidth);
-        getConfigAttrib(configs[i], EGL_MAX_PBUFFER_HEIGHT, &config.maxPBufferHeight);
-        getConfigAttrib(configs[i], EGL_MAX_PBUFFER_PIXELS, &config.maxPBufferPixels);
-        getConfigAttrib(configs[i], EGL_MAX_SWAP_INTERVAL, &config.maxSwapInterval);
-        getConfigAttrib(configs[i], EGL_MIN_SWAP_INTERVAL, &config.minSwapInterval);
-        getConfigAttrib(configs[i], EGL_NATIVE_RENDERABLE, &config.nativeRenderable);
-        getConfigAttrib(configs[i], EGL_NATIVE_VISUAL_ID, &config.nativeVisualID);
-        getConfigAttrib(configs[i], EGL_NATIVE_VISUAL_TYPE, &config.nativeVisualType);
-        getConfigAttrib(configs[i], EGL_RENDERABLE_TYPE, &config.renderableType);
-        getConfigAttrib(configs[i], EGL_SAMPLE_BUFFERS, &config.sampleBuffers);
-        getConfigAttrib(configs[i], EGL_SAMPLES, &config.samples);
-        getConfigAttrib(configs[i], EGL_STENCIL_SIZE, &config.stencilSize);
-        getConfigAttrib(configs[i], EGL_SURFACE_TYPE, &config.surfaceType);
-        getConfigAttrib(configs[i], EGL_TRANSPARENT_TYPE, &config.transparentType);
-        getConfigAttrib(configs[i], EGL_TRANSPARENT_RED_VALUE, &config.transparentRedValue);
-        getConfigAttrib(configs[i], EGL_TRANSPARENT_GREEN_VALUE, &config.transparentGreenValue);
-        getConfigAttrib(configs[i], EGL_TRANSPARENT_BLUE_VALUE, &config.transparentBlueValue);
-        getConfigAttribIfExtension(configs[i], EGL_COLOR_COMPONENT_TYPE_EXT,
+        getConfigAttrib(eglConfig, EGL_BUFFER_SIZE, &config.bufferSize);
+        getConfigAttrib(eglConfig, EGL_RED_SIZE, &config.redSize);
+        getConfigAttrib(eglConfig, EGL_GREEN_SIZE, &config.greenSize);
+        getConfigAttrib(eglConfig, EGL_BLUE_SIZE, &config.blueSize);
+        getConfigAttrib(eglConfig, EGL_LUMINANCE_SIZE, &config.luminanceSize);
+        getConfigAttrib(eglConfig, EGL_ALPHA_SIZE, &config.alphaSize);
+        getConfigAttrib(eglConfig, EGL_ALPHA_MASK_SIZE, &config.alphaMaskSize);
+        getConfigAttrib(eglConfig, EGL_BIND_TO_TEXTURE_RGB, &config.bindToTextureRGB);
+        getConfigAttrib(eglConfig, EGL_BIND_TO_TEXTURE_RGBA, &config.bindToTextureRGBA);
+        getConfigAttrib(eglConfig, EGL_COLOR_BUFFER_TYPE, &config.colorBufferType);
+        getConfigAttrib(eglConfig, EGL_CONFIG_CAVEAT, &config.configCaveat);
+        getConfigAttrib(eglConfig, EGL_CONFIG_ID, &config.configID);
+        getConfigAttrib(eglConfig, EGL_CONFORMANT, &config.conformant);
+        getConfigAttrib(eglConfig, EGL_DEPTH_SIZE, &config.depthSize);
+        getConfigAttrib(eglConfig, EGL_LEVEL, &config.level);
+        getConfigAttrib(eglConfig, EGL_MAX_PBUFFER_WIDTH, &config.maxPBufferWidth);
+        getConfigAttrib(eglConfig, EGL_MAX_PBUFFER_HEIGHT, &config.maxPBufferHeight);
+        getConfigAttrib(eglConfig, EGL_MAX_PBUFFER_PIXELS, &config.maxPBufferPixels);
+        getConfigAttrib(eglConfig, EGL_MAX_SWAP_INTERVAL, &config.maxSwapInterval);
+        getConfigAttrib(eglConfig, EGL_MIN_SWAP_INTERVAL, &config.minSwapInterval);
+        getConfigAttrib(eglConfig, EGL_NATIVE_RENDERABLE, &config.nativeRenderable);
+        getConfigAttrib(eglConfig, EGL_NATIVE_VISUAL_ID, &config.nativeVisualID);
+        getConfigAttrib(eglConfig, EGL_NATIVE_VISUAL_TYPE, &config.nativeVisualType);
+        getConfigAttrib(eglConfig, EGL_RENDERABLE_TYPE, &config.renderableType);
+        getConfigAttrib(eglConfig, EGL_SAMPLE_BUFFERS, &config.sampleBuffers);
+        getConfigAttrib(eglConfig, EGL_SAMPLES, &config.samples);
+        getConfigAttrib(eglConfig, EGL_STENCIL_SIZE, &config.stencilSize);
+        getConfigAttrib(eglConfig, EGL_SURFACE_TYPE, &config.surfaceType);
+        getConfigAttrib(eglConfig, EGL_TRANSPARENT_TYPE, &config.transparentType);
+        getConfigAttrib(eglConfig, EGL_TRANSPARENT_RED_VALUE, &config.transparentRedValue);
+        getConfigAttrib(eglConfig, EGL_TRANSPARENT_GREEN_VALUE, &config.transparentGreenValue);
+        getConfigAttrib(eglConfig, EGL_TRANSPARENT_BLUE_VALUE, &config.transparentBlueValue);
+        getConfigAttribIfExtension(eglConfig, EGL_COLOR_COMPONENT_TYPE_EXT,
                                    &config.colorComponentType, "EGL_EXT_pixel_format_float",
                                    EGL_COLOR_COMPONENT_TYPE_FIXED_EXT);
-        getConfigAttribIfExtension(configs[i], EGL_RECORDABLE_ANDROID, &config.recordable,
+        getConfigAttribIfExtension(eglConfig, EGL_RECORDABLE_ANDROID, &config.recordable,
                                    "EGL_ANDROID_recordable", EGL_FALSE);
 
         config.surfaceType = fixSurfaceType(config.surfaceType);
@@ -700,17 +710,6 @@ egl::ConfigSet DisplayEGL::generateConfigs()
     return configSet;
 }
 
-bool DisplayEGL::testDeviceLost()
-{
-    return false;
-}
-
-egl::Error DisplayEGL::restoreLostDevice(const egl::Display *display)
-{
-    UNIMPLEMENTED();
-    return egl::NoError();
-}
-
 bool DisplayEGL::isValidNativeWindow(EGLNativeWindowType window) const
 {
     return true;
@@ -744,79 +743,133 @@ egl::Error DisplayEGL::waitNative(const gl::Context *context, EGLint engine)
     return egl::NoError();
 }
 
-egl::Error DisplayEGL::makeCurrent(egl::Display *display,
-                                   egl::Surface *drawSurface,
-                                   egl::Surface *readSurface,
-                                   gl::Context *context)
+egl::Error ThreadSafeDisplayEGL::makeCurrent(egl::Surface *drawSurface,
+                                             egl::Surface *readSurface,
+                                             gl::Context *context)
 {
+    {
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        CurrentNativeContext &currentContext =
+            mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+
+        EGLSurface newSurface = EGL_NO_SURFACE;
+        if (drawSurface)
+        {
+            SurfaceEGL *drawSurfaceEGL = GetImplAs<SurfaceEGL>(drawSurface);
+            newSurface                 = drawSurfaceEGL->getSurface();
+        }
+
+        EGLContext newContext = EGL_NO_CONTEXT;
+        if (context)
+        {
+            ContextEGL *contextEGL = GetImplAs<ContextEGL>(context);
+            newContext             = contextEGL->getContext();
+        }
+
+        if (currentContext.isExternalContext || (context && context->isExternal()))
+        {
+            ASSERT(currentContext.surface == EGL_NO_SURFACE);
+            if (!currentContext.isExternalContext)
+            {
+                // Switch to an ANGLE external context.
+                ASSERT(context);
+                ASSERT(currentContext.context == EGL_NO_CONTEXT);
+                currentContext.context           = newContext;
+                currentContext.isExternalContext = true;
+
+                // We only support using external surface with external context.
+                ASSERT(GetImplAs<SurfaceEGL>(drawSurface)->isExternal());
+                ASSERT(GetImplAs<SurfaceEGL>(drawSurface)->getSurface() == EGL_NO_SURFACE);
+            }
+            else if (context)
+            {
+                // For external contexts, the underlying native EGLContext might have been destroyed
+                // and recreated by the OS without ANGLE being told to unbind.
+                currentContext.context = newContext;
+                ASSERT(newSurface == EGL_NO_SURFACE);
+                ASSERT(newContext != EGL_NO_CONTEXT);
+                // We only support using external surface with external context.
+                ASSERT(GetImplAs<SurfaceEGL>(drawSurface)->isExternal());
+                ASSERT(GetImplAs<SurfaceEGL>(drawSurface)->getSurface() == EGL_NO_SURFACE);
+            }
+            else
+            {
+                // Release the ANGLE external context.
+                ASSERT(newSurface == EGL_NO_SURFACE);
+                ASSERT(newContext == EGL_NO_CONTEXT);
+                ASSERT(currentContext.context != EGL_NO_CONTEXT);
+                currentContext.context           = EGL_NO_CONTEXT;
+                currentContext.isExternalContext = false;
+            }
+
+            // Do not need to call eglMakeCurrent(), since we don't support switching EGLSurface for
+            // external context.
+        }
+        else if (newSurface != currentContext.surface || newContext != currentContext.context)
+        {
+            if (mEGL->makeCurrent(newSurface, newContext) == EGL_FALSE)
+            {
+                return egl::Error(mEGL->getError(), "eglMakeCurrent failed");
+            }
+            currentContext.surface = newSurface;
+            currentContext.context = newContext;
+        }
+    }
+
+    return ThreadSafeDisplayGL::makeCurrent(drawSurface, readSurface, context);
+}
+
+egl::Error ThreadSafeDisplayEGL::beforeDestroyContext(const gl::Context *context)
+{
+    ASSERT(context != nullptr);
+    if (context->isExternal())
+    {
+        return egl::NoError();
+    }
+
+    ContextEGL *contextEGL   = GetImplAs<ContextEGL>(context);
+    EGLContext nativeContext = contextEGL->getContext();
+
+    std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
     CurrentNativeContext &currentContext =
         mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
-
-    EGLSurface newSurface = EGL_NO_SURFACE;
-    if (drawSurface)
+    // Leave the native context alone while an external context is current on this thread: ANGLE
+    // does not know the application's native surfaces, so it could not restore its context
+    // afterwards.
+    if (currentContext.isExternalContext)
     {
-        SurfaceEGL *drawSurfaceEGL = GetImplAs<SurfaceEGL>(drawSurface);
-        newSurface                 = drawSurfaceEGL->getSurface();
+        return egl::NoError();
     }
-
-    EGLContext newContext = EGL_NO_CONTEXT;
-    if (context)
+    if (currentContext.context != nativeContext)
     {
-        ContextEGL *contextEGL = GetImplAs<ContextEGL>(context);
-        newContext             = contextEGL->getContext();
-    }
-
-    if (currentContext.isExternalContext || (context && context->isExternal()))
-    {
-        ASSERT(currentContext.surface == EGL_NO_SURFACE);
-        if (!currentContext.isExternalContext)
-        {
-            // Switch to an ANGLE external context.
-            ASSERT(context);
-            ASSERT(currentContext.context == EGL_NO_CONTEXT);
-            currentContext.context           = newContext;
-            currentContext.isExternalContext = true;
-
-            // We only support using external surface with external context.
-            ASSERT(GetImplAs<SurfaceEGL>(drawSurface)->isExternal());
-            ASSERT(GetImplAs<SurfaceEGL>(drawSurface)->getSurface() == EGL_NO_SURFACE);
-        }
-        else if (context)
-        {
-            // Switch surface but not context.
-            ASSERT(currentContext.context == newContext);
-            ASSERT(newSurface == EGL_NO_SURFACE);
-            ASSERT(newContext != EGL_NO_CONTEXT);
-            // We only support using external surface with external context.
-            ASSERT(GetImplAs<SurfaceEGL>(drawSurface)->isExternal());
-            ASSERT(GetImplAs<SurfaceEGL>(drawSurface)->getSurface() == EGL_NO_SURFACE);
-        }
-        else
-        {
-            // Release the ANGLE external context.
-            ASSERT(newSurface == EGL_NO_SURFACE);
-            ASSERT(newContext == EGL_NO_CONTEXT);
-            ASSERT(currentContext.context != EGL_NO_CONTEXT);
-            currentContext.context           = EGL_NO_CONTEXT;
-            currentContext.isExternalContext = false;
-        }
-
-        // Do not need to call eglMakeCurrent(), since we don't support switching EGLSurface for
-        // external context.
-        return DisplayGL::makeCurrent(display, drawSurface, readSurface, context);
-    }
-
-    if (newSurface != currentContext.surface || newContext != currentContext.context)
-    {
-        if (mEGL->makeCurrent(newSurface, newContext) == EGL_FALSE)
+        if (mEGL->makeCurrent(mMockPbuffer, nativeContext) == EGL_FALSE)
         {
             return egl::Error(mEGL->getError(), "eglMakeCurrent failed");
         }
-        currentContext.surface = newSurface;
-        currentContext.context = newContext;
+        currentContext.needsRestore = true;
     }
 
-    return DisplayGL::makeCurrent(display, drawSurface, readSurface, context);
+    return egl::NoError();
+}
+
+egl::Error ThreadSafeDisplayEGL::afterDestroyContext()
+{
+    std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+    CurrentNativeContext &currentContext =
+        mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+    if (currentContext.needsRestore)
+    {
+        currentContext.needsRestore = false;
+        if (!currentContext.isExternalContext)
+        {
+            if (mEGL->makeCurrent(currentContext.surface, currentContext.context) == EGL_FALSE)
+            {
+                return egl::Error(mEGL->getError(), "eglMakeCurrent failed");
+            }
+        }
+    }
+
+    return egl::NoError();
 }
 
 gl::Version DisplayEGL::getMaxSupportedESVersion() const
@@ -827,13 +880,22 @@ gl::Version DisplayEGL::getMaxSupportedESVersion() const
 void DisplayEGL::destroyNativeContext(EGLContext context)
 {
     // If this context is current, remove it from the tracking of current contexts to make sure we
-    // don't try to make it current again.
-    for (auto &currentContext : mCurrentNativeContexts)
+    // don't try to make it current again.  If it is current on this thread, also have
+    // afterDestroyContext() release it; that only runs for the calling thread's entry.
     {
-        if (currentContext.second.context == context)
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        const uint64_t currentThreadId = angle::GetCurrentThreadUniqueId();
+        for (auto &currentContext : mCurrentNativeContexts)
         {
-            currentContext.second.surface = EGL_NO_SURFACE;
-            currentContext.second.context = EGL_NO_CONTEXT;
+            if (currentContext.second.context == context)
+            {
+                currentContext.second.surface = EGL_NO_SURFACE;
+                currentContext.second.context = EGL_NO_CONTEXT;
+                if (currentContext.first == currentThreadId)
+                {
+                    currentContext.second.needsRestore = true;
+                }
+            }
         }
     }
 
@@ -940,7 +1002,7 @@ void DisplayEGL::setBlobCacheFuncs(EGLSetBlobFuncANDROID set, EGLGetBlobFuncANDR
     }
 }
 
-egl::Error DisplayEGL::makeCurrentSurfaceless(gl::Context *context)
+egl::Error ThreadSafeDisplayEGL::makeCurrentSurfaceless(gl::Context *context)
 {
     // Nothing to do because EGL always uses the same context and the previous surface can be left
     // current.
@@ -982,21 +1044,24 @@ egl::Error DisplayEGL::createRenderer(EGLContext shareContext,
     outRenderer->reset(new RendererEGL(std::move(functionsGL), mDisplayAttributes, this, context,
                                        isExternalContext));
 
-    CurrentNativeContext &currentContext =
-        mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
-    if (makeNewContextCurrent)
     {
-        currentContext.surface = mMockPbuffer;
-        currentContext.context = context;
-    }
-    else if (!isExternalContext)
-    {
-        // Reset the current context back to the previous state
-        if (mEGL->makeCurrent(currentContext.surface, currentContext.context) == EGL_FALSE)
+        std::lock_guard<angle::SimpleMutex> lock(mCurrentNativeContextsMutex);
+        CurrentNativeContext &currentContext =
+            mCurrentNativeContexts[angle::GetCurrentThreadUniqueId()];
+        if (makeNewContextCurrent)
         {
-            std::ostringstream err;
-            err << "eglMakeCurrent failed with " << egl::Error(mEGL->getError());
-            return egl::Error(EGL_NOT_INITIALIZED, err.str());
+            currentContext.surface = mMockPbuffer;
+            currentContext.context = context;
+        }
+        else if (!isExternalContext)
+        {
+            // Reset the current context back to the previous state
+            if (mEGL->makeCurrent(currentContext.surface, currentContext.context) == EGL_FALSE)
+            {
+                std::ostringstream err;
+                err << "eglMakeCurrent failed with " << egl::Error(mEGL->getError());
+                return egl::Error(EGL_NOT_INITIALIZED, err.str());
+            }
         }
     }
 
@@ -1018,10 +1083,10 @@ RendererGL *DisplayEGL::getRenderer() const
     return mRenderer.get();
 }
 
-egl::Error DisplayEGL::validateImageClientBuffer(const gl::Context *context,
-                                                 EGLenum target,
-                                                 EGLClientBuffer clientBuffer,
-                                                 const egl::AttributeMap &attribs) const
+egl::Error ThreadSafeDisplayEGL::validateImageClientBuffer(const gl::Context *context,
+                                                           EGLenum target,
+                                                           EGLClientBuffer clientBuffer,
+                                                           const egl::AttributeMap &attribs) const
 {
     switch (target)
     {
@@ -1029,7 +1094,8 @@ egl::Error DisplayEGL::validateImageClientBuffer(const gl::Context *context,
             return egl::NoError();
 
         default:
-            return DisplayGL::validateImageClientBuffer(context, target, clientBuffer, attribs);
+            return ThreadSafeDisplayGL::validateImageClientBuffer(context, target, clientBuffer,
+                                                                  attribs);
     }
 }
 
@@ -1066,51 +1132,73 @@ DeviceImpl *DisplayEGL::createDevice()
     return new DeviceEGL(this);
 }
 
-bool DisplayEGL::supportsDmaBufFormat(EGLint format)
+bool DrmFormatCache::contains(const FunctionsEGL *egl, EGLint format)
 {
-    return std::find(std::begin(mDrmFormats), std::end(mDrmFormats), format) !=
-           std::end(mDrmFormats);
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    ensureInitialized(egl);
+
+    return std::find(std::begin(mFormats), std::end(mFormats), format) != std::end(mFormats);
 }
 
-egl::Error DisplayEGL::queryDmaBufFormats(EGLint maxFormats, EGLint *formats, EGLint *numFormats)
-
+void DrmFormatCache::query(const FunctionsEGL *egl, angle::Span<EGLint> formats, EGLint *numFormats)
 {
-    if (!mDrmFormatsInitialized)
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    ensureInitialized(egl);
+
+    *numFormats = static_cast<EGLint>(mFormats.size());
+    // Do not copy data beyond the limits of either |formats| or the vector
+    const size_t copyCount = std::min(formats.size(), mFormats.size());
+    formats.copy_prefix_from(angle::Span<const EGLint>(mFormats).first(copyCount));
+}
+
+void DrmFormatCache::reset()
+{
+    std::lock_guard<angle::SimpleMutex> lock(mMutex);
+    mFormats.clear();
+    mInitialized = false;
+}
+
+void DrmFormatCache::ensureInitialized(const FunctionsEGL *egl)
+{
+    mMutex.assertLocked();
+    if (mInitialized)
     {
-        if (!mNoOpDmaBufImportModifiers)
-        {
-            EGLint numFormatsInit = 0;
-            if (mEGL->queryDmaBufFormatsEXT(0, nullptr, &numFormatsInit) && numFormatsInit > 0)
-            {
-                mDrmFormats.resize(numFormatsInit);
-                if (!mEGL->queryDmaBufFormatsEXT(numFormatsInit, mDrmFormats.data(),
-                                                 &numFormatsInit))
-                {
-                    mDrmFormats.resize(0);
-                }
-            }
-        }
-        mDrmFormatsInitialized = true;
+        return;
     }
 
-    EGLint formatsSize = static_cast<EGLint>(mDrmFormats.size());
-    *numFormats        = formatsSize;
-    if (maxFormats > 0)
+    EGLint numFormats = 0;
+    if (egl->queryDmaBufFormatsEXT(0, nullptr, &numFormats) && numFormats > 0)
     {
-        // Do not copy data beyond the limits of the vector
-        maxFormats = std::min(maxFormats, formatsSize);
-        std::memcpy(formats, mDrmFormats.data(), maxFormats * sizeof(EGLint));
+        mFormats.resize(numFormats);
+        if (!egl->queryDmaBufFormatsEXT(numFormats, mFormats.data(), &numFormats))
+        {
+            mFormats.clear();
+        }
+    }
+    mInitialized = true;
+}
+
+bool ThreadSafeDisplayEGL::supportsDmaBufFormat(EGLint format)
+{
+    return !mNoOpDmaBufImportModifiers && mDrmFormats.contains(mEGL, format);
+}
+
+egl::Error ThreadSafeDisplayEGL::queryDmaBufFormats(angle::Span<EGLint> formats, EGLint *numFormats)
+{
+    *numFormats = 0;
+    if (!mNoOpDmaBufImportModifiers)
+    {
+        mDrmFormats.query(mEGL, formats, numFormats);
     }
 
     return egl::NoError();
 }
 
-egl::Error DisplayEGL::queryDmaBufModifiers(EGLint drmFormat,
-                                            EGLint maxModifiers,
-                                            EGLuint64KHR *modifiers,
-                                            EGLBoolean *externalOnly,
-                                            EGLint *numModifiers)
-
+egl::Error ThreadSafeDisplayEGL::queryDmaBufModifiers(EGLint drmFormat,
+                                                      EGLint maxModifiers,
+                                                      EGLuint64KHR *modifiers,
+                                                      EGLBoolean *externalOnly,
+                                                      EGLint *numModifiers)
 {
     *numModifiers = 0;
     if (!mNoOpDmaBufImportModifiers)

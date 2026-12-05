@@ -9,6 +9,7 @@
 #include "test_utils/ANGLETest.h"
 
 #include "test_utils/gl_raii.h"
+#include "util/EGLWindow.h"
 #include "util/OSWindow.h"
 #include "util/shader_utils.h"
 #include "util/test_utils.h"
@@ -56,6 +57,14 @@ class MultisampleTestES3 : public MultisampleTest
 
 class MultisampleTestES32 : public MultisampleTest
 {};
+
+// Tests of framebuffer fetch, advanced blend (which may be emulated with framebuffer fetch), sRGB
+// write control, and legacy dithering on a multisampled default framebuffer.
+class MultisampleFramebufferFetchTestES3 : public MultisampleTest
+{
+  protected:
+    MultisampleFramebufferFetchTestES3() { setConfigColorSpace(EGL_GL_COLORSPACE_SRGB); }
+};
 
 // Test point rendering on a multisampled surface.  GLES2 section 3.3.1.
 TEST_P(MultisampleTest, Point)
@@ -294,12 +303,11 @@ TEST_P(MultisampleTest, AlphaToSampleCoverage)
     // http://anglebug.com/42264264
     ANGLE_SKIP_TEST_IF(IsOzone());
 
-    constexpr char kFS[] =
-        "precision highp float;\n"
-        "void main()\n"
-        "{\n"
-        "    gl_FragColor = vec4(1.0, 0.0, 0.0, 0.0);\n"
-        "}\n";
+    constexpr char kFS[] = R"(precision highp float;
+void main()
+{
+    gl_FragColor = vec4(1.0, 0.0, 0.0, 0.0);
+})";
     ANGLE_GL_PROGRAM(transparentRedProgram, essl1_shaders::vs::Simple(), kFS);
     glUseProgram(transparentRedProgram);
     glEnable(GL_DEPTH_TEST);
@@ -480,6 +488,228 @@ void main()
     EXPECT_PIXEL_COLOR_NEAR(0, kCopyHeight - 1, kResult, 1);
     EXPECT_PIXEL_COLOR_NEAR(kCopyWidth - 1, kCopyHeight - 1, kResult, 1);
     EXPECT_PIXEL_COLOR_NEAR(kCopyWidth / 2, kCopyHeight / 2, kResult, 1);
+}
+
+// Test that framebuffer fetch works on a multisampled default framebuffer that was previously
+// rendered to without framebuffer fetch, and vice versa.  Regression test for the Vulkan backend,
+// where the window surface used a single framebuffer for its multisampled color image regardless of
+// the framebuffer fetch mode, making it incompatible with the render pass with framebuffer fetch.
+TEST_P(MultisampleFramebufferFetchTestES3, FramebufferFetchAfterNonFetchDraw)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_shader_framebuffer_fetch"));
+
+    constexpr char kFS[] = R"(#version 300 es
+precision highp float;
+uniform vec4 u_color;
+layout(location = 0) out vec4 o_color;
+void main()
+{
+    o_color = u_color;
+})";
+
+    constexpr char kFetchFS[] = R"(#version 300 es
+#extension GL_EXT_shader_framebuffer_fetch : require
+precision highp float;
+uniform vec4 u_color;
+layout(location = 0) inout vec4 o_color;
+void main()
+{
+    o_color += u_color;
+})";
+
+    ANGLE_GL_PROGRAM(program, essl3_shaders::vs::Simple(), kFS);
+    const GLint colorLoc = glGetUniformLocation(program, "u_color");
+    ASSERT_NE(colorLoc, -1);
+
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // Draw red without framebuffer fetch.
+    glUseProgram(program);
+    glUniform4f(colorLoc, 1.0f, 0.0f, 0.0f, 1.0f);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::red);
+
+    // Only create the framebuffer fetch program now that the surface has been rendered to.  With
+    // the permanentlySwitchToFramebufferFetchMode feature, the Vulkan backend switches to
+    // framebuffer fetch mode as soon as such a program is linked.
+    ANGLE_GL_PROGRAM(fetchProgram, essl3_shaders::vs::Simple(), kFetchFS);
+    const GLint fetchColorLoc = glGetUniformLocation(fetchProgram, "u_color");
+    ASSERT_NE(fetchColorLoc, -1);
+
+    // Add blue with framebuffer fetch.
+    glUseProgram(fetchProgram);
+    glUniform4f(fetchColorLoc, 0.0f, 0.0f, 1.0f, 0.0f);
+    drawQuad(fetchProgram, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::magenta);
+
+    // Add green without framebuffer fetch, using additive blending.
+    glUseProgram(program);
+    glUniform4f(colorLoc, 0.0f, 1.0f, 0.0f, 0.0f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::white);
+
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test that advanced blend works on a multisampled default framebuffer that was previously rendered
+// to without advanced blend.  When advanced blend is emulated with framebuffer fetch, this is
+// similar to FramebufferFetchAfterNonFetchDraw.  This is the scenario of
+// dEQP-GLES31.functional.blend_equation_advanced.basic.* with a multisampled config, where previous
+// tests have rendered to the same window surface without advanced blend.
+TEST_P(MultisampleFramebufferFetchTestES3, AdvancedBlendAfterNonBlendDraw)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_KHR_blend_equation_advanced"));
+
+    constexpr char kFS[] = R"(#version 300 es
+precision highp float;
+uniform vec4 u_color;
+layout(location = 0) out vec4 o_color;
+void main()
+{
+    o_color = u_color;
+})";
+
+    constexpr char kBlendFS[] = R"(#version 300 es
+#extension GL_KHR_blend_equation_advanced : require
+precision highp float;
+layout(blend_support_multiply) out;
+uniform vec4 u_color;
+layout(location = 0) out vec4 o_color;
+void main()
+{
+    o_color = u_color;
+})";
+
+    ANGLE_GL_PROGRAM(program, essl3_shaders::vs::Simple(), kFS);
+    const GLint colorLoc = glGetUniformLocation(program, "u_color");
+    ASSERT_NE(colorLoc, -1);
+
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // Draw yellow with a program that doesn't support advanced blend.
+    glUseProgram(program);
+    glUniform4f(colorLoc, 1.0f, 1.0f, 0.0f, 1.0f);
+    drawQuad(program, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::yellow);
+
+    // Only create the advanced blend program now that the surface has been rendered to, see
+    // FramebufferFetchAfterNonFetchDraw.
+    ANGLE_GL_PROGRAM(blendProgram, essl3_shaders::vs::Simple(), kBlendFS);
+    const GLint blendColorLoc = glGetUniformLocation(blendProgram, "u_color");
+    ASSERT_NE(blendColorLoc, -1);
+
+    // Multiply by magenta with advanced blend, resulting in red.
+    glUseProgram(blendProgram);
+    glUniform4f(blendColorLoc, 1.0f, 0.0f, 1.0f, 1.0f);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_MULTIPLY_KHR);
+    glBlendBarrierKHR();
+    drawQuad(blendProgram, essl3_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::red);
+
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test that toggling GL_FRAMEBUFFER_SRGB_EXT works on a multisampled sRGB default framebuffer,
+// both across render passes and within a render pass.  Regression test for the Vulkan backend,
+// where the window surface used a single framebuffer for its multisampled color image regardless of
+// the sRGB write control mode.
+TEST_P(MultisampleFramebufferFetchTestES3, ToggleSrgbWriteControl)
+{
+    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_EXT_sRGB_write_control"));
+    // Toggling sRGB write control on the default framebuffer in the Vulkan backend requires
+    // VK_KHR_swapchain_mutable_format (GL_EXT_sRGB_write_control is exposed without it when
+    // exposeNonConformantExtensionsAndVersions is enabled by the test harness).
+    ANGLE_SKIP_TEST_IF(IsVulkan() &&
+                       !getEGLWindow()->isFeatureEnabled(Feature::SupportsSwapchainMutableFormat));
+
+    constexpr GLColor kLinearColor(13, 54, 133, 255);
+    constexpr GLColor kSrgbColor(64, 127, 191, 255);
+
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::UniformColor());
+    glUseProgram(program);
+    const GLint colorLoc = glGetUniformLocation(program, essl1_shaders::ColorUniform());
+    ASSERT_NE(colorLoc, -1);
+    glUniform4fv(colorLoc, 1, kLinearColor.toNormalizedVector().data());
+
+    // Draw with sRGB encoding disabled, then read back (closing the render pass).
+    glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kLinearColor, 1);
+
+    // Draw with sRGB encoding enabled, then read back.
+    glEnable(GL_FRAMEBUFFER_SRGB_EXT);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kSrgbColor, 1);
+
+    // Also toggle sRGB encoding within a render pass without reading back in between.
+    glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    glEnable(GL_FRAMEBUFFER_SRGB_EXT);
+    drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    EXPECT_PIXEL_COLOR_NEAR(0, 0, kSrgbColor, 1);
+
+    ASSERT_GL_NO_ERROR();
+}
+
+// Test that toggling GL_DITHER works on a multisampled default framebuffer, both across render
+// passes and within a render pass, over multiple frames.  Each frame is also swapped with an open
+// render pass, alternating the dither state between frames, which resolves the multisampled image
+// with both dither states.  Regression test for WindowSurfaceVk ancillary framebuffers with
+// VK_EXT_legacy_dithering and render pass objects.
+TEST_P(MultisampleFramebufferFetchTestES3, ToggleDither)
+{
+    ANGLE_GL_PROGRAM(program, essl1_shaders::vs::Simple(), essl1_shaders::fs::UniformColor());
+    const GLint colorLoc = glGetUniformLocation(program, essl1_shaders::ColorUniform());
+    ASSERT_NE(colorLoc, -1);
+
+    auto drawColor = [&](const GLColor &color) {
+        glUseProgram(program);
+        glUniform4fv(colorLoc, 1, color.toNormalizedVector().data());
+        drawQuad(program, essl1_shaders::PositionAttrib(), 0.5f);
+    };
+
+    constexpr int kFrameCount = 3;
+    for (int frame = 0; frame < kFrameCount; ++frame)
+    {
+        // Toggle GL_DITHER across render passes.
+        glEnable(GL_DITHER);
+        drawColor(GLColor::red);
+        EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::red);
+
+        glDisable(GL_DITHER);
+        drawColor(GLColor::green);
+        EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::green);
+
+        glEnable(GL_DITHER);
+        drawColor(GLColor::blue);
+        EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::blue);
+
+        // Also toggle GL_DITHER within a render pass without reading back in between.
+        glDisable(GL_DITHER);
+        drawColor(GLColor::red);
+        glEnable(GL_DITHER);
+        drawColor(GLColor::green);
+        EXPECT_PIXEL_RECT_EQ(0, 0, kWindowWidth, kWindowHeight, GLColor::green);
+
+        // Swap with an open render pass, alternating the dither state between frames.
+        if (frame % 2 == 0)
+        {
+            glEnable(GL_DITHER);
+        }
+        else
+        {
+            glDisable(GL_DITHER);
+        }
+        drawColor(GLColor::blue);
+        swapBuffers();
+    }
+
+    ASSERT_GL_NO_ERROR();
 }
 
 class MultisampleResolveTest : public ANGLETest<>
@@ -1145,6 +1375,135 @@ TEST_P(MultisampleResolveTest, DrawAndResolveMultipleTimes)
     EXPECT_PIXEL_RECT_EQ(width / 2, height / 2, width / 4, height / 4, GLColor(255, 255, 128, 255));
 }
 
+// Tests that a single blit which resolves color, depth and stencil at once does not drop the
+// depth/stencil aspects.
+//
+// The blit is deliberately shaped so that backends take their fastest resolve path: source and
+// destination are the same size, the blit covers the whole surface and there is no scaling,
+// flipping, scissoring or color masking.  On D3D11 this is the shape that maps onto
+// ID3D11DeviceContext::ResolveSubresource.  A fast path that only handles the color aspect would
+// silently lose the depth and stencil resolve, so all three are verified afterwards.
+TEST_P(MultisampleResolveTest, ResolveColorDepthStencilInOneBlit)
+{
+    constexpr GLint kSize       = 16;
+    constexpr GLint kSamples    = 4;
+    constexpr GLint kStencilRef = 0x55;
+    // drawQuad() takes a clip space Z, which maps to a depth value of (z + 1) / 2.
+    constexpr GLfloat kQuadZ    = 0.3f;   // depth 0.65
+    constexpr GLfloat kNearerZ  = -0.1f;  // depth 0.45
+    constexpr GLfloat kFartherZ = 0.7f;   // depth 0.85
+
+    // Multisampled framebuffer with color, depth and stencil.
+    GLRenderbuffer msaaColor;
+    glBindRenderbuffer(GL_RENDERBUFFER, msaaColor);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, kSamples, GL_RGBA8, kSize, kSize);
+
+    GLRenderbuffer msaaDepthStencil;
+    glBindRenderbuffer(GL_RENDERBUFFER, msaaDepthStencil);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, kSamples, GL_DEPTH24_STENCIL8, kSize, kSize);
+
+    GLFramebuffer msaaFBO;
+    glBindFramebuffer(GL_FRAMEBUFFER, msaaFBO);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msaaColor);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                              msaaDepthStencil);
+    EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    // Single sampled framebuffer with matching formats and dimensions.
+    GLRenderbuffer resolveColor;
+    glBindRenderbuffer(GL_RENDERBUFFER, resolveColor);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, kSize, kSize);
+
+    GLRenderbuffer resolveDepthStencil;
+    glBindRenderbuffer(GL_RENDERBUFFER, resolveDepthStencil);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, kSize, kSize);
+
+    GLFramebuffer resolveFBO;
+    glBindFramebuffer(GL_FRAMEBUFFER, resolveFBO);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolveColor);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                              resolveDepthStencil);
+    EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    glViewport(0, 0, kSize, kSize);
+
+    // Give the resolve target known contents that differ from what the resolve should produce, so
+    // that a dropped aspect is caught deterministically rather than reading undefined data.
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClearDepthf(1.0f);
+    glClearStencil(0);
+    glStencilMask(0xFF);
+    glDepthMask(GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    // Render red at depth kQuadZ with stencil kStencilRef into the multisampled framebuffer.
+    glBindFramebuffer(GL_FRAMEBUFFER, msaaFBO);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, kStencilRef, 0xFF);
+    glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
+
+    ANGLE_GL_PROGRAM(red, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    drawQuad(red, essl1_shaders::PositionAttrib(), kQuadZ);
+    ASSERT_GL_NO_ERROR();
+
+    // Resolve all three aspects in one full surface, unscaled, unflipped blit.
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, msaaFBO);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolveFBO);
+    glBlitFramebuffer(0, 0, kSize, kSize, 0, 0, kSize, kSize,
+                      GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT,
+                      GL_NEAREST);
+    ASSERT_GL_NO_ERROR();
+
+    // Verify color.
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolveFBO);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kSize, kSize, GLColor::red);
+
+    ANGLE_GL_PROGRAM(green, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    ANGLE_GL_PROGRAM(blue, essl1_shaders::vs::Simple(), essl1_shaders::fs::Blue());
+
+    // Verify depth: with GL_LESS, a quad in front of the resolved depth must pass and a quad
+    // behind it must fail.  If the depth resolve was dropped the buffer would still be at the
+    // cleared value of 1.0 and the second draw would incorrectly pass.
+    glBindFramebuffer(GL_FRAMEBUFFER, resolveFBO);
+    glDisable(GL_STENCIL_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_FALSE);
+
+    drawQuad(green, essl1_shaders::PositionAttrib(), kNearerZ);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kSize, kSize, GLColor::green);
+
+    drawQuad(blue, essl1_shaders::PositionAttrib(), kFartherZ);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kSize, kSize, GLColor::green);
+
+    // Verify stencil: only draws referencing kStencilRef may pass.  If the stencil resolve was
+    // dropped the buffer would still be at the cleared value of 0 and the results would invert.
+    // The color buffer is reset first so that these checks cannot be masked by the pixels the
+    // depth checks above left behind.
+    glDisable(GL_DEPTH_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glEnable(GL_STENCIL_TEST);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+
+    // Depth testing is off for these draws, so the Z here only needs to be inside the frustum.
+    glStencilFunc(GL_EQUAL, kStencilRef, 0xFF);
+    drawQuad(red, essl1_shaders::PositionAttrib(), kQuadZ);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kSize, kSize, GLColor::red);
+
+    glStencilFunc(GL_NOTEQUAL, kStencilRef, 0xFF);
+    drawQuad(blue, essl1_shaders::PositionAttrib(), kQuadZ);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kSize, kSize, GLColor::red);
+
+    ASSERT_GL_NO_ERROR();
+}
+
 // Tests resolve after the read framebuffer's attachment has been swapped out.
 TEST_P(MultisampleResolveTest, SwitchAttachmentsBeforeResolve)
 {
@@ -1220,6 +1579,71 @@ TEST_P(MultisampleResolveTest, SwitchAttachmentsBeforeResolve)
     EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight, GLColor::green);
 }
 
+// Test that draw with glColorMask set to false on the multisampled FBO and then resolve. The
+// content in multisampled FBO before the masked draw should be applied to the resolve target
+TEST_P(MultisampleResolveTest, ColorMaskedDrawThenResolve)
+{
+    constexpr GLsizei kWidth  = 16;
+    constexpr GLsizei kHeight = 24;
+
+    // Multisampled framebuffer.
+    GLRenderbuffer msaaRenderbuffer;
+    glBindRenderbuffer(GL_RENDERBUFFER, msaaRenderbuffer);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA8, kWidth, kHeight);
+    GLFramebuffer msaaFBO;
+    glBindFramebuffer(GL_FRAMEBUFFER, msaaFBO);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
+                              msaaRenderbuffer);
+    EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    // Single-sampled framebuffer, the resolve target.
+    GLTexture resolveTexture;
+    glBindTexture(GL_TEXTURE_2D, resolveTexture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kWidth, kHeight);
+    GLFramebuffer resolveFBO;
+    glBindFramebuffer(GL_FRAMEBUFFER, resolveFBO);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, resolveTexture, 0);
+    EXPECT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
+
+    ANGLE_GL_PROGRAM(redProgram, essl1_shaders::vs::Simple(), essl1_shaders::fs::Red());
+    ANGLE_GL_PROGRAM(greenProgram, essl1_shaders::vs::Simple(), essl1_shaders::fs::Green());
+    glViewport(0, 0, kWidth, kHeight);
+
+    // Store red content to the multisampled color attachment.
+    glBindFramebuffer(GL_FRAMEBUFFER, msaaFBO);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    drawQuad(redProgram, essl1_shaders::PositionAttrib(), 0.5f);
+
+    // Store blue content to the resolved color attachment.
+    glBindFramebuffer(GL_FRAMEBUFFER, resolveFBO);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // Flush the commands so far
+    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::blue);
+    ASSERT_GL_NO_ERROR();
+
+    // Issue a masked draw to multisampled framebuffer, which should not change the framebuffer
+    // content because color mask is GL_FALSE
+    glBindFramebuffer(GL_FRAMEBUFFER, msaaFBO);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    drawQuad(greenProgram, essl1_shaders::PositionAttrib(), 0.5f);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    // Resolve into the single-sampled framebuffer
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolveFBO);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, msaaFBO);
+    glBlitFramebuffer(0, 0, kWidth, kHeight, 0, 0, kWidth, kHeight, GL_COLOR_BUFFER_BIT,
+                      GL_NEAREST);
+    ASSERT_GL_NO_ERROR();
+
+    // Reading the resolve target. The result must be the stored content
+    // of the multisampled attachment, which is the red quad drawn earlier
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolveFBO);
+    EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight, GLColor::red);
+    ASSERT_GL_NO_ERROR();
+}
+
 ANGLE_INSTANTIATE_TEST_ES2_AND_ES3_AND_ES31_AND(
     MultisampleTest,
     ES3_VULKAN().enable(Feature::EmulatedPrerotation90),
@@ -1239,6 +1663,19 @@ ANGLE_INSTANTIATE_TEST_ES32_AND(MultisampleTestES32,
                                 ES32_VULKAN().enable(Feature::EmulatedPrerotation90),
                                 ES32_VULKAN().enable(Feature::EmulatedPrerotation180),
                                 ES32_VULKAN().enable(Feature::EmulatedPrerotation270));
+
+// The issues these tests cover are specific to render pass objects (as opposed to dynamic
+// rendering), and to advanced blend emulation through framebuffer fetch.
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(MultisampleFramebufferFetchTestES3);
+ANGLE_INSTANTIATE_TEST_ES3_AND(MultisampleFramebufferFetchTestES3,
+                               ES3_VULKAN().disable(Feature::PreferDynamicRendering),
+                               ES3_VULKAN()
+                                   .disable(Feature::PreferDynamicRendering)
+                                   .disable(Feature::SupportsBlendOperationAdvanced),
+                               ES3_VULKAN_SWIFTSHADER().disable(Feature::PreferDynamicRendering),
+                               ES3_VULKAN_SWIFTSHADER()
+                                   .disable(Feature::PreferDynamicRendering)
+                                   .disable(Feature::SupportsBlendOperationAdvanced));
 
 ANGLE_INSTANTIATE_TEST_ES3_AND(
     MultisampleResolveTest,

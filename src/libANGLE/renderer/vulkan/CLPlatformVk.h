@@ -8,14 +8,10 @@
 #ifndef LIBANGLE_RENDERER_VULKAN_CLPLATFORMVK_H_
 #define LIBANGLE_RENDERER_VULKAN_CLPLATFORMVK_H_
 
-#include "common/MemoryBuffer.h"
-#include "common/SimpleMutex.h"
-#include "libANGLE/angletypes.h"
-#include "libANGLE/renderer/CLPlatformImpl.h"
-
 #include "libANGLE/renderer/vulkan/vk_utils.h"
 
-#include "libANGLE/Display.h"
+#include "libANGLE/renderer/CLPlatformImpl.h"
+
 #include "libANGLE/SizedMRUCache.h"
 
 namespace rx
@@ -59,6 +55,7 @@ class CLPlatformVk : public CLPlatformImpl, public vk::ErrorContext, public vk::
     // vk::GlobalOps
     void putBlob(const angle::BlobCacheKey &key, const angle::MemoryBuffer &value) override;
     bool getBlob(const angle::BlobCacheKey &key, angle::BlobCacheValue *valueOut) override;
+    bool getBlobSize(const angle::BlobCacheKey &key, size_t *sizeOut) override;
     std::shared_ptr<angle::WaitableEvent> postMultiThreadWorkerTask(
         const std::shared_ptr<angle::Closure> &task) override;
     void notifyDeviceLost() override;
@@ -72,7 +69,8 @@ class CLPlatformVk : public CLPlatformImpl, public vk::ErrorContext, public vk::
     const char *getWSILayer() { return nullptr; }
 
     mutable angle::SimpleMutex mBlobCacheMutex;
-    angle::SizedMRUCache<angle::BlobCacheKey, angle::MemoryBuffer> mBlobCache;
+    angle::SizedMRUCache<angle::BlobCacheKey, std::shared_ptr<const angle::MemoryBuffer>>
+        mBlobCache;
 };
 
 constexpr cl_version CLPlatformVk::GetVersion()

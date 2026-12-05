@@ -39,6 +39,18 @@ bool IsSupportedMultiplanarFormat(DXGI_FORMAT dxgiFormat);
 
 const Format &GetYUVPlaneFormat(DXGI_FORMAT dxgiFormat, int plane);
 
+// Returns the format entry for wrapping packed 10-bit YUV client buffers
+// (Y410/Y210), or nullptr for other formats. The texture keeps its native
+// DXGI format; the SRV uses the documented view alias (R10G10B10A2_UNORM /
+// R16G16B16A16_UNORM).
+const Format *GetPackedYUVFormat(DXGI_FORMAT dxgiFormat);
+
+bool IsPackedYUVFormat(DXGI_FORMAT dxgiFormat);
+
+// Returns how many pixels of the texture one texel of the view a packed YUV texture is rendered to
+// and read through covers: 2 for Y210, whose R16G16B16A16_UNORM view is half as wide, 1 otherwise.
+GLuint GetPackedYUVPixelsPerTexel(DXGI_FORMAT dxgiFormat);
+
 struct DXGIFormatSize
 {
     DXGIFormatSize(GLuint pixelBits, GLuint blockWidth, GLuint blockHeight);

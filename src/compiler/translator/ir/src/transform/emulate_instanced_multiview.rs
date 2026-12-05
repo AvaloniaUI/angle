@@ -44,7 +44,7 @@ pub fn run(ir: &mut IR, options: &Options) {
 
 fn replace_view_id(state: &mut State, options: &Options) -> TypedId {
     let view_id_built_in = state.ir_meta.get_built_in_variable(BuiltIn::ViewIDOVR);
-    let view_id_name = Name::new_exact("ViewID_OVR");
+    let view_id_name = Name::new_exact(b"ViewID_OVR");
 
     let decoration = if options.shader_type == ShaderType::Fragment {
         Decoration::EmulatedViewIDIn
@@ -68,6 +68,7 @@ fn replace_view_id(state: &mut State, options: &Options) -> TypedId {
                 view_id_name,
                 TYPE_ID_UINT,
                 Precision::High,
+                false,
                 Decorations::new(vec![decoration]),
                 None,
                 None,
@@ -83,7 +84,10 @@ fn replace_instance_id(state: &mut State) -> (TypedId, TypedId) {
 
     // Make a duplicate of gl_InstanceID to add to globals, and let the shader use the replacement.
     (
-        state.ir_meta.declare_cached_global_for_variable(replaced_instance_id, "InstanceID").1,
+        state
+            .ir_meta
+            .declare_cached_global_for_variable(replaced_instance_id, b"InstanceID", None)
+            .1,
         replaced_instance_id_typed,
     )
 }
@@ -96,8 +100,7 @@ fn generate_preamble(
     view_id: TypedId,
 ) -> Block {
     let mut preamble = Block::new();
-    // Note: if multiview is enabled via #extension all, num_views may not be set.
-    let num_views = state.ir_meta.get_constant_uint_typed(state.ir_meta.get_num_views().max(1));
+    let mut builder = instruction::Builder::<&mut Block>::new(&mut preamble);
 
     // Initialize InstanceID and ViewID_OVR as such:
     //
@@ -113,25 +116,23 @@ fn generate_preamble(
     //     instance'      = ConstructScalarFromScalar instance       // cast to int
     //                      Store instance_id instance'
     //                      Store view_id view
-    let flat_instance =
-        preamble.add_typed_instruction(instruction::load(state.ir_meta, instance_id_built_in));
-    let flat_instance = preamble.add_typed_instruction(instruction::construct(
-        state.ir_meta,
-        TYPE_ID_UINT,
-        vec![flat_instance],
-    ));
-    let instance =
-        preamble.add_typed_instruction(instruction::div(state.ir_meta, flat_instance, num_views));
-    let view =
-        preamble.add_typed_instruction(instruction::imod(state.ir_meta, flat_instance, num_views));
-    let instance = preamble.add_typed_instruction(instruction::construct(
-        state.ir_meta,
-        TYPE_ID_INT,
-        vec![instance],
-    ));
+    let flat_instance = builder.load(state.ir_meta, instance_id_built_in);
+    let flat_instance = builder.construct(state.ir_meta, TYPE_ID_UINT, vec![flat_instance], None);
+    // Note: if multiview is enabled via #extension all, num_views may not be set.
+    // For BinaryOpCode::Div and BinaryOpCode::IMod,
+    // Result precision should propagate to both operands. See ir::instruction::propagate()
+    // Since the result precision is the higher of the two operands' precision,
+    // we only need to ensure num_views has an assigned precision less than or equal to
+    // flat_instance.precision. Use flat_instance.precision for simplicity.
+    let num_views = state
+        .ir_meta
+        .get_constant_uint_typed(state.ir_meta.get_num_views().max(1), flat_instance.precision);
+    let instance = builder.div(state.ir_meta, flat_instance, num_views);
+    let view = builder.imod(state.ir_meta, flat_instance, num_views);
+    let instance = builder.construct(state.ir_meta, TYPE_ID_INT, vec![instance], None);
 
-    preamble.add_void_instruction(OpCode::Store(instance_id, instance));
-    preamble.add_void_instruction(OpCode::Store(view_id, view));
+    builder.store(state.ir_meta, instance_id, instance);
+    builder.store(state.ir_meta, view_id, view);
 
     // If needed, set gl_Layer as well
     if options.select_viewport_layer {
@@ -139,9 +140,10 @@ fn generate_preamble(
         let base_layer_index = state
             .ir_meta
             .declare_variable(
-                Name::new_exact("multiviewBaseViewLayerIndex"),
+                Name::new_exact(b"multiviewBaseViewLayerIndex"),
                 TYPE_ID_INT,
                 Precision::High,
+                false,
                 Decorations::new(vec![Decoration::Uniform]),
                 None,
                 None,
@@ -161,16 +163,11 @@ fn generate_preamble(
         //     base  = Load multiviewBaseViewLayerIndex
         //     layer = Add view' base
         //             Store gl_layer layer
-        let view = preamble.add_typed_instruction(instruction::construct(
-            state.ir_meta,
-            TYPE_ID_INT,
-            vec![view],
-        ));
-        let base =
-            preamble.add_typed_instruction(instruction::load(state.ir_meta, base_layer_index));
-        let layer = preamble.add_typed_instruction(instruction::add(state.ir_meta, view, base));
+        let view = builder.construct(state.ir_meta, TYPE_ID_INT, vec![view], None);
+        let base = builder.load(state.ir_meta, base_layer_index);
+        let layer = builder.add(state.ir_meta, view, base);
 
-        preamble.add_void_instruction(OpCode::Store(layer_built_in, layer));
+        builder.store(state.ir_meta, layer_built_in, layer);
     }
 
     preamble

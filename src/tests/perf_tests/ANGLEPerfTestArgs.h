@@ -32,6 +32,7 @@ extern int gSleepBetweenTrialMs;
 extern bool gNoFinish;
 extern bool gRetraceMode;
 extern bool gMinimizeGPUWork;
+extern bool gSkipBlitInOffscreen;
 extern bool gTraceTestValidation;
 extern const char *gTraceInterpreter;
 extern const char *gPerfCounters;
@@ -46,7 +47,11 @@ extern const char *gRequestedExtensions;
 extern bool gIncludeInactiveResources;
 extern bool gTrackGPUTime;
 extern bool gAddSwapIntoGPUTime;
+extern bool gTrackFrameWallTime;
 extern bool gAddSwapIntoFrameWallTime;
+extern int gTrackVulkanApiWallTime;
+extern bool gCapturedFrameCountOnly;
+extern const char *gFrameTimesFile;
 
 // Constant for when trace's frame count should be used
 constexpr int kAllFrames = -1;

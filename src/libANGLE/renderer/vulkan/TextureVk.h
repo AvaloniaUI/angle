@@ -80,7 +80,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                               const gl::ImageIndex &index,
                               GLenum internalFormat,
                               GLenum type,
-                              GLint sourceLevelGL,
+                              gl::LevelIndex ownSourceLevelGL,
                               bool unpackFlipY,
                               bool unpackPremultiplyAlpha,
                               bool unpackUnmultiplyAlpha,
@@ -88,7 +88,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
     angle::Result copySubTexture(const gl::Context *context,
                                  const gl::ImageIndex &index,
                                  const gl::Offset &destOffset,
-                                 GLint sourceLevelGL,
+                                 gl::LevelIndex ownSourceLevelGL,
                                  const gl::Box &sourceBox,
                                  bool unpackFlipY,
                                  bool unpackPremultiplyAlpha,
@@ -97,28 +97,25 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
 
     angle::Result copyRenderbufferSubData(const gl::Context *context,
                                           const gl::Renderbuffer *srcBuffer,
-                                          GLint srcLevel,
                                           GLint srcX,
                                           GLint srcY,
-                                          GLint srcZ,
-                                          GLint dstLevel,
+                                          gl::LevelIndex dstLevel,
                                           GLint dstX,
                                           GLint dstY,
-                                          GLint dstZ,
+                                          gl::LayerIndex dstZ,
                                           GLsizei srcWidth,
-                                          GLsizei srcHeight,
-                                          GLsizei srcDepth) override;
+                                          GLsizei srcHeight) override;
 
     angle::Result copyTextureSubData(const gl::Context *context,
                                      const gl::Texture *srcTexture,
-                                     GLint srcLevel,
+                                     gl::LevelIndex srcLevel,
                                      GLint srcX,
                                      GLint srcY,
-                                     GLint srcZ,
-                                     GLint dstLevel,
+                                     gl::LayerIndex srcZ,
+                                     gl::LevelIndex dstLevel,
                                      GLint dstX,
                                      GLint dstY,
-                                     GLint dstZ,
+                                     gl::LayerIndex dstZ,
                                      GLsizei srcWidth,
                                      GLsizei srcHeight,
                                      GLsizei srcDepth) override;
@@ -127,13 +124,13 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                                         const gl::Texture *source) override;
 
     angle::Result clearImage(const gl::Context *context,
-                             GLint level,
+                             gl::LevelIndex level,
                              GLenum format,
                              GLenum type,
                              const uint8_t *data) override;
 
     angle::Result clearSubImage(const gl::Context *context,
-                                GLint level,
+                                gl::LevelIndex level,
                                 const gl::Box &area,
                                 GLenum format,
                                 GLenum type,
@@ -204,7 +201,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
 
     angle::Result initializeContentsWithBlack(const gl::Context *context,
                                               GLenum binding,
-                                              const gl::ImageIndex &imageIndex);
+                                              const gl::OwnerImageIndex &imageIndex);
 
     GLint getRequiredExternalTextureImageUnits([[maybe_unused]] const gl::Context *context) override
     {
@@ -223,6 +220,14 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
     {
         ASSERT(mImage && mImage->valid());
         return *mImage;
+    }
+
+    // Unlike getImage(), works before the image has storage, so white box tests can inspect
+    // updates that are staged against an unallocated image.
+    size_t getLevelUpdateCountForTesting(gl::OwnerLevel level) const
+    {
+        ASSERT(mImage);
+        return mImage->getLevelUpdateCount(level);
     }
 
     void retainBufferViews(vk::CommandBufferHelperCommon *commandBufferHelper)
@@ -269,19 +274,21 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
         mY2YSampler.reset();
     }
 
-    // Normally, initialize the image with enabled mipmap level counts.
-    angle::Result ensureImageInitialized(ContextVk *contextVk, ImageMipLevels mipLevels);
+    // Initialize the image, also ensure that read views are created if not already.
+    angle::Result ensureImageAndReadViewsInitialized(ContextVk *contextVk,
+                                                     ImageMipLevels mipLevels);
 
     vk::ImageOrBufferViewSubresourceSerial getImageViewSubresourceSerial(
         const gl::SamplerState &samplerState,
         bool staticTexelFetchAccess) const
     {
         ASSERT(mImage != nullptr);
-        gl::SrgbDecode srgbDecode = (samplerState.getSRGBDecode() == GL_SKIP_DECODE_EXT)
-                                        ? gl::SrgbDecode::Skip
-                                        : gl::SrgbDecode::Default;
-        mImageView.updateSrgbDecode(*mImage, srgbDecode);
-        mImageView.updateStaticTexelFetch(*mImage, staticTexelFetchAccess);
+        const gl::SrgbDecode srgbDecode  = (samplerState.getSRGBDecode() == GL_SKIP_DECODE_EXT)
+                                               ? gl::SrgbDecode::Skip
+                                               : gl::SrgbDecode::Default;
+        const angle::Format &imageFormat = mImage->getActualFormat();
+        mImageView.updateSrgbDecode(imageFormat, srgbDecode);
+        mImageView.updateStaticTexelFetch(imageFormat, staticTexelFetchAccess);
 
         if (mImageView.getColorspaceForRead() == vk::ImageViewColorspace::SRGB)
         {
@@ -308,7 +315,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                               const gl::PixelPackState &packState,
                               gl::Buffer *packBuffer,
                               gl::TextureTarget target,
-                              GLint level,
+                              gl::LevelIndex level,
                               GLenum format,
                               GLenum type,
                               void *pixels) override;
@@ -317,7 +324,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                                         const gl::PixelPackState &packState,
                                         gl::Buffer *packBuffer,
                                         gl::TextureTarget target,
-                                        GLint level,
+                                        gl::LevelIndex level,
                                         void *pixels) override;
 
     ANGLE_INLINE bool hasBeenBoundAsImage() const { return mState.hasBeenBoundAsImage(); }
@@ -327,23 +334,14 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
     }
     vk::BufferHelper *getPossiblyEmulatedTextureBuffer(vk::ErrorContext *context) const;
 
-    bool isSRGBOverrideEnabled() const
-    {
-        return mState.getSRGBOverride() != gl::SrgbOverride::Default;
-    }
-
-    angle::Result updateSrgbDecodeState(ContextVk *contextVk, const gl::SamplerState &samplerState)
+    void updateSrgbDecodeState(const gl::SamplerState &samplerState)
     {
         ASSERT(mImage != nullptr && mImage->valid());
-        gl::SrgbDecode srgbDecode = (samplerState.getSRGBDecode() == GL_SKIP_DECODE_EXT)
-                                        ? gl::SrgbDecode::Skip
-                                        : gl::SrgbDecode::Default;
-        mImageView.updateSrgbDecode(*mImage, srgbDecode);
-        if (mImageView.hasColorspaceOverrideForRead(*mImage))
-        {
-            ANGLE_TRY(ensureMutable(contextVk));
-        }
-        return angle::Result::Continue;
+        const gl::SrgbDecode srgbDecode  = (samplerState.getSRGBDecode() == GL_SKIP_DECODE_EXT)
+                                               ? gl::SrgbDecode::Skip
+                                               : gl::SrgbDecode::Default;
+        const angle::Format &imageFormat = mImage->getActualFormat();
+        mImageView.updateSrgbDecode(imageFormat, srgbDecode);
     }
 
     angle::Result ensureRenderable(ContextVk *contextVk, TextureUpdateResult *updateResultOut);
@@ -373,12 +371,6 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                                              GLint *rates) override;
 
   private:
-    // Transform an image index from the frontend into one that can be used on the backing
-    // ImageHelper, taking into account mipmap or cube face offsets
-    gl::ImageIndex getNativeImageIndex(const gl::ImageIndex &inputImageIndex) const;
-    gl::LevelIndex getNativeImageLevel(gl::LevelIndex frontendLevel) const;
-    uint32_t getNativeImageLayer(uint32_t frontendLayer) const;
-
     // Get the layer count for views.
     uint32_t getImageViewLayerCount() const;
     // Get the level count for views.
@@ -388,13 +380,13 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
     angle::Result ensureImageAllocated(ContextVk *contextVk, const vk::Format &format);
     void setImageHelper(ContextVk *contextVk,
                         vk::ImageHelper *imageHelper,
-                        gl::TextureType imageType,
-                        uint32_t imageLevelOffset,
-                        uint32_t imageLayerOffset,
                         bool selfOwned);
-
-    vk::ImageViewHelper &getImageViews() { return mImageView; }
-    const vk::ImageViewHelper &getImageViews() const { return mImageView; }
+    void getRenderTargetLayerCountAndIndex(const gl::ImageIndex &index,
+                                           gl::LayerIndex *layerIndex,
+                                           GLuint *layerCount,
+                                           GLuint *imageLayerCount);
+    angle::Result syncAsAttachmentRenderTarget(const gl::Context *context,
+                                               GLsizei samples);
 
     angle::Result ensureRenderableWithFormat(ContextVk *contextVk,
                                              const vk::Format &format,
@@ -425,7 +417,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
     // If an image is in use by the GPU but is overwritten completely, a new VkImage can be created
     // instead to avoid creating an unnecessary dependency.
     angle::Result ghostOnOverwrite(ContextVk *contextVk,
-                                   const gl::ImageIndex &index,
+                                   const gl::OwnerImageIndex &index,
                                    const gl::Box &area);
 
     angle::Result setImageImpl(const gl::Context *context,
@@ -437,7 +429,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                                gl::Buffer *unpackBuffer,
                                const uint8_t *pixels);
     angle::Result setSubImageImpl(const gl::Context *context,
-                                  const gl::ImageIndex &index,
+                                  const gl::OwnerImageIndex &index,
                                   const gl::Box &area,
                                   const gl::InternalFormat &formatInfo,
                                   GLenum type,
@@ -448,7 +440,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
 
     // Used to clear a texture to a given value in part or whole.
     angle::Result clearSubImageImpl(const gl::Context *context,
-                                    GLint level,
+                                    gl::LevelIndex level,
                                     const gl::Box &clearArea,
                                     vk::ClearTextureMode clearMode,
                                     GLenum format,
@@ -456,13 +448,13 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                                     const uint8_t *data);
 
     angle::Result ensureImageInitializedIfUpdatesNeedStageOrFlush(ContextVk *contextVk,
-                                                                  gl::LevelIndex level,
+                                                                  gl::OwnerLevel level,
                                                                   const vk::Format &vkFormat,
                                                                   vk::ApplyImageUpdate applyUpdate,
                                                                   bool usesBufferForUpdate);
 
     angle::Result copyImageDataToBufferAndGetData(ContextVk *contextVk,
-                                                  gl::LevelIndex sourceLevelGL,
+                                                  gl::OwnerLevel sourceLevelGL,
                                                   uint32_t layerCount,
                                                   const gl::Box &sourceArea,
                                                   QueueSubmitReason reason,
@@ -471,7 +463,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
 
     angle::Result copyBufferDataToImage(ContextVk *contextVk,
                                         vk::BufferHelper *srcBuffer,
-                                        const gl::ImageIndex index,
+                                        const gl::OwnerImageIndex index,
                                         uint32_t rowLength,
                                         uint32_t imageHeight,
                                         const gl::Box &sourceArea,
@@ -489,9 +481,9 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
 
     angle::Result generateMipmapLevelsWithCPU(ContextVk *contextVk,
                                               const angle::Format &sourceFormat,
-                                              GLuint layer,
-                                              gl::LevelIndex firstMipLevel,
-                                              gl::LevelIndex maxMipLevel,
+                                              gl::OwnerLayer layer,
+                                              gl::OwnerLevel firstMipLevel,
+                                              gl::OwnerLevel maxMipLevel,
                                               const size_t sourceWidth,
                                               const size_t sourceHeight,
                                               const size_t sourceDepth,
@@ -500,17 +492,17 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                                               uint8_t *sourceData);
 
     angle::Result copySubImageImpl(const gl::Context *context,
-                                   const gl::ImageIndex &index,
+                                   const gl::OwnerImageIndex &index,
                                    const gl::Offset &destOffset,
                                    const gl::Rectangle &sourceArea,
                                    const gl::InternalFormat &internalFormat,
                                    gl::Framebuffer *source);
 
     angle::Result copySubTextureImpl(ContextVk *contextVk,
-                                     const gl::ImageIndex &index,
+                                     const gl::OwnerImageIndex &index,
                                      const gl::Offset &dstOffset,
                                      const gl::InternalFormat &dstFormat,
-                                     gl::LevelIndex sourceLevelGL,
+                                     gl::OwnerLevel sourceLevelGL,
                                      const gl::Box &sourceBox,
                                      bool unpackFlipY,
                                      bool unpackPremultiplyAlpha,
@@ -518,19 +510,19 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                                      TextureVk *source);
 
     angle::Result copySubImageImplWithTransfer(ContextVk *contextVk,
-                                               const gl::ImageIndex &index,
+                                               const gl::OwnerImageIndex &index,
                                                const gl::Offset &dstOffset,
                                                const vk::Format &dstFormat,
-                                               gl::LevelIndex sourceLevelGL,
-                                               size_t sourceLayer,
+                                               gl::OwnerLevel sourceLevelGL,
+                                               gl::OwnerLayer sourceLayer,
                                                const gl::Box &sourceBox,
                                                vk::ImageHelper *srcImage);
 
     angle::Result copySubImageImplWithDraw(ContextVk *contextVk,
-                                           const gl::ImageIndex &index,
+                                           const gl::OwnerImageIndex &index,
                                            const gl::Offset &dstOffset,
                                            const vk::Format &dstFormat,
-                                           gl::LevelIndex sourceLevelGL,
+                                           gl::OwnerLevel sourceLevelGL,
                                            const gl::Box &sourceBox,
                                            bool isSrcFlipY,
                                            bool unpackFlipY,
@@ -544,28 +536,35 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                             angle::FormatID intendedImageFormatID,
                             angle::FormatID actualImageFormatID,
                             ImageMipLevels mipLevels);
+    // Initialize the image with enabled mipmap level counts if not already.
+    angle::Result ensureImageInitialized(ContextVk *contextVk, ImageMipLevels mipLevels);
     void releaseImage(ContextVk *contextVk);
     void releaseImageViews(ContextVk *contextVk);
     void releaseStagedUpdates(ContextVk *contextVk);
     uint32_t getMipLevelCount(ImageMipLevels mipLevels) const;
     uint32_t getMaxLevelCount() const;
-    angle::Result copyAndStageImageData(ContextVk *contextVk,
-                                        gl::LevelIndex previousFirstAllocateLevel,
-                                        vk::ImageHelper *srcImage,
-                                        vk::ImageHelper *dstImage);
-    angle::Result reinitImageAsRenderable(ContextVk *contextVk, const vk::Format &format);
-    angle::Result initImageViews(ContextVk *contextVk, uint32_t levelCount);
+    angle::Result copyUnownedImageDataBeforeRespecification(
+        ContextVk *contextVk,
+        std::unique_ptr<vk::RefCounted<vk::ImageHelper>> *stagingImage);
+    angle::Result stageUnownedImageDataAfterRespecification(
+        ContextVk *contextVk,
+        gl::OwnerLevel previousFirstAllocateLevel,
+        std::unique_ptr<vk::RefCounted<vk::ImageHelper>> *stagingImage);
+    angle::Result reinitImageAsRenderable(ContextVk *contextVk,
+                                          const vk::Format &format,
+                                          bool reformatWithDraw);
+    angle::Result initReadImageViews(ContextVk *contextVk, uint32_t levelCount);
     void initSingleLayerRenderTargets(ContextVk *contextVk,
                                       GLuint layerCount,
-                                      gl::LevelIndex levelIndexGL,
+                                      gl::LevelIndex levelIndex,
                                       gl::RenderToTextureImageIndex renderToTextureIndex);
     RenderTargetVk *getMultiLayerRenderTarget(ContextVk *contextVk,
                                               gl::LevelIndex level,
-                                              GLuint layerIndex,
+                                              gl::LayerIndex layer,
                                               GLuint layerCount);
     angle::Result getLevelLayerImageView(ContextVk *contextVk,
-                                         gl::LevelIndex levelGL,
-                                         size_t layer,
+                                         gl::OwnerLevel level,
+                                         gl::OwnerLayer layer,
                                          const vk::ImageView **imageViewOut);
 
     // Flush image's staged updates for all levels and layers.
@@ -597,13 +596,11 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                               const vk::Format &bufferVkFormat,
                               GLenum type) const;
 
-    bool updateMustBeStaged(gl::LevelIndex textureLevelIndexGL, angle::FormatID dstFormatID) const;
-    bool updateMustBeFlushed(gl::LevelIndex textureLevelIndexGL, angle::FormatID dstFormatID) const;
-    bool shouldUpdateBeFlushed(gl::LevelIndex textureLevelIndexGL,
-                               angle::FormatID dstFormatID) const
+    bool updateMustBeStaged(gl::OwnerLevel level, angle::FormatID dstFormatID) const;
+    bool updateMustBeFlushed(gl::OwnerLevel level, angle::FormatID dstFormatID) const;
+    bool shouldUpdateBeFlushed(gl::OwnerLevel level, angle::FormatID dstFormatID) const
     {
-        return updateMustBeFlushed(textureLevelIndexGL, dstFormatID) ||
-               !updateMustBeStaged(textureLevelIndexGL, dstFormatID);
+        return updateMustBeFlushed(level, dstFormatID) || !updateMustBeStaged(level, dstFormatID);
     }
 
     // We monitor the staging buffer and set dirty bits if the staging buffer changes. Note that we
@@ -616,11 +613,12 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
                                                     : VK_IMAGE_TILING_OPTIMAL;
     }
 
-    angle::Result ensureMutable(ContextVk *contextVk);
-    angle::Result refreshImageViews(ContextVk *contextVk);
-    void initImageUsageFlags(ContextVk *contextVk,
-                             const angle::Format &intendedFormat,
-                             angle::FormatID actualFormatID);
+    angle::Result refreshReadImageViews(ContextVk *contextVk);
+    // Updates the usage flags that depend on the format (i.e. attachment usages), leaving the
+    // other usage flags intact.
+    void updateFormatDependentImageUsageFlags(ContextVk *contextVk,
+                                              const angle::Format &intendedFormat,
+                                              angle::FormatID actualFormatID);
     void handleImmutableSamplerTransition(const vk::ImageHelper *previousImage,
                                           const vk::ImageHelper *nextImage);
 
@@ -640,7 +638,7 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
     angle::Result convertBufferToRGBA(ContextVk *contextVk, size_t &conversionBufferSize);
     bool isCompressedFormatEmulated(const gl::Context *context,
                                     const gl::TextureTarget target,
-                                    GLint level);
+                                    gl::LevelIndex level);
 
     angle::Result setStorageImpl(ContextVk *contextVk,
                                  gl::TextureType type,
@@ -652,12 +650,15 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
     vk::ImageFormatSupport mRequiredFormatSupport;
     bool mImmutableSamplerDirty;
 
-    // Only valid if this texture is an "EGLImage target" and the associated EGL Image was
-    // originally sourced from an OpenGL texture. Such EGL Images can be a slice of the underlying
-    // resource. The layer and level offsets are used to track the location of the slice.
-    gl::TextureType mEGLImageNativeType;
-    uint32_t mEGLImageLayerOffset;
-    uint32_t mEGLImageLevelOffset;
+    // Temporarily track the previous EGL image's image index to detect redundant setEGLImageTarget
+    // calls.  This is necessary currently because the front-end sets its tracked state before
+    // making the backend call.  That is in turn necessary because the backend creates the image
+    // views right away in that call and needs the up-to-date state.
+    //
+    // TODO(http://crbug.com/498372331): Once the backend lazily creates views, the front-end can
+    // set the state after the backend setEGLImageTarget call, at which point this tracking becomes
+    // unnecessary.
+    gl::OwnerImageIndex mPreviousEGLImageIndex;
 
     // If multisampled rendering to texture, an intermediate multisampled image is created for use
     // as renderpass color attachment. A map of an array of images and image views are used where -
@@ -742,8 +743,8 @@ class TextureVk : public TextureImpl, public angle::ObserverInterface
     // the image becomes mip-complete again, no reinitialization of the image is done.  This array
     // is additionally used to ensure the image is recreated in the next syncState, if not already.
     //
-    // Note: the elements of this array are bitmasks indexed by gl::LevelIndex, not vk::LevelIndex
-    gl::CubeFaceArray<gl::TexLevelMask> mRedefinedLevels;
+    // Note: the elements of this array are bitmasks indexed by gl::OwnerLevel, not vk::LevelIndex
+    vk::ImageSkipLevels mRedefinedLevels;
 
     angle::ObserverBinding mImageObserverBinding;
 

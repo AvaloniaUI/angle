@@ -7,11 +7,8 @@
 //    Implements the class methods for BufferVk.
 //
 
-#ifdef UNSAFE_BUFFERS_BUILD
-#    pragma allow_unsafe_buffers
-#endif
-
 #include "libANGLE/renderer/vulkan/BufferVk.h"
+#include "common/unsafe_buffers.h"
 
 #include "common/FixedVector.h"
 #include "common/debug.h"
@@ -450,7 +447,8 @@ angle::Result BufferVk::setDataWithUsageFlags(const gl::Context *context,
                                               gl::BufferUsage usage,
                                               GLbitfield flags,
                                               gl::BufferStorage bufferStorage,
-                                              BufferFeedback *feedback)
+                                              BufferFeedback *feedback,
+                                              gl::ZeroFillRequired zeroFillRequired)
 {
     ContextVk *contextVk                      = vk::GetImpl(context);
     VkMemoryPropertyFlags memoryPropertyFlags = 0;
@@ -492,13 +490,13 @@ angle::Result BufferVk::setData(const gl::Context *context,
                                 const void *data,
                                 size_t size,
                                 gl::BufferUsage usage,
-                                BufferFeedback *feedback)
+                                BufferFeedback *feedback,
+                                gl::ZeroFillRequired zeroFillRequired)
 {
-    ContextVk *contextVk = vk::GetImpl(context);
-    // Assume host visible/coherent memory available.
-    VkMemoryPropertyFlags memoryPropertyFlags =
-        GetPreferredMemoryType(contextVk->getRenderer(), target, usage);
-    return setDataWithMemoryType(context, target, data, size, memoryPropertyFlags, usage, feedback);
+    // setDataWithUsageFlags() is always called for the Vulkan backend, and the setData() callback
+    // is not used.
+    UNREACHABLE();
+    return angle::Result::Continue;
 }
 
 angle::Result BufferVk::setDataWithMemoryType(const gl::Context *context,
@@ -523,7 +521,14 @@ angle::Result BufferVk::setDataWithMemoryType(const gl::Context *context,
         return angle::Result::Continue;
     }
 
-    if (!mVertexConversionBuffers.empty())
+    // In case of redefinition with no data, the conversion buffers will be released if the new
+    // buffer size is larger or if robust resource init is enabled.
+    if (data == nullptr &&
+        (size > static_cast<size_t>(mState.getSize()) || context->isRobustResourceInitEnabled()))
+    {
+        releaseConversionBuffers(contextVk);
+    }
+    else if (!mVertexConversionBuffers.empty())
     {
         for (ConversionBuffer &buffer : mVertexConversionBuffers)
         {
@@ -542,15 +547,28 @@ angle::Result BufferVk::setDataWithMemoryType(const gl::Context *context,
         ANGLE_TRY(GetMemoryTypeIndex(contextVk, size, memoryPropertyFlags, &mMemoryTypeIndex));
         ANGLE_TRY(acquireBufferHelper(contextVk, size, mUsageType, feedback));
     }
-    else if (size != static_cast<size_t>(mState.getSize()))
+    else
     {
-        if (mBuffer.onBufferUserSizeChange(renderer))
+        if (data == nullptr && context->isRobustResourceInitEnabled())
+        {
+            // In case of redefining an existing buffer with no input data and enabled robust
+            // resource init, the new range of the buffer is cleared to zero.
+            // In case of no input data and the buffer being in use, the expected buffer update type
+            // is StorageRedefined. Therefore, since there is no input data and the update type in
+            // this path is not StorageRedefined, it is expected that the buffer not be in use.
+            ASSERT(!isCurrentlyInUse(renderer));
+            ANGLE_TRY(mBuffer.initializeRobustMemory(contextVk,
+                                                     GetDefaultBufferUsageFlags(renderer), size));
+        }
+
+        if (size != static_cast<size_t>(mState.getSize()) &&
+            mBuffer.onBufferUserSizeChange(renderer))
         {
             // If we have a dedicated VkBuffer created with user size, even if the storage is
             // reused, we have to recreate that VkBuffer with user size when user size changes.
             // When this happens, we must notify other objects that observing this buffer, such as
             // vertex array. The reason vertex array is observing the buffer's storage change is
-            // because they uses VkBuffer. Now VkBuffer have changed, vertex array needs to
+            // because they use VkBuffer. Now since VkBuffer has changed, the vertex array needs to
             // re-process it just like storage has been reallocated.
             internalMemoryAllocationChanged(feedback);
         }
@@ -756,25 +774,26 @@ angle::Result BufferVk::ghostMappedBuffer(ContextVk *contextVk,
     {
         if (offset != 0)
         {
-            memcpy(dstMapPtr, srcMapPtr, static_cast<size_t>(offset));
+            ANGLE_UNSAFE_TODO(memcpy(dstMapPtr, srcMapPtr, static_cast<size_t>(offset)));
         }
         size_t totalSize      = static_cast<size_t>(mState.getSize());
         size_t remainingStart = static_cast<size_t>(offset + length);
         size_t remainingSize  = totalSize - remainingStart;
         if (remainingSize != 0)
         {
-            memcpy(dstMapPtr + remainingStart, srcMapPtr + remainingStart, remainingSize);
+            ANGLE_UNSAFE_TODO(
+                memcpy(dstMapPtr + remainingStart, srcMapPtr + remainingStart, remainingSize));
         }
     }
     else
     {
-        memcpy(dstMapPtr, srcMapPtr, static_cast<size_t>(mState.getSize()));
+        ANGLE_UNSAFE_TODO(memcpy(dstMapPtr, srcMapPtr, static_cast<size_t>(mState.getSize())));
     }
 
     ANGLE_TRY(contextVk->releaseBufferAllocation(&src));
 
     // Return the already mapped pointer with the offset adjustment to avoid the call to unmap().
-    *mapPtr = dstMapPtr + offset;
+    *mapPtr = ANGLE_UNSAFE_TODO(dstMapPtr + offset);
 
     return angle::Result::Continue;
 }
@@ -788,6 +807,7 @@ angle::Result BufferVk::mapRangeImpl(ContextVk *contextVk,
 {
     vk::Renderer *renderer = contextVk->getRenderer();
     ASSERT(mBuffer.valid());
+    ASSERT(offset + length <= static_cast<VkDeviceSize>(mState.getSize()));
 
     // Record map call parameters in case this call is from angle internal (the access/offset/length
     // will be inconsistent from mState).
@@ -949,7 +969,7 @@ angle::Result BufferVk::getSubData(const gl::Context *context,
     ContextVk *contextVk = vk::GetImpl(context);
     void *mapPtr;
     ANGLE_TRY(mapRangeForReadAccessOnly(contextVk, offset, size, &mapPtr));
-    memcpy(outData, mapPtr, size);
+    ANGLE_UNSAFE_TODO(memcpy(outData, mapPtr, size));
     return unmapReadAccessOnly(contextVk);
 }
 
@@ -974,7 +994,7 @@ angle::Result BufferVk::getIndexRange(const gl::Context *context,
     ANGLE_TRACE_EVENT0("gpu.angle", "BufferVk::getIndexRange");
 
     void *mapPtr;
-    ANGLE_TRY(mapRangeForReadAccessOnly(contextVk, offset, getSize(), &mapPtr));
+    ANGLE_TRY(mapRangeForReadAccessOnly(contextVk, offset, getSize() - offset, &mapPtr));
     *outRange = gl::ComputeIndexRange(type, mapPtr, count, primitiveRestartEnabled);
     ANGLE_TRY(unmapReadAccessOnly(contextVk));
 
@@ -1038,7 +1058,7 @@ angle::Result BufferVk::directUpdate(ContextVk *contextVk,
         srcPointer = srcPointerMapped;
     }
 
-    memcpy(dstPointer, srcPointer, size);
+    ANGLE_UNSAFE_TODO(memcpy(dstPointer, srcPointer, size));
 
     // External memory may end up with noncoherent
     if (!mBuffer.isCoherent())
@@ -1076,7 +1096,7 @@ angle::Result BufferVk::stagedUpdate(ContextVk *contextVk,
         uint8_t *mapPointer = nullptr;
         ANGLE_TRY(allocStagingBuffer(contextVk, vk::MemoryCoherency::CachedNonCoherent, size,
                                      &mapPointer));
-        memcpy(mapPointer, dataSource.data, size);
+        ANGLE_UNSAFE_TODO(memcpy(mapPointer, dataSource.data, size));
         ANGLE_TRY(flushStagingBuffer(contextVk, offset, size));
         mIsStagingBufferMapped = false;
     }
@@ -1150,7 +1170,7 @@ angle::Result BufferVk::acquireAndUpdate(ContextVk *contextVk,
             ANGLE_TRY(prevBuffer.map(contextVk, &mapPointer));
             ASSERT(mapPointer);
             prevMapPtrBeforeSubData = mapPointer;
-            prevMapPtrAfterSubData  = mapPointer + offsetAfterSubdata;
+            prevMapPtrAfterSubData  = ANGLE_UNSAFE_TODO(mapPointer + offsetAfterSubdata);
         }
     }
 
@@ -1294,7 +1314,9 @@ VertexConversionBuffer *BufferVk::getVertexConversionBuffer(
     {
         if (buffer.match(cacheKey))
         {
-            ASSERT(buffer.valid());
+            // A matched entry can legitimately have no buffer yet: the vertex-conversion path in
+            // VertexArrayVk leaves an entry in the cache without allocating when a draw has no
+            // whole vertex to convert. Callers check valid() before using the buffer.
             return &buffer;
         }
     }

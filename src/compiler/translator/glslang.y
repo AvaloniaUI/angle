@@ -74,7 +74,6 @@ using namespace sh;
             unsigned int u;
             bool b;
         };
-        const TSymbol* symbol;
     } lex;
     struct {
         TOperator op;
@@ -173,7 +172,7 @@ extern void yyerror(YYLTYPE* yylloc, TParseContext* context, void *scanner, cons
 %token <lex> USAMPLER2D USAMPLER3D USAMPLERCUBE USAMPLER2DARRAY
 %token <lex> SAMPLER2DMS ISAMPLER2DMS USAMPLER2DMS
 %token <lex> SAMPLER2DMSARRAY ISAMPLER2DMSARRAY USAMPLER2DMSARRAY
-%token <lex> SAMPLER3D SAMPLER3DRECT SAMPLER2DSHADOW SAMPLERCUBESHADOW SAMPLER2DARRAYSHADOW SAMPLERVIDEOWEBGL
+%token <lex> SAMPLER3D SAMPLER3DRECT SAMPLER2DSHADOW SAMPLERCUBESHADOW SAMPLER2DARRAYSHADOW
 %token <lex> SAMPLERCUBEARRAYOES SAMPLERCUBEARRAYSHADOWOES ISAMPLERCUBEARRAYOES USAMPLERCUBEARRAYOES
 %token <lex> SAMPLERCUBEARRAYEXT SAMPLERCUBEARRAYSHADOWEXT ISAMPLERCUBEARRAYEXT USAMPLERCUBEARRAYEXT
 %token <lex> SAMPLERBUFFER ISAMPLERBUFFER USAMPLERBUFFER
@@ -261,8 +260,7 @@ identifier
 
 variable_identifier
     : IDENTIFIER {
-        // The symbol table search was done in the lexical phase
-        $$ = context->parseVariableIdentifier(@1, ImmutableString($1.string), $1.symbol);
+        $$ = context->parseVariableIdentifier(@1, ImmutableString($1.string));
     }
     ;
 
@@ -391,10 +389,10 @@ function_identifier
         $$ = context->addConstructorFunc($1);
     }
     | IDENTIFIER {
-        $$ = context->addNonConstructorFunc(ImmutableString($1.string), $1.symbol);
+        $$ = context->addNonConstructorFunc(ImmutableString($1.string));
     }
     | FIELD_SELECTION {
-        $$ = context->addNonConstructorFunc(ImmutableString($1.string), $1.symbol);
+        $$ = context->addNonConstructorFunc(ImmutableString($1.string));
     }
     ;
 
@@ -640,7 +638,7 @@ declaration
     }
     | type_qualifier IDENTIFIER SEMICOLON // e.g. to qualify an existing variable as invariant or precise
     {
-        $$ = context->parseGlobalQualifierDeclaration(*$1, @2, ImmutableString($2.string), $2.symbol);
+        $$ = context->parseGlobalQualifierDeclaration(*$1, @2, ImmutableString($2.string));
     }
     ;
 
@@ -667,7 +665,7 @@ function_header_with_parameters
         $$ = $1;
         if ($2.type.getBasicType() != EbtVoid)
         {
-            context->addParameter($1, &$2);
+            context->addParameter(@2, $1, &$2);
         }
         else
         {
@@ -692,7 +690,7 @@ function_header_with_parameters
                 // (void, non_void) parameters.
                 context->error(@2, "cannot be a parameter type except for '(void)'", "void");
             }
-            context->addParameter($1, &$3);
+            context->addParameter(@2, $1, &$3);
         }
     }
     ;
@@ -1289,13 +1287,6 @@ type_specifier_nonarray
         }
         $$.initialize(EbtSamplerCubeArrayShadow, @1);
     }
-    | SAMPLERVIDEOWEBGL {
-        if (!context->checkCanUseExtension(@1, TExtension::WEBGL_video_texture))
-        {
-            context->error(@1, "unsupported type", "samplerVideoWEBGL");
-        }
-        $$.initialize(EbtSamplerVideoWEBGL, @1);
-    }
     | SAMPLER_EXTERNAL_OES {
         constexpr std::array<TExtension, 3u> extensions{ { TExtension::NV_EGL_stream_consumer_external,
                                                            TExtension::OES_EGL_image_external_essl3,
@@ -1462,11 +1453,22 @@ type_specifier_nonarray
         $$ = $1;
     }
     | TYPE_NAME {
-        // This is for user defined type names. The lexical phase looked up the type.
-        const TStructure *structure = static_cast<const TStructure*>($1.symbol);
-        // Temporary check until VK and Metal backends support type name like gl_DepthRangeParameters.
-        context->checkIsNotReserved(@1, ImmutableString($1.string));
-        $$.initializeStruct(structure, false, @1);
+        // This is for user defined type names. The lexical phase considers it
+        // a struct name, but it may not always be correct (see comment in
+        // glslang.l, check_type()).
+        const TSymbol* symbol = context->symbolTable.find(ImmutableString($1.string), context->getShaderVersion());
+        if (symbol != nullptr && symbol->isStruct())
+        {
+            const TStructure *structure = static_cast<const TStructure*>(symbol);
+            // Temporary check until VK and Metal backends support type name like gl_DepthRangeParameters.
+            context->checkIsNotReserved(@1, ImmutableString($1.string));
+            $$.initializeStruct(structure, false, false, @1);
+        }
+        else
+        {
+            context->error(@1, "parser limitation: token was lexed as struct name but it is not", ImmutableString($1.string));
+            YYABORT;
+        }
     }
     ;
 

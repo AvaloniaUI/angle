@@ -25,8 +25,6 @@ GLenum GetSizedFormatInternal(GLenum format, GLenum type)
             {
                 case GL_FLOAT:
                     return GL_ALPHA32F_EXT;
-                case GL_HALF_FLOAT:
-                    return GL_ALPHA16F_EXT;
                 case GL_HALF_FLOAT_OES:
                     return GL_ALPHA16F_EXT;
                 case GL_UNSIGNED_BYTE:
@@ -327,8 +325,6 @@ GLenum GetSizedFormatInternal(GLenum format, GLenum type)
             {
                 case GL_FLOAT:
                     return GL_LUMINANCE32F_EXT;
-                case GL_HALF_FLOAT:
-                    return GL_LUMINANCE16F_EXT;
                 case GL_HALF_FLOAT_OES:
                     return GL_LUMINANCE16F_EXT;
                 case GL_UNSIGNED_BYTE:
@@ -343,8 +339,6 @@ GLenum GetSizedFormatInternal(GLenum format, GLenum type)
             {
                 case GL_FLOAT:
                     return GL_LUMINANCE_ALPHA32F_EXT;
-                case GL_HALF_FLOAT:
-                    return GL_LUMINANCE_ALPHA16F_EXT;
                 case GL_HALF_FLOAT_OES:
                     return GL_LUMINANCE_ALPHA16F_EXT;
                 case GL_UNSIGNED_BYTE:
@@ -586,6 +580,8 @@ bool ValidES3Format(GLenum format)
         case GL_BGRA_EXT:
         case GL_DEPTH_COMPONENT:
         case GL_DEPTH_STENCIL:
+        case GL_G8_B8R8_2PLANE_420_UNORM_ANGLE:
+        case GL_G8_B8_R8_3PLANE_420_UNORM_ANGLE:
         case GL_LUMINANCE:
         case GL_LUMINANCE_ALPHA:
         case GL_RED:
@@ -651,18 +647,6 @@ bool ValidES3FormatCombination(GLenum format, GLenum type, GLenum internalFormat
                     {
                         case GL_ALPHA:
                         case GL_ALPHA32F_EXT:
-                            return true;
-                        default:
-                            break;
-                    }
-                    break;
-                }
-                case GL_HALF_FLOAT:
-                {
-                    switch (internalFormat)
-                    {
-                        case GL_ALPHA:
-                        case GL_ALPHA16F_EXT:
                             return true;
                         default:
                             break;
@@ -762,18 +746,8 @@ bool ValidES3FormatCombination(GLenum format, GLenum type, GLenum internalFormat
                     {
                         case GL_DEPTH_COMPONENT24:
                         case GL_DEPTH_COMPONENT16:
-                        case GL_DEPTH_COMPONENT:
-                            return true;
-                        default:
-                            break;
-                    }
-                    break;
-                }
-                case GL_UNSIGNED_INT_24_8:
-                {
-                    switch (internalFormat)
-                    {
                         case GL_DEPTH_COMPONENT32_OES:
+                        case GL_DEPTH_COMPONENT:
                             return true;
                         default:
                             break;
@@ -828,6 +802,44 @@ bool ValidES3FormatCombination(GLenum format, GLenum type, GLenum internalFormat
             }
             break;
 
+        case GL_G8_B8R8_2PLANE_420_UNORM_ANGLE:
+            switch (type)
+            {
+                case GL_UNSIGNED_BYTE:
+                {
+                    switch (internalFormat)
+                    {
+                        case GL_G8_B8R8_2PLANE_420_UNORM_ANGLE:
+                            return true;
+                        default:
+                            break;
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+            break;
+
+        case GL_G8_B8_R8_3PLANE_420_UNORM_ANGLE:
+            switch (type)
+            {
+                case GL_UNSIGNED_BYTE:
+                {
+                    switch (internalFormat)
+                    {
+                        case GL_G8_B8_R8_3PLANE_420_UNORM_ANGLE:
+                            return true;
+                        default:
+                            break;
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+            break;
+
         case GL_LUMINANCE:
             switch (type)
             {
@@ -837,18 +849,6 @@ bool ValidES3FormatCombination(GLenum format, GLenum type, GLenum internalFormat
                     {
                         case GL_LUMINANCE:
                         case GL_LUMINANCE32F_EXT:
-                            return true;
-                        default:
-                            break;
-                    }
-                    break;
-                }
-                case GL_HALF_FLOAT:
-                {
-                    switch (internalFormat)
-                    {
-                        case GL_LUMINANCE:
-                        case GL_LUMINANCE16F_EXT:
                             return true;
                         default:
                             break;
@@ -893,18 +893,6 @@ bool ValidES3FormatCombination(GLenum format, GLenum type, GLenum internalFormat
                     {
                         case GL_LUMINANCE_ALPHA:
                         case GL_LUMINANCE_ALPHA32F_EXT:
-                            return true;
-                        default:
-                            break;
-                    }
-                    break;
-                }
-                case GL_HALF_FLOAT:
-                {
-                    switch (internalFormat)
-                    {
-                        case GL_LUMINANCE_ALPHA:
-                        case GL_LUMINANCE_ALPHA16F_EXT:
                             return true;
                         default:
                             break;
