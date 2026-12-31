@@ -554,6 +554,46 @@ class D3DTextureTestES3 : public D3DTextureTest
     D3DTextureTestES3() : D3DTextureTest() {}
 };
 
+// A stretched color blit uses a pixel shader. Do not leave its temporary views bound
+// on the immediate context when there may be no subsequent draws.
+TEST_P(D3DTextureTestES3, BlitReleasesTemporaryViews)
+{
+    ANGLE_SKIP_TEST_IF(!IsD3D11());
+    ASSERT_NE(nullptr, mD3D11Device);
+
+    GLTexture texture;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &GLColor::red);
+    GLFramebuffer source;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, source);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_READ_FRAMEBUFFER);
+
+    GLTexture sampled;
+    glBindTexture(GL_TEXTURE_2D, sampled);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &GLColor::green);
+    glUseProgram(mTextureProgram);
+    glUniform1i(mTextureUniformLocation, 0);
+    drawQuad(mTextureProgram, "position", 0.0f);
+    glBlitFramebuffer(0, 0, 1, 1, 0, 0, 2, 2, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    ASSERT_GL_NO_ERROR();
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    mD3D11Device->GetImmediateContext(&context);
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+    context->PSGetShaderResources(0, 1, &view);
+    EXPECT_EQ(nullptr, view.Get());
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+    context->OMGetRenderTargets(1, &target, nullptr);
+    EXPECT_EQ(nullptr, target.Get());
+
+    // Draw again without rebinding the application's sampler or draw framebuffer.
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    EXPECT_PIXEL_COLOR_EQ(1, 1, GLColor::red);
+    drawQuad(mTextureProgram, "position", 0.0f);
+    EXPECT_PIXEL_COLOR_EQ(1, 1, GLColor::green);
+}
+
 // Test swizzling a pbuffer created from a D3D texture as a texture image with typeless texture
 // formats.
 TEST_P(D3DTextureTestES3, TestD3D11TypelessTextureSwizzle)
