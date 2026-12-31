@@ -1050,6 +1050,11 @@ angle::Result Blit11::copyTexture(const gl::Context *context,
     // Draw the quad
     deviceContext->Draw(drawCount, 0);
 
+    // The immediate context retains both views until another draw replaces them. A blit
+    // may be the last operation before the application releases its framebuffers.
+    stateManager->setShaderResourceShared(gl::ShaderType::Fragment, 0, nullptr);
+    stateManager->setRenderTarget(nullptr, nullptr);
+
     return angle::Result::Continue;
 }
 
